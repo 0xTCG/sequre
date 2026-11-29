@@ -5,14 +5,14 @@
 
 namespace sequre {
 
-class Debugger : public codon::ir::transform::OperatorPass {
-  const std::string KEY = "sequre-debugger";
+// @debug: follows every statement of the function that computes a secure value with the same statement on plaintext
+// copies of the secure variables and a comparison of the two results (debugger.cpp)
+class Debugger : public codon::ir::transform::Pass {
+public:
+  static const std::string KEY;
   std::string getKey() const override { return KEY; }
 
-  void handle( codon::ir::AssignInstr * ) override;
-  
-  void attachDebugger( codon::ir::AssignInstr * );
-  void replaceVars( codon::ir::Value *, codon::ir::VarValue * );
+  void run( codon::ir::Module * ) override;
 };
 
 } // namespace sequre

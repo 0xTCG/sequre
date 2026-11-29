@@ -1,4 +1,6 @@
 #include <array>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "codon/cir/util/irtools.h"
 #include "codon/parser/common.h"
@@ -134,6 +136,10 @@ bool hasEncOptAttr( Func *f ) {
   return hasAttributeInAnyModule(f, sequreAttributeModules, "mhe_enc_opt");
 }
 
+bool hasMatOptAttr( Func *f ) {
+  return hasAttributeInAnyModule(f, sequreAttributeModules, "mhe_mat_opt");
+}
+
 bool hasDebugAttr( Func *f ) {
   return hasAttributeInAnyModule(f, sequreAttributeModules, "debug");
 }
@@ -180,6 +186,51 @@ bool isMP( Type *t ) {
 
 bool isSecureContainer( Type *t ) {
   return isSharetensor(t) || isCiphertensor(t) || isMP(t);
+}
+
+// Whether a type's name mentions a secure container anywhere: the type itself, or one it is built from (a list or
+// tuple of secure values, a class instantiated with one)
+bool hasSecureContainerName( const std::string &name ) {
+  for ( const auto *suffix : {&sharetensorTypeSuffix, &cipherTensorTypeSuffix, &MPPTypeSuffix, &MPATypeSuffix,
+                              &MPUTypeSuffix} )
+    if ( name.find(*suffix) != std::string::npos ) return true;
+  return false;
+}
+
+// Whether values of type t hold secure data: the type's name mentions a secure container (see above), or one of its
+// fields does (a class of the program's own with a secure field, whose name says nothing). The MPC environment is
+// not data. settled turns false when a class without fields was looked at: the type checker makes a class's IR type
+// before its fields, so such a class may still get a secure field.
+static bool holdsSecureContainer( Type *t, std::unordered_set<Type *> &visiting, bool &settled ) {
+  if ( !t ) return false;
+  if ( hasSecureContainerName(t->getName()) ) return true;
+  if ( isMPCEnvType(t) || !visiting.insert(t).second ) return false;   // (a type that contains itself)
+  if ( auto *derived = cast<DerivedType>(t) ) return holdsSecureContainer(derived->getBase(), visiting, settled);
+  if ( auto *membered = cast<MemberedType>(t) ) {
+    if ( membered->begin() == membered->end() ) settled = false;
+    for ( auto &field : *membered )
+      if ( holdsSecureContainer(field.getType(), visiting, settled) ) return true;
+  }
+  return false;
+}
+
+bool hasSecureContainer( Type *t ) {
+  static std::unordered_map<Type *, bool> known;
+  auto found = known.find(t);
+  if ( found != known.end() ) return found->second;
+  std::unordered_set<Type *> visiting;
+  bool settled = true;
+  bool holds = holdsSecureContainer(t, visiting, settled);
+  if ( holds || settled ) known[t] = holds;   // an answer that cannot change
+  return holds;
+}
+
+// Whether t is the MPC environment's type (MPCEnv[TP]); unlike isMPC, it takes any type
+bool isMPCEnvType( Type *t ) {
+  if ( !t ) return false;
+  std::string name = t->getName();
+  auto base = name.substr(0, name.find('['));
+  return base.find(".mpc.env.MPCEnv") != std::string::npos;
 }
 
 bool isMPC( Value *value ) {

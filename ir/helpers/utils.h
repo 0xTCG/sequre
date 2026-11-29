@@ -15,6 +15,7 @@ bool hasPolyOptAttr( Func * );
 bool hasCipherOptAttr( Func * );
 bool hasEncOptAttr( Func * );
 bool hasMatmulReorderOptAttr ( Func * ); 
+bool hasMatOptAttr( Func * );
 bool hasDebugAttr( Func * );
 
 // Secure types helpers
@@ -30,6 +31,9 @@ bool isMPA( Type * );
 bool isMPU( Type * );
 bool isMP( Type * );
 bool isSecureContainer( Type * );
+bool hasSecureContainerName( const std::string & );
+bool hasSecureContainer( Type * );
+bool isMPCEnvType( Type * );
 bool isMPC( Value * );
 
 Type *getTupleType( int, Type *, Module * );

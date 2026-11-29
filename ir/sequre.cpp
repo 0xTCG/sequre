@@ -20,6 +20,20 @@ void Sequre::addIRPasses( codon::ir::transform::PassManager *pm, bool debug ) {
   // `core-parallel-openmp` is present in every pipeline, so anchor to it.
   pm->registerPass(std::make_unique<ExpressivenessTransformations>(), "core-parallel-openmp");
   pm->registerPass(std::make_unique<MHEOptimizations>(), "sequre-expressiveness-transformation");
+  // The debugger goes before the two passes above, so that it follows the statements of @debug functions before
+  // they are rewritten. It goes behind Codon's rewrites of source patterns (enumerate), which expect the loops as the
+  // front end made them, and behind Codon's lowering passes; the plaintext versions of callees that the debugger is
+  // the first to realize miss those, so it runs them once more itself (debugger.cpp). In a release build it also goes
+  // behind NumPy inlining and fusion (fusion crashed on instrumented functions, in its forwarding analysis and
+  // depending on where things lie in memory) and before the inlining of generators into loops (it must not follow
+  // library code); in a debug build, which has none of these, just before the two passes above.
+  std::string before = "sequre-mhe-opt";
+  for ( const auto *key : {"core-pythonic-generator-loop-fusion", "core-numpy-lifetime", "core-numpy-bounds-check-elision"} )
+    if ( pm->hasPass(key) ) {
+      before = key;
+      break;
+    }
+  pm->registerPass(std::make_unique<Debugger>(), before);
 }
 
 } // namespace sequre

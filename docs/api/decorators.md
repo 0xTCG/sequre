@@ -43,11 +43,30 @@ Enables ciphertext-expression optimization. The compiler reorders arithmetic exp
 
 ### `@mhe_enc_opt`
 
-Enables encoding-mode optimization. The compiler performs a brute-force search over possible encoding layouts (row-wise, column-wise, diagonal) for each matrix multiplication and selects the optimal one.
+Enables encoding-mode optimization. The compiler performs a brute-force search over possible encoding layouts (row-wise, column-wise, diagonal) for each matrix multiplication and selects the optimal one. -->
 
 ### `@debug`
 
-Enables debug instrumentation. The compiler inserts additional logging, assertions, and timing instrumentation into the annotated function. -->
+Checks a function against its plaintext self, statement by statement. For every statement that computes a secure value, the compiler adds the same statement on plaintext copies of the secure variables, and a check that reveals the secure result and compares the two. The run reports each statement as `ok`, `MISMATCH` (with the largest error and the worst value) or `unchecked` (with the reason), and prints a summary at the end.
+
+```python
+from sequre import sequre, debug
+
+@debug
+@sequre
+def my_secure_function(mpc, x, y):
+    a = x * y        # compared with x_plain * y_plain
+    b = a @ a.T
+    b[0] += y[0]     # updates in place and returned expressions are checked too
+    return b + 1.5
+```
+
+!!! danger
+    The checks reveal the function's secure values (its arguments and every value they compare) to all computing parties. Use `@debug` on test data only; `SEQURE_DEBUG=off` turns the checks off without recompiling.
+
+The function itself runs as written: its statements are not moved or reordered, and with the checks off it does what it does without `@debug`.
+
+`@debug` needs the function to take `mpc` as an argument, is imported from the package (`from sequre import debug`), and does not combine with the optimization attributes. See [Debugging with `@debug`](../user-guide/debugging.md) for the report, the two modes (`step` and `drift`), what is and is not checked, and the switches.
 
 ---
 
@@ -196,11 +215,11 @@ my_protocol()  # --local → forks locally; otherwise → online
 
 ## Compiler IR passes
 
-The Sequre compiler plugin processes `@sequre`-annotated functions through these IR passes (in order):
+The Sequre compiler plugin processes `@sequre`-annotated functions through these IR passes:
 
 | Pass | Description |
 |---|---|
+| **Debugger** | Adds the plaintext checks of `@debug` functions, to their statements as written |
+| **MHEOptimizations** | Optimizes HE expression ordering, encoding modes, and matrix strategies |
 | **ExpressivenessTransformations** | Rewrites standard operators on secure types to their secure equivalents |
 | **MPCOptimizations** | Optimizes polynomial evaluations and MPC-specific patterns |
-| **MHEOptimizations** | Optimizes HE expression ordering, encoding modes, and matrix strategies |
-<!-- | **Debugger** | Inserts debug instrumentation when `@debug` is active | -->
