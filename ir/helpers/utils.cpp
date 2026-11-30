@@ -1,8 +1,11 @@
 #include <array>
+#include <functional>
 #include <unordered_map>
 #include <unordered_set>
 
 #include "codon/cir/util/irtools.h"
+#include "codon/parser/ast/error.h"
+#include "codon/parser/cache.h"
 #include "codon/parser/common.h"
 #include "utils.h"
 
@@ -233,13 +236,95 @@ bool isMPCEnvType( Type *t ) {
   return base.find(".mpc.env.MPCEnv") != std::string::npos;
 }
 
+// False also where the program does not load sequre.mpc.env (no value can be an MPCEnv then); the callers stop the
+// compilation with an error
 bool isMPC( Value *value ) {
   auto generics = value->getType()->getGenerics();
-  assert( generics.size() == 1 && "ERROR: While testing if value is the MPC instance. It should have one and only one generic type." );
+  if ( generics.size() != 1 ) return false;
   auto *M = value->getModule();
   auto *mpcType = getOrRealizeAnyType(M, sequreMpcEnvModules, "MPCEnv", generics);
-  assert(mpcType);
-  return value->getType()->is(mpcType);
+  return mpcType && value->getType()->is(mpcType);
+}
+
+void compilationErrorAt( const codon::SrcInfo &src, const std::string &message ) {
+  codon::compilationError(message, src.file.str(), src.line, src.col);
+  std::abort();
+}
+
+Type *getSequreInternalType( Module *M ) {
+  return getOrRealizeAnyType(M, sequreInternalModules, "Internal", {});
+}
+
+std::string importOnDemand( Module *M, const std::string &module ) {
+  auto *cache = M->getCache();
+  std::vector<SeriesFlow *> blocks;
+  try {
+    blocks = cache->parseCode("import " + module + "\n");
+  } catch ( const codon::exc::ParserException &e ) {
+    // A module that fails after a class the caller looks for is defined leaves the class behind: the caller must
+    // stop on the failure itself
+    std::string messages;
+    for ( const auto &trace : e.getErrors() )
+      for ( const auto &message : trace ) messages += "\n  " + message.toString();
+    return messages.empty() ? "\n  " + std::string(e.what()) : messages;
+  }
+
+  // Codon puts what initializes the modules the import loads (the blocks) in front of the program's first statement:
+  // ahead of the program's own imports, which initialize the modules the new ones import (a module that is loaded
+  // already gets no initialization at a later import, so nothing initializes those first). A release build, whose
+  // optimizer has removed that statement (`__name__ = "__main__"`) where nothing reads it, gets the blocks at the end
+  // of main, after the program has run. They go behind the program's last top-level import instead: a call of a
+  // module's import function, or a block an earlier import of this kind put there (it assigns the import variables of
+  // the modules it loads, then calls). (A program that runs code before its last top-level import initializes them
+  // after that code; one without a top-level import keeps Codon's placement.)
+  auto *main = cast<BodiedFunc>(M->getMainFunc());
+  auto *body = main ? cast<SeriesFlow>(main->getBody()) : nullptr;
+  if ( !body ) return "";
+  // A module's import variable and its import function (<variable>_call), named <name>.<n>:<overload> in the IR
+  std::unordered_set<std::string> importVariables, importFunctions;
+  for ( const auto &entry : cache->imports )
+    if ( !entry.second.importVar.empty() ) {
+      importVariables.insert(entry.second.importVar);
+      importFunctions.insert(entry.second.importVar + "_call");
+    }
+  auto base = []( const std::string &name ) {
+    auto start = name.rfind('.', 0) == 0 ? 1 : 0;
+    return name.substr(start, name.find_first_of(".:", start) - start);
+  };
+  std::function<bool( Value * )> initializes = [&]( Value *v ) -> bool {
+    if ( auto *call = cast<CallInstr>(v) ) {
+      auto *f = util::getFunc(call->getCallee());
+      return f && importFunctions.count(base(f->getName())) > 0;
+    }
+    auto *series = cast<SeriesFlow>(v);
+    if ( !series ) return false;
+    bool calls = false;
+    for ( auto *statement : *series ) {
+      auto *assign = cast<AssignInstr>(statement);
+      if ( initializes(statement) )
+        calls = true;
+      else if ( !assign || !importVariables.count(base(assign->getLhs()->getName())) )
+        return false;
+    }
+    return calls;
+  };
+  std::set<Value *> moving(blocks.begin(), blocks.end());
+  auto anchor = body->end();
+  for ( auto it = body->begin(); it != body->end(); ++it )
+    if ( !moving.count(*it) && initializes(*it) ) anchor = it;
+  if ( anchor == body->end() ) return "";
+  auto at = std::next(anchor);
+  for ( auto *block : blocks ) {
+    auto found = std::find(body->begin(), body->end(), block);
+    if ( found == body->end() ) continue;   // not in main's body
+    if ( found == at ) {
+      ++at;
+      continue;
+    }
+    body->erase(found);
+    body->insert(at, block);
+  }
+  return "";
 }
 
 Type *getTupleType( int n, Type *elemType, Module *M ) {
@@ -257,7 +342,9 @@ Type *getTupleType( std::vector<Value *> vals, Module *M ) {
 Func *getOrRealizeSequreInternalMethod( Module *M, std::string const &methodName,
                                         std::vector<Type *> args,
                                         std::vector<Generic> generics ) {
-  auto *sequreInternalType = getOrRealizeAnyType(M, sequreInternalModules, "Internal", {});
+  auto *sequreInternalType = getSequreInternalType(M);
+  // The expressiveness pass loads the module before it rewrites a call; getOrRealizeMethod does not take a null type
+  if ( !sequreInternalType ) return nullptr;
   auto *method = M->getOrRealizeMethod(sequreInternalType, methodName, args, generics);
 
   if ( !method ) {
@@ -294,6 +381,10 @@ Func *getOrRealizeSequreOptimizationHelper( Module *M, std::string const &funcNa
   }
 
   return func;
+}
+
+void missingOptimizationHelper( const Func *f, const std::string &attribute, const std::string &helper ) {
+  compilationErrorAt(f->getSrcInfo(), f->getUnmangledName() + ": @" + attribute + " needs " + helper + " of optimization.ir, which the program does not load (take the attribute from the package: from sequre import " + attribute + ") or whose types do not fit (see above)");
 }
 
 bool isCallOfName( const Value *value, const std::string &name ) {

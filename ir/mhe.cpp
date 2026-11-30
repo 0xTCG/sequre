@@ -71,7 +71,8 @@ void applyCipherPlainOptimizations( CallInstr *v ) {
   assert( v->numArgs() > 0 && "Compile error: The first argument of the mhe_cipher_opt annotated function should be the MPC instance (annotated function has no args)" );
 
   auto *mpcValue = M->Nr<VarValue>(f->arg_front());
-  assert( isMPC(mpcValue) && "Compile error: The first argument of the mhe_cipher_opt annotated function should be the MPC instance" );
+  if ( !isMPC(mpcValue) )
+    compilationErrorAt(f->getSrcInfo(), f->getUnmangledName() + ": the first argument of a @mhe_cipher_opt function must be the MPC instance (sequre.mpc.env.MPCEnv)");
   
   transformExpressions(M, cast<SeriesFlow>(cast<BodiedFunc>(f)->getBody()), mpcValue);
 }
@@ -85,7 +86,8 @@ void applyEncodingOptimization( CallInstr *v ) {
   assert( v->numArgs() > 0 && "Compile error: The first argument of the mhe_enc_opt annotated function should be the MPC instance (annotated function has no args)" );
 
   auto *mpcValue = M->Nr<VarValue>(f->arg_front());
-  assert( isMPC(mpcValue) && "Compile error: The first argument of the mhe_enc_opt annotated function should be the MPC instance" );
+  if ( !isMPC(mpcValue) )
+    compilationErrorAt(f->getSrcInfo(), f->getUnmangledName() + ": the first argument of a @mhe_enc_opt function must be the MPC instance (sequre.mpc.env.MPCEnv)");
   
   auto typedArgs = getTypedArgs(v, 1);  // Skipping MPC arg. Sequre funcs must have MPC instance as a first argument.
   auto args      = typedArgs.first;
@@ -110,7 +112,7 @@ void applyEncodingOptimization( CallInstr *v ) {
   auto *betEncoding   = bet->getEncoding(M, fargs);
   auto *argsTuple     = util::makeTuple(argvs);
   auto *betInitHelper = getOrRealizeSequreOptimizationHelper(M, "bet_enc_init", {betEncoding->getType(), argsTuple->getType()}, {});
-  assert(betInitHelper);
+  if ( !betInitHelper ) missingOptimizationHelper(f, "mhe_enc_opt", "bet_enc_init");
 
   auto *betInitCall = util::call(betInitHelper, {betEncoding, argsTuple});
   assert(betInitCall);
@@ -119,7 +121,7 @@ void applyEncodingOptimization( CallInstr *v ) {
   assert(treeVarValue);
 
   auto *betOptHelper = getOrRealizeSequreOptimizationHelper(M, "bet_enc_opt", {treeVarValue->getType()}, {});
-  assert(betInitHelper);
+  if ( !betOptHelper ) missingOptimizationHelper(f, "mhe_enc_opt", "bet_enc_opt");
 
   auto *betOptCall = util::call(betOptHelper, {treeVarValue});
   assert(betOptCall);

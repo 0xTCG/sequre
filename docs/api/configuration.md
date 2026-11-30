@@ -41,7 +41,7 @@ See [TLS configuration](../user-guide/running-distributed.md#tls-configuration).
 
 | Variable | Default | Description |
 |---|---|---|
-| `CODON_BIN` | _(none)_ | Override the path to the `codon` binary used by the launcher |
+| `CODON_BIN` | _(none)_ | Override the path to the `codon` binary used by the launcher. At `import sequre` codon also loads a Sequre plugin it finds beside the program, in `CODON_PATH` or under its own prefix (a codon of another install), and takes that plugin's stdlib: the launcher warns of each |
 | `CODON_PYTHON` | _(detected by the launcher)_ | Path to the Python shared library, for Python interop. The launcher detects it through `python3` for `sequre run` and `sequre build`; a built binary that uses Python needs it set (see [libpython](../user-guide/troubleshooting.md#libpython-for-python-interop)). |
 | `SEQURE_PLUGIN_PATH` | `<prefix>/lib/codon/plugins/sequre` | The Sequre plugin directory the launcher passes to `codon` (must hold `plugin.toml`) |
 | `SEQURE_ALIGN_SHIM` | `<prefix>/lib/sequre_align64.so` | x86-64 Linux: the alignment shim the launcher preloads for `sequre run` and links into the binaries of `sequre build` (see [Segmentation fault in MHE code](../user-guide/troubleshooting.md#segmentation-fault-in-mhe-code-x86-64)). A built binary loads a file of the same name in codon's `lib` directory instead, if there is one (the launcher warns). |

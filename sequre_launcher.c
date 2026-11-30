@@ -86,10 +86,47 @@ static char *default_codon_path(const char *bindir) {
   return join_path(home, ".sequre/bin/codon");
 }
 
+/* The plugin directory `dir` spelled as Codon spells the plugin it finds through its search path at `import sequre`:
+ * the parent canonical (symlinks, `..` and `bin/../` resolved), the last component as given, without trailing slashes.
+ * Codon compares plugin paths as strings, so any other spelling of the directory loaded the plugin a second time
+ * (M-TOOL-32). `dir` itself where its parent cannot be resolved. */
+static char *codon_spelling(const char *dir) {
+  char *copy = strdup(dir);
+  if (!copy) {
+    return NULL;
+  }
+  size_t n = strlen(copy);
+  while (n > 1 && copy[n - 1] == '/') {
+    copy[--n] = '\0';
+  }
+  char *slash = strrchr(copy, '/');
+  const char *name = slash ? slash + 1 : copy;
+  char resolved[PATH_MAX];
+  char *spelled = NULL;
+  if (!*name || !strcmp(name, ".") || !strcmp(name, "..")) {
+    if (realpath(copy, resolved)) {
+      spelled = strdup(resolved);
+    }
+  } else {
+    const char *parent = ".";
+    if (slash == copy) {
+      parent = "/";
+    } else if (slash) {
+      *slash = '\0';
+      parent = copy;
+    }
+    if (realpath(parent, resolved)) {
+      spelled = join_path(strcmp(resolved, "/") ? resolved : "", name);
+    }
+  }
+  free(copy);
+  return spelled ? spelled : strdup(dir);
+}
+
 static char *default_plugin_path(const char *bindir) {
   const char *env = getenv("SEQURE_PLUGIN_PATH");
   if (env && *env) {
-    return strdup(env);
+    return codon_spelling(env);
   }
 
   /* The plugin relative to this executable (<bindir>/../lib/codon/plugins/sequre), so the launcher works from any
@@ -100,7 +137,9 @@ static char *default_plugin_path(const char *bindir) {
     int found = path_exists(toml);
     free(toml);
     if (found) {
-      return p;
+      char *spelled = codon_spelling(p);
+      free(p);
+      return spelled;
     }
     free(p);
   }
@@ -108,6 +147,133 @@ static char *default_plugin_path(const char *bindir) {
   /* Fallback: let codon resolve the plugin by name, relative to the codon binary it loads
    * (<codon-bin-dir>/../lib/codon/plugins/sequre/plugin.toml). */
   return strdup("sequre");
+}
+
+/* The directory of the codon executable `codon` names as codon finds it (symlinks resolved), through PATH for a bare
+ * name as execvp searches it, or NULL. */
+static char *codon_directory(const char *codon) {
+  char resolved[PATH_MAX];
+  int found = 0;
+  if (strchr(codon, '/')) {
+    found = realpath(codon, resolved) != NULL;
+  } else {
+    const char *path = getenv("PATH");
+    while (!found && path && *path) {
+      size_t len = strcspn(path, ":");
+      char cand[PATH_MAX];
+      int n = len ? snprintf(cand, sizeof(cand), "%.*s/%s", (int)len, path, codon)
+                  : snprintf(cand, sizeof(cand), "%s", codon);
+      if (n > 0 && (size_t)n < sizeof(cand) && access(cand, X_OK) == 0) {
+        found = realpath(cand, resolved) != NULL;
+      }
+      path += len;
+      if (*path == ':') {
+        path++;
+      }
+    }
+  }
+  char *slash = found ? strrchr(resolved, '/') : NULL;
+  if (!slash) {
+    return NULL;
+  }
+  *slash = '\0';
+  return strdup(resolved);
+}
+
+/* Whether codon finds a module named sequre in `dir` itself (sequre.codon, sequre/__init__.codon, or their .py
+ * forms), in which case it looks for no plugin there. */
+static int module_beside(const char *dir) {
+  static const char *names[] = {"sequre.codon", "sequre/__init__.codon", "sequre.py", "sequre/__init__.py"};
+  int found = 0;
+  for (size_t i = 0; i < sizeof(names) / sizeof(*names) && !found; i++) {
+    char *p = join_path(dir, names[i]);
+    found = path_exists(p);
+    free(p);
+  }
+  return found;
+}
+
+/* At `import sequre` codon looks for a plugin named sequre beside the importing file, in CODON_PATH, and in its own
+ * prefix's stdlib and plugin directories (codon/parser/common.cpp, getImportFile). It loads one it finds there as well
+ * as the plugin --plugin names, and takes that plugin's stdlib first. Warns of each such directory other than the
+ * plugin passed (M-TOOL-33): a Sequre checkout beside the program, a CODON_BIN or a symlinked bin/codon of another
+ * install. `input` is the program's file. */
+static void warn_other_plugin(const char *codon, const char *plugin_path, const char *input) {
+  struct stat passed;
+  char *passed_toml = join_path(plugin_path, "plugin.toml");
+  int known = passed_toml && path_exists(passed_toml) && stat(plugin_path, &passed) == 0;
+  free(passed_toml);
+  if (!known) {
+    return;
+  }
+
+  /* The places, in codon's order, and what to do about a plugin there */
+  enum { PLACES = 7 };
+  char *bases[PLACES] = {NULL};
+  const char *places[PLACES] = {NULL};
+  const char *advice[PLACES] = {NULL};
+  int n = 0;
+  char *dir = strdup(input);
+  char *slash = dir ? strrchr(dir, '/') : NULL;
+  if (slash) {
+    slash[slash == dir ? 1 : 0] = '\0';
+  } else {
+    free(dir);
+    dir = strdup(".");
+  }
+  if (dir && !module_beside(dir)) {
+    bases[n] = dir;
+    places[n] = "the program's directory";
+    advice[n++] = "Rename that directory, or move the program.";
+  } else {
+    free(dir);
+  }
+  const char *codon_path = getenv("CODON_PATH");
+  if (codon_path && *codon_path) {
+    bases[n] = strdup(codon_path);
+    places[n] = "CODON_PATH";
+    advice[n++] = "Point CODON_PATH elsewhere.";
+  }
+  char *codon_dir = codon_directory(codon);
+  if (codon_dir) {
+    static const char *loci[] = {"../lib/codon/stdlib", "../stdlib", "stdlib", "../lib/codon/plugins", "../plugins"};
+    for (size_t i = 0; i < sizeof(loci) / sizeof(*loci); i++) {
+      bases[n] = join_path(codon_dir, loci[i]);
+      places[n] = "codon's own prefix";
+      advice[n++] = "Use the codon of the plugin you mean (CODON_BIN, SEQURE_PLUGIN_PATH).";
+    }
+    free(codon_dir);
+  }
+
+  dev_t devs[PLACES];
+  ino_t inos[PLACES];
+  int warned = 0;
+  for (int i = 0; i < n; i++) {
+    char *own = bases[i] ? join_path(bases[i], "sequre") : NULL;
+    char *toml = own ? join_path(own, "plugin.toml") : NULL;
+    char *init = own ? join_path(own, "stdlib/sequre/__init__.codon") : NULL;
+    struct stat a;
+    if (path_exists(toml) && path_exists(init) && stat(own, &a) == 0 &&
+        (a.st_dev != passed.st_dev || a.st_ino != passed.st_ino)) {
+      int again = 0;
+      for (int j = 0; j < warned; j++) {
+        again |= devs[j] == a.st_dev && inos[j] == a.st_ino;
+      }
+      if (!again) {
+        char resolved[PATH_MAX];
+        devs[warned] = a.st_dev;
+        inos[warned++] = a.st_ino;
+        fprintf(stderr,
+                "warning: %s holds another Sequre plugin, %s: at `import sequre` codon loads it as well and takes "
+                "its stdlib, not the stdlib of %s. %s\n",
+                places[i], realpath(own, resolved) ? resolved : own, plugin_path, advice[i]);
+      }
+    }
+    free(init);
+    free(toml);
+    free(own);
+    free(bases[i]);
+  }
 }
 
 /* The alignment shim to use, or NULL: SEQURE_ALIGN_SHIM, else <bindir>/../lib/sequre_align64.so. NULL when
@@ -808,10 +974,11 @@ int main(int argc, char **argv) {
     free(toml);
     if (!found) {
       fprintf(stderr, "error: SEQURE_PLUGIN_PATH=%s has no plugin.toml: it must be the Sequre plugin directory\n",
-              plugin_path);
+              plugin_env);
       return 1;
     }
   }
+  warn_other_plugin(codon, plugin_path, argv[input]);
 
   size_t pn = strlen(plugin_path) + sizeof("--plugin=");
   char *plugin_arg = malloc(pn);

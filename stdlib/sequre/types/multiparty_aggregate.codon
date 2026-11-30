@@ -14,13 +14,19 @@ from sequre.types.builtin import *
 from sequre.types.ciphertensor import Ciphertensor, MATMUL_VIA_MPC
 from sequre.utils.io import read_ndarray
 from sequre.types.utils import double_to_fp, fp_to_double
-from sequre.constants import HE_ENC_COST_ESTIMATE, MHE_MUL_TO_ADD_THRESHOLD, MPC_MODULUS_BITS, MPC_NBIT_F, ENC_ROW
+from sequre.constants import HE_ENC_COST_ESTIMATE, MHE_MUL_TO_ADD_THRESHOLD, MPC_MODULUS_BITS, MPC_NBIT_F, ENC_ROW, ENC_COL
 
 
 # Fixed point of the shares MPA.reveal masks (_masked_plain_share): twice the MPC fraction bits, and as many integer
 # bits as the field leaves once the compute parties' shares are summed (MPA._plain_encoding), so masking adds no
 # range limit a float share would plausibly hit (|x| < 2^105 with 192-bit fields and up to seven compute parties)
 MPA_REVEAL_FRAC_BITS: Static[int] = 2 * MPC_NBIT_F
+
+# Where an MPA-valued setitem takes a side's ciphertexts from (MPA._setitem_operand)
+MPA_SETITEM_NONE: Static[int] = -1        # it holds none
+MPA_SETITEM_HELD: Static[int] = 0         # the ciphertexts it holds: encrypted shares, or the aggregate
+MPA_SETITEM_ENCRYPTION: Static[int] = 1   # its encrypted share, aggregated
+MPA_SETITEM_CLEAR: Static[int] = 2        # its share in the clear, encrypted (and aggregated for an aggregate)
 
 
 # Multiparty aggregate
@@ -120,8 +126,8 @@ class MPA[S, dtype]:
             if not isinstance(_plain_val, ndarray):
                 _plain = array([_plain_val])
             elif isinstance(adj_index, Tuple[slice, slice]):
-                # A block: a copy (a NumPy view would share the parent's share, which the MPA-valued setitem writes in
-                # place)
+                # A block: a copy, as T's (a row or a row slice is a view of the share, which no setitem writes in
+                # place: they copy what they write first)
                 _plain = _plain_val.copy()
             else:
                 _plain = _plain_val
@@ -137,23 +143,232 @@ class MPA[S, dtype]:
             self._aggregate._getitem(mpc, adj_index) if self.has_aggregate() else Ciphertensor[Ciphertext]())
 
     def __setitem__(self, index, other: MPA):
+        # T[index] = V writes one representation W of the MPA T and leaves T holding W and nothing else ("Write one,
+        # drop stale", the user's choice, 2026-11-29). W is the representation T + V would hold, by _add's order: the
+        # shares in the clear if both hold them; else the aggregate if both hold it; else encrypted shares if each holds
+        # one or a share in the clear to encrypt; else the aggregate, after aggregating the side without it (one round
+        # among the compute parties). Where _add adds an aggregate into the hub's encrypted share alone, the setitem
+        # aggregates instead, so that every compute party does the same work. Writing each representation V holds into
+        # the same one of T left T's other ones as they were, which reveal read, or asserted where T lacked one
+        # (M-MP-38).
+        # What is written gets storage of its own first, so an MPA sharing storage with T (a view's parent, the operand
+        # of m + c) is left as it was; V's ciphertexts are copied, so neither a later write into T nor a refresh here
+        # reaches V (V may gain the encryption or aggregate T + V would give it). A share in the clear is encrypted in
+        # the layout of the other side's ciphertexts, a vector's as a vector. An assignment that raises (a shape mismatch, a layout
+        # Ciphertensor's setitem does not implement) raises at every compute party before any HE work or round, and
+        # leaves T as it was. The index is checked at every party, CP0 included; the compute parties are expected to
+        # hold both MPAs alike (M-MP-28).
         mpc = self._mpc
-        # The index is checked at every party, CP0 included (an int out of range raises IndexError alike)
         adj_index = self._adjust_indices(index)
         if mpc.pid == 0:
             return
-        
-        if other.has_plain():
-            assert self.has_plain(), "MPA: cannot set MPA with plain value into MPA without plain value"
-            self._plain[adj_index] = other._plain
-        
-        if other.has_encryption():
-            assert self.has_encryption(), "MPA: cannot set MPA with encryption into MPA without encryption"
-            self._encryption._setitem(mpc, adj_index, other._encryption)
-        
-        if other.has_aggregate():
-            assert self.has_aggregate(), "MPA: cannot set MPA with aggregate into MPA without aggregate"
-            self._aggregate._setitem(mpc, adj_index, other._aggregate)
+
+        if other.is_empty() or self.is_empty():
+            # An MPA of no elements (an empty slice) holds no representation: only an empty selection takes it
+            if not (other.is_empty() and (self.is_empty() or Ciphertensor._count(MPA[S, dtype]._region_shape(adj_index, self.shape)) == 0)):
+                raise ValueError("MPA: a value of no elements cannot be set into a selection with elements, nor elements into an empty MPA")
+            return
+
+        if self.has_plain() and other.has_plain():
+            plain = self._plain.copy()
+            plain[adj_index] = other._plain
+            self._hold_only(plain, Ciphertensor[Ciphertext](), Ciphertensor[Ciphertext]())
+            return
+
+        aggregates = (self.has_aggregate() and other.has_aggregate()) or not (self.has_distributed() and other.has_distributed())
+        shape = self.shape
+        selected = MPA[S, dtype]._region_shape(adj_index, shape)
+        value_shape = list(other.shape)
+        if MPA[S, dtype]._without_leading_ones(value_shape) != MPA[S, dtype]._without_leading_ones(selected):
+            raise ValueError(f"MPA: cannot set a value of shape {value_shape} into a selection of shape {selected}")
+
+        # Where each side's W comes from, as (source, its ciphertexts or the layout of the ones to make). Tried in order:
+        # what both hold (for an aggregate, an encryption is summed), then a share in the clear encrypted in the layout
+        # of the other side's
+        target_held = self._setitem_source(aggregates)
+        value_held = other._setitem_source(aggregates)
+        sources = List[Tuple[Tuple[int, Ciphertensor[Ciphertext]], Tuple[int, Ciphertensor[Ciphertext]]]]()
+        if target_held[0] != MPA_SETITEM_NONE and value_held[0] != MPA_SETITEM_NONE:
+            sources.append((target_held, value_held))
+        if target_held[0] != MPA_SETITEM_NONE and other.has_plain():
+            sources.append((target_held, (MPA_SETITEM_CLEAR, other._share_layout(target_held[1], True))))
+        if self.has_plain() and value_held[0] != MPA_SETITEM_NONE:
+            sources.append(((MPA_SETITEM_CLEAR, self._share_layout(value_held[1], False)), value_held))
+        chosen = 0
+        while chosen < len(sources) and not MPA[S, dtype]._setitem_fits(mpc, adj_index, shape[0], sources[chosen][0][1], sources[chosen][1][1]):
+            chosen += 1
+        if chosen == len(sources):
+            raise NotImplementedError("MPA: setting a value of this layout is not implemented (diagonal storage; a row-wise encrypted row into column-wise storage or the reverse, with no share in the clear to encrypt in the other's layout; two or more elements of a row of column-wise shares into a vector stored otherwise, whose share in the clear is encrypted as a vector)")
+
+        t, v = MPA[S, dtype]._storage_operands(
+            self._setitem_operand(sources[chosen][0], aggregates, False),
+            other._setitem_operand(sources[chosen][1], aggregates, True))
+        target = MPA[S, dtype]._own_list(t)
+        value = v.copy()
+        # An aggregate is the same ciphertexts at every compute party, an encrypted share each party's own
+        target._is_broadcast = aggregates
+        value._is_broadcast = aggregates
+        MPA[S, dtype]._setitem_storage(mpc, adj_index, shape[0], target, value, True)
+        if aggregates:
+            self._hold_only(empty_ndarray(dtype, static.len(S)), Ciphertensor[Ciphertext](), target)
+        else:
+            self._hold_only(empty_ndarray(dtype, static.len(S)), target, Ciphertensor[Ciphertext]())
+
+    def _hold_only(self, plain: ndarray, encryption: Ciphertensor[Ciphertext], aggregate: Ciphertensor[Ciphertext]):
+        self._plain = plain
+        self._encryption = encryption
+        self._aggregate = aggregate
+
+    def _setitem_source(self, aggregates: bool) -> Tuple[int, Ciphertensor[Ciphertext]]:
+        # What an MPA-valued setitem takes from this MPA as it holds it: with aggregates (W the aggregate), the
+        # aggregate, or else the encryption to sum (its sum is stored as it is); otherwise the encryption
+        if aggregates:
+            if self.has_aggregate():
+                return (MPA_SETITEM_HELD, self._aggregate)
+            if self.has_encryption():
+                return (MPA_SETITEM_ENCRYPTION, self._encryption)
+        elif self.has_encryption():
+            return (MPA_SETITEM_HELD, self._encryption)
+        return (MPA_SETITEM_NONE, Ciphertensor[Ciphertext]())
+
+    def _share_layout(self, partner: Ciphertensor[Ciphertext], as_value: bool) -> Ciphertensor[Ciphertext]:
+        # The layout (a placeholder) of this share in the clear encrypted to meet partner's ciphertexts in a setitem: a
+        # matrix column-wise where partner is, else row-wise; a vector row-wise, its only layout, except as a value set
+        # into column-wise storage, which takes it as a column of it
+        columnwise = partner.ndim == 2 and partner._transposed
+        if static.len(S) == 1:
+            columnwise = columnwise and as_value
+            n = self._plain.shape[0]
+            stored = [n, 1] if columnwise else [n]
+        else:
+            rows, cols = self._plain.shape
+            stored = [cols, rows] if columnwise else [rows, cols]
+        layout = Ciphertensor[Ciphertext].placeholder(stored, self._mpc.mhe.crypto_params.params.slots())
+        layout._transposed = columnwise
+        return layout
+
+    def _encrypted_as(self, layout: Ciphertensor[Ciphertext]) -> Ciphertensor[Ciphertext]:
+        # This share in the clear encrypted in a layout of _share_layout
+        mpc = self._mpc
+        if static.len(S) == 1:
+            if layout.ndim == 1:
+                return Ciphertensor[Ciphertext].enc(mpc, self._plain, encoding=ENC_ROW)
+            column = Ciphertensor[Ciphertext].enc(mpc, self._plain.reshape((len(self._plain), 1)), encoding=ENC_ROW)
+            column._transposed = True
+            return column
+        else:
+            return Ciphertensor[Ciphertext].enc(mpc, self._plain, encoding=ENC_COL if layout._transposed else ENC_ROW)
+
+    def _encrypt_stores_as(self, layout: Ciphertensor[Ciphertext]) -> bool:
+        # Whether encrypt() would store the share in the clear as layout does (_encrypted_share)
+        if static.len(S) == 1:
+            return layout.ndim == 1
+        else:
+            encoding = self._mpc.default_ciphertensor_encoding
+            if not encoding:
+                rows, cols = self._plain.shape
+                encoding = ENC_ROW if rows <= cols else ENC_COL
+            return encoding == (ENC_COL if layout._transposed else ENC_ROW)
+
+    def _setitem_operand(self, source: Tuple[int, Ciphertensor[Ciphertext]], aggregates: bool, keep: bool) -> Ciphertensor[Ciphertext]:
+        # The ciphertexts of W that source (_setitem_source, or _share_layout's) names; with keep (the value), cached on
+        # this MPA where they are what encrypt() or aggregate() would cache
+        mpc = self._mpc
+        kind, ciphertensor = source
+        if kind == MPA_SETITEM_HELD:
+            return ciphertensor
+        if kind == MPA_SETITEM_ENCRYPTION:
+            if not keep:
+                return ciphertensor.aggregate(mpc)
+            self.aggregate()
+            return self._aggregate
+        # Cached only where encrypt() and aggregate() would compute it: not beside an encryption or aggregate in another
+        # layout, which they would keep
+        if keep and not self.has_encryption() and not (aggregates and self.has_aggregate()) and self._encrypt_stores_as(ciphertensor):
+            if aggregates:
+                self.aggregate()
+                return self._aggregate
+            self.encrypt()
+            return self._encryption
+        encrypted = self._encrypted_as(ciphertensor)
+        return encrypted.aggregate(mpc) if aggregates else encrypted
+
+    @staticmethod
+    def _storage_operands(target: Ciphertensor[Ciphertext], value: Ciphertensor[Ciphertext]) -> Tuple[Ciphertensor[Ciphertext], Ciphertensor[Ciphertext]]:
+        # target and value as Ciphertensor's setitem takes them, where the same ciphertexts hold the same values in the
+        # same slots: a 1 x n matrix in diagonal storage (its one diagonal is its row) row-wise; one element in either
+        # orientation; one stored row set into a vector as a vector
+        if target._diagonal_contiguous and not target._diagonal_layout():
+            target = target.copy(shallow=True)
+            target._diagonal_contiguous = False
+            target._skinny = False
+        if value._diagonal_contiguous and not value._diagonal_layout():
+            value = value.copy(shallow=True)
+            value._diagonal_contiguous = False
+            value._skinny = False
+        if value.ndim == 2 and target.ndim == 2 and value.shape == [1, 1]:
+            value = value.copy(shallow=True)
+            value._transposed = target._transposed
+        elif value.ndim == 2 and target.ndim == 1 and value.shape[0] == 1:
+            value = value.copy(shallow=True)
+            value.shape = [value.shape[1]]
+            value._transposed = False
+            value._reset_chunk_size()
+        return target, value
+
+    @staticmethod
+    def _setitem_storage(mpc, index, length: int, target: Ciphertensor[Ciphertext], value: Ciphertensor[Ciphertext], write: bool):
+        # target[index] = value, index as _adjust_indices gives it (length: the MPA's first dimension), or with write off
+        # only Ciphertensor's checks of it, which raise before any HE work. A 1-dim MPA kept in 2-dim storage (a row of
+        # column-wise shares, [n, 1] flagged transposed) is indexed along its logical row or column.
+        if static.len(S) == 1:
+            if target.ndim == 2:
+                start, stop = Ciphertensor._range_of(index, length)
+                rows, _ = target.actual_shape
+                line = (slice(0, 1, 1), slice(start, stop, 1)) if rows == 1 else (slice(start, stop, 1), slice(0, 1, 1))
+                if write:
+                    target._setitem(mpc, line, value)
+                else:
+                    target._setitem_masked(mpc, line, value)
+                return
+        if write:
+            target._setitem(mpc, index, value)
+        else:
+            target._setitem_masked(mpc, index, value)
+
+    @staticmethod
+    def _setitem_fits(mpc, index, length: int, target: Ciphertensor[Ciphertext], value: Ciphertensor[Ciphertext]) -> bool:
+        # Whether Ciphertensor's setitem takes value into target, from their layouts alone
+        try:
+            t, v = MPA[S, dtype]._storage_operands(target, value)
+            MPA[S, dtype]._setitem_storage(mpc, index, length, t, v, False)
+        except ValueError:
+            return False
+        except NotImplementedError:
+            return False
+        return True
+
+    @staticmethod
+    def _region_shape(index, shape) -> List[int]:
+        # The shape NumPy gives the entries at index (as _adjust_indices gives it) of an MPA of shape
+        if static.len(S) == 1:
+            start, stop = Ciphertensor._range_of(index, shape[0])
+            return [stop - start]
+        else:
+            r_start, r_stop, c_start, c_stop = MPA[S, dtype]._index_ranges(index, shape[0], shape[1])
+            if isinstance(index, int):
+                return [c_stop - c_start]
+            if isinstance(index, tuple):
+                if isinstance(index[0], int):
+                    return [c_stop - c_start]
+            return [r_stop - r_start, c_stop - c_start]
+
+    @staticmethod
+    def _without_leading_ones(shape: List[int]) -> List[int]:
+        i = 0
+        while i < len(shape) and shape[i] == 1:
+            i += 1
+        return shape[i:]
     
     def __setitem__(self, index, other: float):
         # The selected entries take the value in every representation the MPA holds, so that its value (the sum of the
@@ -424,7 +639,7 @@ class MPA[S, dtype]:
     def T(self):
         return MPA[S, dtype]._from_parts(
             self._mpc,
-            # A copy: a NumPy view would share this MPA's share, which setitems write in place
+            # A copy, as a block's (getitem)
             self._plain.T.copy() if self.has_plain() else self._plain,
             self._encryption.T,
             self._aggregate.T)

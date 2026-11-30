@@ -2291,10 +2291,10 @@ void Debugger::run( Module *M ) {
       // The calls the pass inserts are in a module that the package brings in (from sequre import debug). A program
       // that takes the attribute from sequre.attributes has not loaded it.
       if ( !shared.findFunction(helperModules, "entering") ) {
-        try {
-          M->parseCode("import sequre.debugger\n");
-        } catch ( const codon::exc::ParserException & ) {
-        }
+        auto failure = importOnDemand(M, "sequre.debugger");
+        if ( !failure.empty() )
+          refuse(f, "the checks are in the module sequre.debugger, which this program does not load, and importing it "
+                    "failed:" + failure);
         if ( !shared.findFunction(helperModules, "entering") )
           refuse(f, "the checks are in the module sequre.debugger, which this program does not load: take the "
                     "attribute from the package (from sequre import debug)");

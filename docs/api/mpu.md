@@ -65,7 +65,7 @@ All standard arithmetic and comparison operators are supported. They dispatch to
 | `a ** n` | Integer exponentiation: additive mode as [`MPA ** n`](mpa.md) (the power of the value), partition mode each partition's power |
 | `-a` | Negation |
 | `a > b`, `a < b` | Comparisons (vs. scalars): local at each owner for a partition-mode MPU every compute party holds in the clear, otherwise the secure comparison in MPC (see [switching](../user-guide/switching.md#comparisons)) |
-| `a[i]`, `a[i] = v` | Indexing and slicing (as for [MPP](mpp.md) or [MPA](mpa.md)) |
+| `a[i]`, `a[i] = v` | Indexing and slicing (as for [MPP](mpp.md) or [MPA](mpa.md)). In additive mode an element set from an encrypted value leaves the MPU's share encrypted (`v[0] += s` with an encrypted `s`); a partition-mode value cannot be set into an additive MPU, or the reverse |
 
 ## Methods
 

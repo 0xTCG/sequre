@@ -11,7 +11,18 @@
 #   run             `sequre run examples/addmul.codon --local`, with the MHE setup (the alignment shim), prints
 #                   the results and leaves no socket file behind
 #   build           `sequre build examples/addmul.codon`: the launcher runs the codon and the plugin of its own install
-#                   (it finds itself), and on x86-64 Linux the shim comes before libcodonrt in the binary's NEEDED list
+#                   (it finds itself), naming the plugin as Codon spells it (its plugins directory canonical), and on
+#                   x86-64 Linux the shim comes before libcodonrt in the binary's NEEDED list
+#   one-load        the compiler runs each of Sequre's passes once in a program that imports the package, through the
+#                   launcher and through the install's codon with --plugin=sequre (Codon loads a plugin again for each
+#                   new spelling of its path); counted in the passes' timer lines (CODON_DEBUG=t)
+#   other-plugin    the launcher warns of a Sequre plugin other than the one it passes where codon looks for one at
+#                   `import sequre`: under codon's own prefix (SEQURE_PLUGIN_PATH set to a copy of the install's plugin
+#                   directory) and beside the program (a copy named sequre), and not of the install's own
+#   submodule       scripts/smoke_submodule.codon, which takes sequre from sequre.attributes and main from
+#                   sequre.runtime and never imports the package, built and run with 3 parties: a product in a @sequre
+#                   function gives the right value at every compute party (the compiler loads the module its rewrites
+#                   call), and main initializes that module behind the program's own imports (in the LLVM of a build)
 #   binary-N        the built binary, run directly in a clean environment (env -i: no LD_PRELOAD or CODON_PYTHON) with
 #                   the MHE setup and N parties (3 and 4), prints the results and leaves no socket file behind
 #   fixed-point-ring, fixed-point-field
@@ -184,7 +195,7 @@ if [ $rc -ne 0 ] || [ ! -x "$BIN" ]; then
   fail build "exit status $rc"
   BIN=
 elif ! grep -q -F "sequre: exec $PREFIX/bin/codon build " "$D/build.txt" ||
-     ! grep -q -F -- "--plugin=$PREFIX/bin/../lib/codon/plugins/sequre " "$D/build.txt"; then
+     ! grep -q -F -- "--plugin=$(cd "$PREFIX/lib/codon/plugins" && pwd -P)/sequre " "$D/build.txt"; then
   fail build "the launcher did not run its own install's codon and plugin: $(grep 'sequre: exec' "$D/build.txt" | cut -c1-200)"
 elif [ "$PLATFORM" = "linux-x86_64" ] && command -v readelf > /dev/null 2>&1; then
   needed=$(readelf -d "$BIN" | awk '/NEEDED/ { gsub(/[][]/, "", $NF); print $NF }' | tr '\n' ' ')
@@ -194,6 +205,96 @@ elif [ "$PLATFORM" = "linux-x86_64" ] && command -v readelf > /dev/null 2>&1; th
   esac
 else
   ok build
+fi
+
+# one-load
+D=$WORK/one-load
+mkdir -p "$D"
+printf 'from sequre import sequre\nprint("loaded")\n' > "$D/load.codon"
+(cd "$D" && run_timeout "$TIMEOUT" env CODON_DEBUG=t "$SEQURE" build -llvm load.codon -o launcher.ll \
+  > launcher.txt 2>&1 < /dev/null)
+launcher_rc=$?
+(cd "$D" && run_timeout "$TIMEOUT" env CODON_DEBUG=t "$PREFIX/bin/codon" build -llvm -numerics=c \
+  --disable-opt=core-pythonic-list-addition-opt --plugin=sequre load.codon -o bare.ll > bare.txt 2>&1 < /dev/null)
+bare_rc=$?
+counts=
+for log in launcher bare; do
+  for pass in sequre-debugger sequre-mhe-opt sequre-expressiveness-transformation; do
+    n=$(grep -c -E "ir pass +: $pass = " "$D/$log.txt")
+    [ "$n" -eq 1 ] || counts="$counts $log: $pass ran $n times;"
+  done
+done
+if [ $launcher_rc -ne 0 ] || [ $bare_rc -ne 0 ]; then
+  tail -5 "$D/launcher.txt" "$D/bare.txt" | sed 's/^/      /'
+  fail one-load "the program did not compile (exit status $launcher_rc through the launcher, $bare_rc bare)"
+elif [ -n "$counts" ]; then
+  fail one-load "${counts# }"
+else
+  ok one-load "each Sequre pass ran once, through the launcher and through codon --plugin=sequre"
+fi
+
+# other-plugin
+D=$WORK/other-plugin
+mkdir -p "$D/plugin"
+cp "$PREFIX/lib/codon/plugins/sequre/plugin.toml" "$D/plugin/"
+ln -s "$PREFIX/lib/codon/plugins/sequre/stdlib" "$D/plugin/stdlib"
+ln -s "$PREFIX/lib/codon/plugins/sequre/build" "$D/plugin/build"
+(cd "$D" && run_timeout "$TIMEOUT" env CODON_DEBUG=0 SEQURE_PLUGIN_PATH="$D/plugin" "$SEQURE" build -llvm \
+  "$WORK/one-load/load.codon" -o "$D/load.ll" > log.txt 2>&1 < /dev/null)
+rc=$?
+# A copy of the plugin directory named sequre beside a program (a checkout built in place), which needs no Sequre
+mkdir -p "$D/beside/sequre"
+cp "$D/plugin/plugin.toml" "$D/beside/sequre/"
+ln -s "$PREFIX/lib/codon/plugins/sequre/stdlib" "$D/beside/sequre/stdlib"
+ln -s "$PREFIX/lib/codon/plugins/sequre/build" "$D/beside/sequre/build"
+echo 'print("beside")' > "$D/beside/beside.codon"
+(cd "$D/beside" && run_timeout "$TIMEOUT" env CODON_DEBUG=0 "$SEQURE" build -llvm beside.codon -o beside.ll \
+  > log.txt 2>&1 < /dev/null)
+beside_rc=$?
+warning="warning: codon's own prefix holds another Sequre plugin"
+beside_warning="warning: the program's directory holds another Sequre plugin"
+if [ $rc -ne 0 ] || ! grep -q -F "$warning" "$D/log.txt"; then
+  tail -5 "$D/log.txt" | sed 's/^/      /'
+  fail other-plugin "no warning for a second plugin under codon's prefix (exit status $rc)"
+elif [ $beside_rc -ne 0 ] || ! grep -q -F "$beside_warning" "$D/beside/log.txt"; then
+  tail -5 "$D/beside/log.txt" | sed 's/^/      /'
+  fail other-plugin "no warning for a second plugin beside the program (exit status $beside_rc)"
+elif grep -q -F "another Sequre plugin" "$WORK/build/build.txt"; then
+  fail other-plugin "a warning for the install's own plugin"
+else
+  ok other-plugin "warned of the second plugin under codon's prefix and beside the program, not of the install's own"
+fi
+
+# submodule
+D=$WORK/submodule
+mkdir -p "$D"
+(cd "$D" && run_timeout "$TIMEOUT" env CODON_DEBUG=0 "$SEQURE" build "$REPO/scripts/smoke_submodule.codon" \
+  -o "$D/submodule" > build.txt 2>&1 < /dev/null)
+rc=$?
+if [ $rc -ne 0 ] || [ ! -x "$D/submodule" ]; then
+  tail -10 "$D/build.txt" | sed 's/^/      /'
+  fail submodule "the program did not build (exit status $rc)"
+else
+  (cd "$D" && run_timeout "$TIMEOUT" env SEQURE_CP_COUNT=3 "$D/submodule" --local --skip-mhe-setup \
+    > log.txt 2>&1 < /dev/null)
+  rc=$?
+  # The order of the modules main initializes (their import functions, in the LLVM of a debug build, which keeps the
+  # calls): the module the compiler imports goes behind the program's own imports, which initialize what it imports
+  (cd "$D" && run_timeout "$TIMEOUT" env CODON_DEBUG=0 "$SEQURE" build -llvm "$REPO/scripts/smoke_submodule.codon" \
+    -o "$D/submodule.ll" > build-llvm.txt 2>&1 < /dev/null)
+  order=$(awk '/^define .*@main\.0\(/ { f = 1 } f && /^}/ { exit } f' "$D/submodule.ll" 2> /dev/null |
+    grep -o '_import_[A-Za-z0-9_]*_call' | sed -e 's/^_import_//' -e 's/_[0-9]*_call$//' | tr '\n' ' ')
+  if [ $rc -ne 0 ] || [ "$(grep -c 'submodule: ok' "$D/log.txt")" -ne 2 ]; then
+    grep -E 'submodule:|Error' "$D/log.txt" | head -10 | sed 's/^/      /'
+    fail submodule "exit status $rc"
+  else
+    case "$order" in
+      *" "*types_internal" ")
+        ok submodule "built without the package, the product right at every compute party, sequre.types.internal initialized last: $order" ;;
+      *)
+        fail submodule "main does not initialize sequre.types.internal behind the program's imports: ${order:-no import calls found}" ;;
+    esac
+  fi
 fi
 
 # fixed-point-ring, fixed-point-field

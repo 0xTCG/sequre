@@ -6,6 +6,18 @@
 
 namespace sequre {
 
+namespace {
+
+// Registers pass in pm once. Codon compares plugin paths as strings and loads a plugin again for another spelling of
+// the same directory (--plugin=sequre, then its own path at `import sequre`), calling addIRPasses again: registering
+// again gave each pass a second key, and every pass ran twice (M-TOOL-32).
+void registerOnce( codon::ir::transform::PassManager *pm, std::unique_ptr<codon::ir::transform::Pass> pass,
+                   const std::string &insertBefore ) {
+  if ( !pm->hasPass(pass->getKey()) ) pm->registerPass(std::move(pass), insertBefore);
+}
+
+} // namespace
+
 void Sequre::addIRPasses( codon::ir::transform::PassManager *pm, bool debug ) {
   // NOTE: ExpressivenessTransformations (and the MHEOptimizations pass chained
   // after it below) realize brand-new function subtrees when they rewrite secure
@@ -18,8 +30,8 @@ void Sequre::addIRPasses( codon::ir::transform::PassManager *pm, bool debug ) {
   // `core-folding-pass-group:2` is itself a folding group that runs after openmp
   // lowering -- so both left freshly realized `@par` loops unlowered.
   // `core-parallel-openmp` is present in every pipeline, so anchor to it.
-  pm->registerPass(std::make_unique<ExpressivenessTransformations>(), "core-parallel-openmp");
-  pm->registerPass(std::make_unique<MHEOptimizations>(), "sequre-expressiveness-transformation");
+  registerOnce(pm, std::make_unique<ExpressivenessTransformations>(), "core-parallel-openmp");
+  registerOnce(pm, std::make_unique<MHEOptimizations>(), "sequre-expressiveness-transformation");
   // The debugger goes before the two passes above, so that it follows the statements of @debug functions before
   // they are rewritten. It goes behind Codon's rewrites of source patterns (enumerate), which expect the loops as the
   // front end made them, and behind Codon's lowering passes; the plaintext versions of callees that the debugger is
@@ -33,7 +45,7 @@ void Sequre::addIRPasses( codon::ir::transform::PassManager *pm, bool debug ) {
       before = key;
       break;
     }
-  pm->registerPass(std::make_unique<Debugger>(), before);
+  registerOnce(pm, std::make_unique<Debugger>(), before);
 }
 
 } // namespace sequre
