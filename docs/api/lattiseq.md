@@ -25,12 +25,15 @@ Lattiseq is a ground-up Codon reimplementation of the Go-based [Lattigo](https:/
 | Name | logN | Slots | Q moduli | P moduli | Security |
 |---|---|---|---|---|---|
 | `PN12QP109` | 12 | 2048 | 2 | 1 | 128-bit |
-| `PN13QP218` | 13 | 4096 | 4 | 1 | 128-bit |
-| `PN14QP438` | 14 | 8192 | 8 | 2 | 128-bit |
-| `PN15QP880` | 15 | 16384 | 16 | 3 | 128-bit |
+| `PN13QP218` | 13 | 4096 | 6 | 1 | 128-bit |
+| `PN14QP438` | 14 | 8192 | 10 | 2 | 128-bit |
+| `PN15QP880` | 15 | 16384 | 18 | 3 | 128-bit |
 | `PN16QP1761` | 16 | 32768 | 34 | 4 | 128-bit |
 
-Each set has a corresponding `CI` (continuous integration) variant with smaller parameters for faster testing.
+`PN14QP438` is the default (`DEFAULT_PARAMS`). A ciphertext's highest level is one less than its number of Q moduli.
+
+`PN12QP109CI`, `PN13QP218CI` and `PN14QP438CI` are conjugate-invariant variants. They hold twice as many slots, for
+computations on real numbers only.
 
 The ring's CRT reconstruction (decoding to big integers, E2S, the refresh protocol) works at every level whose modulus
 fits the 512-bit integer in use: up to level 11 of `PN15QP880` and level 9 of `PN16QP1761` (the default `PN14QP438` fits
@@ -47,8 +50,8 @@ from sequre.lattiseq.ckks import new_parameters_from_literal
 from sequre.lattiseq.params import DEFAULT_PARAMS
 
 params = new_parameters_from_literal(DEFAULT_PARAMS)
-slots = params.slots()        # e.g. 4096
-max_level = params.max_level() # e.g. 7
+slots = params.slots()         # 8192 with the default parameters
+max_level = params.max_level() # 9
 ```
 
 ### `Plaintext` / `Ciphertext`
@@ -61,7 +64,7 @@ Performs homomorphic operations on ciphertexts:
 
 | Operation | Method |
 |---|---|
-| Add | `evaluator.add(ct1, ct2)` (operands on different scales are brought onto one scale first: [CKKS operations](../deep-dive-lattiseq/ckks-operations.md#addition)) |
+| Add | `evaluator.add(ct1, ct2)` (operands on different scales are brought onto one scale first: [CKKS operations](../developers/ckks-operations.md#addition)) |
 | Multiply | `evaluator.mul(ct1, ct2)` |
 | Relinearize | `evaluator.relinearize(ct)` |
 | Rescale | `evaluator.rescale(ct)` |
@@ -73,7 +76,7 @@ Encodes/decodes vectors of complex numbers into CKKS plaintexts. It computes in 
 
 ### `ExactEncoder`
 
-_Defined in `exact_encoder.codon`._ Encodes and decodes fixed-point values with an error that does not depend on their magnitude: only CKKS's own rounding of the coefficients remains (at most $N / (2\Delta)$ per slot). Built for protocols that hide values under large random masks. See [CKKS Operations](../deep-dive-lattiseq/ckks-operations.md#exact-encoding).
+_Defined in `exact_encoder.codon`._ Encodes and decodes fixed-point values with an error that does not depend on their magnitude: only CKKS's own rounding of the coefficients remains (at most $N / (2\Delta)$ per slot). Built for protocols that hide values under large random masks. See [CKKS operations](../developers/ckks-operations.md#exact-encoding).
 
 | Method | Description |
 |---|---|

@@ -6,15 +6,6 @@ _Defined in `stdlib/sequre/types/multiparty_partition.codon`_
 
 ---
 
-## Fields
-
-| Field | Description |
-|---|---|
-| `_mpc` | Reference to the MPC instance |
-| `_ratios` | List of per-party row counts |
-| `_local_data` | This party's local plaintext rows |
-| `_encryption_unified` | Encrypted version of the local data (`Ciphertensor[Ciphertext]`) |
-
 ## Construction
 
 ```python
@@ -32,7 +23,17 @@ mpp = MPP(mpc, local_ciphertensor)
 
 The compute parties' partitions may differ in size, and a party may hold no rows at all (a ratio of 0). Call every operation at every party, the trusted dealer and parties with empty partitions included: the parties take the same sequence of collective steps whatever their partitions hold.
 
-The compute parties may also hold their partitions differently: some in the clear and others encrypted (a *mixed cohort*, for example after `encrypt()` at some of them only), or some semi-encrypted with different blocks (the result of `A @ B.T` in the clear). Element-wise operations, powers, matrix products and sums handle any mix. Element-wise operations, powers, products with a plaintext matrix and sums within the partitions keep each party's own representation: a partition in the clear gives a result in the clear, an encrypted one an encrypted result. Sums across the partitions give a row the hub holds encrypted (see below). Products of two secret MPPs (`A.T @ B`, `A @ B.T`) encrypt the partitions in the clear of a mixed factor for the product, by public-key encryption; their results are encrypted. A product refreshes its encrypted operands, and each refresh is a council among the compute parties, so operations that may refresh (multiplications, powers, products) first agree on how every party holds its partition, in one round among the compute parties; a party that holds no encryption then runs the others' HE steps on placeholders. Element-wise sums and differences (`+`, `-`) of partitions of equal size need no round. A diagonal-encoded partition (from encrypting under the diagonal encoding, `ENC_DIAG`) is stored by its diagonals, not by rows, so an operation that would pad it to the most rows or cut it back at unequal ratios raises `NotImplementedError` at every compute party instead.
+
+## Mixed cohorts
+
+- The compute parties may also hold their partitions differently: some in the clear and others encrypted (a *mixed cohort*, for example after `encrypt()` at some of them only), or some semi-encrypted with different blocks (the result of `A @ B.T` in the clear).
+- Element-wise operations, powers, matrix products and sums handle any mix.
+- Element-wise operations, powers, products with a plaintext matrix and sums within the partitions keep each party's own representation: a partition in the clear gives a result in the clear, an encrypted one an encrypted result.
+- Sums across the partitions give a row the hub holds encrypted (see below).
+- Products of two secret MPPs (`A.T @ B`, `A @ B.T`) encrypt the partitions in the clear of a mixed factor for the product, by public-key encryption; their results are encrypted.
+- A product refreshes its encrypted operands, and each refresh is a council among the compute parties, so operations that may refresh (multiplications, powers, products) first agree on how every party holds its partition, in one round among the compute parties; a party that holds no encryption then runs the others' HE steps on placeholders.
+- Element-wise sums and differences (`+`, `-`) of partitions of equal size need no round.
+- A diagonal-encoded partition (from encrypting under the diagonal encoding, `ENC_DIAG`) is stored by its diagonals, not by rows, so an operation that would pad it to the most rows or cut it back at unequal ratios raises `NotImplementedError` at every compute party instead.
 
 ## One-dimensional MPPs and sums
 
@@ -95,15 +96,31 @@ The compute parties agree on how they hold their partitions in one round, and ea
 | `a + b` | Secure addition |
 | `a - b` | Secure subtraction |
 | `a * b` | Secure multiplication |
-| `a @ b` | Secure matrix multiplication. `A @ M` (M a plaintext matrix) and `A @ B.T` multiply each compute party's partition (padded to the most rows at unequal ratios, and cut back to the party's rows after); `A.T @ B` sums the per-party products and splits the sum by the result's rows among the compute parties, in HE for a row-wise or column-wise sum and through MPC for a diagonal-encoded one; `A @ B` goes through MPC. A product whose first factor's partitions are encrypted column-wise gives column-wise or row-wise partitions: a product by a plaintext matrix never takes the kernel whose result is diagonal-encoded, which a cut by rows cannot take, and one of two encrypted factors takes it and converts its result once through MPC (one round among the compute parties), as the next operations refuse diagonal storage: to row-wise partitions, or column-wise ones where each party's product has fewer columns than rows; where a compute party holds rows but fewer than the most, the conversion cuts each party's product to its rows on the shares. The column-wise partitions of an `A.T @ B` result (a column `X.T @ y`, or the kernels' layout) go into the next product, setitem or alignment as any column-wise partitions do |
+| `a @ b` | Secure matrix product; the kernel depends on the operands. See [Matrix products](#matrix-products) |
 | `a / b` | Division by scalar |
 | `a ** n` | Integer exponentiation |
 | `-a` | Negation |
-| `a > b` | Greater-than a public value: local at each compute party if all of them hold their partitions in the clear, otherwise the secure comparison through [MPC switching](../user-guide/switching.md#comparisons) |
+| `a > b` | Greater-than a public value: local at each compute party if all of them hold their partitions in the clear, otherwise the secure comparison through [MPC switching](../guides/switching.md#switches-that-happen-on-their-own) |
 | `a < b` | Less-than a public value, likewise |
-| `a[i]`, `a[i] = v` | Indexing and slicing, called at every party with the same index: rows (`a[i]`, `a[i:j]`), cells and column ranges (`a[i, j]`, `a[rows, cols]`), a column of a transposed MPP (`a.T[j]`), and an element of a 1-dim MPP (a held row or a column). Negative ints count from the end; an int out of range raises `IndexError` and a step other than 1 `NotImplementedError`, at every party. Each compute party takes its own rows of the range, whatever it holds (in the clear, encrypted row-wise or column-wise, semi-encrypted, nothing), and every compute party holds one refresh council per call. A setitem value is partitioned as the target's rows are (`ValueError` otherwise); a value in the clear is encrypted in the target's layout where the target is encrypted, and a 2-dim value encrypted in the other layout (row-wise into column-wise storage, or back) is converted through MPC first, at every compute party alike. These raise `NotImplementedError` at every compute party: diagonal-encoded partitions; a 1-dim value (a row) encrypted in another layout than the target's; into a semi-encrypted target, a cell or a column range (it takes whole rows) or an encrypted value, and an encrypted element into its block in the clear; a semi-encrypted value into a target that is not semi-encrypted or has other blocks. On a transposed MPP only `a.T[j]` and `a.T[rows, cols]` are implemented (row slices, other index pairs and setitems raise) |
+| `a[i]`, `a[i] = v` | Indexing and slicing, called at every party with the same index. See [Indexing and assignment](#indexing-and-assignment) |
 | `bool(a)` | Non-empty check |
 | `len(a)` | Length of first dimension |
+
+### Matrix products
+
+- Secure matrix multiplication.
+- `A @ M` (M a plaintext matrix) and `A @ B.T` multiply each compute party's partition (padded to the most rows at unequal ratios, and cut back to the party's rows after); `A.T @ B` sums the per-party products and splits the sum by the result's rows among the compute parties, in HE for a row-wise or column-wise sum and through MPC for a diagonal-encoded one; `A @ B` goes through MPC.
+- A product whose first factor's partitions are encrypted column-wise gives column-wise or row-wise partitions: a product by a plaintext matrix never takes the kernel whose result is diagonal-encoded, which a cut by rows cannot take, and one of two encrypted factors takes it and converts its result once through MPC (one round among the compute parties), as the next operations refuse diagonal storage: to row-wise partitions, or column-wise ones where each party's product has fewer columns than rows; where a compute party holds rows but fewer than the most, the conversion cuts each party's product to its rows on the shares.
+- The column-wise partitions of an `A.T @ B` result (a column `X.T @ y`, or the kernels' layout) go into the next product, setitem or alignment as any column-wise partitions do
+
+### Indexing and assignment
+
+- Indexing and slicing, called at every party with the same index: rows (`a[i]`, `a[i:j]`), cells and column ranges (`a[i, j]`, `a[rows, cols]`), a column of a transposed MPP (`a.T[j]`), and an element of a 1-dim MPP (a held row or a column).
+- Negative ints count from the end; an int out of range raises `IndexError` and a step other than 1 `NotImplementedError`, at every party.
+- Each compute party takes its own rows of the range, whatever it holds (in the clear, encrypted row-wise or column-wise, semi-encrypted, nothing), and every compute party holds one refresh council per call.
+- A setitem value is partitioned as the target's rows are (`ValueError` otherwise); a value in the clear is encrypted in the target's layout where the target is encrypted, and a 2-dim value encrypted in the other layout (row-wise into column-wise storage, or back) is converted through MPC first, at every compute party alike.
+- These raise `NotImplementedError` at every compute party: diagonal-encoded partitions; a 1-dim value (a row) encrypted in another layout than the target's; into a semi-encrypted target, a cell or a column range (it takes whole rows) or an encrypted value, and an encrypted element into its block in the clear; a semi-encrypted value into a target that is not semi-encrypted or has other blocks.
+- On a transposed MPP only `a.T[j]` and `a.T[rows, cols]` are implemented (row slices, other index pairs and setitems raise)
 
 ## Reveal and encryption
 
@@ -123,13 +140,30 @@ The compute parties agree on how they hold their partitions in one round, and ea
 | `.collect_and_execute_at(target_pid, op)` | Collective operation executed at target party |
 | `.aggregate()` | Aggregate to aligned uniform partition |
 | `.aggregate_at(target_pid)` | Aggregate all shares at specific party |
-| `.join()` | The whole cohort as one encryption, at every compute party: for a 2-dim MPP the parties agree on their partitions in one round, and partitions held in the clear are encrypted in the layout of the encrypted ones (row-wise as held if none is encrypted), so that a transposed MPP encrypted column-wise at some parties joins with the others. Encrypted layouts that differ, and diagonal storages, raise at every compute party (CP0 has returned by then). A vector's parts join with their transposed flags cleared |
+| `.join()` | The whole cohort as one encryption, at every compute party. See [Joining](#joining) |
 | `.join_at(target_pid)` | Join at specific target party |
 | `.broadcast_from(source_pid)` | Broadcast partition from source party |
-| `.broadcast(target)` | Spread a transposed vector of length 1, encrypted (such as a column's sum), over a transposed MPP encrypted at every compute party whose partitions all hold more than one element, their lengths all multiples of the slots or none. An element-wise operand whose ratios sum to 1 goes here; one it cannot take (a held row, such as a column sum; a non-transposed target, a partition of fewer than two elements, lengths that are multiples of the slots at some partitions only; either of them held in the clear at some party) raises `NotImplementedError` at every party (the state takes one round with every party, CP0 included), and an element-wise operation between a 2-dim and a 1-dim MPP does not compile |
-| `.align_ratios(ratios, force)` | The rows (a column's values) moved to other ratios (scaled to the rows with `force`), encrypted: the compute parties agree on one layout (one round; partitions in the clear are encrypted in that of the encrypted ones, row-wise if none is), every partition goes to the party holding the most rows, which joins row-wise partitions and splits them by whole stored rows (no HE), and moves column-wise partitions and a column's segments into each party's new rows (masked moves, refreshed in one council at every compute party), then sends each party its own. Every party, CP0 included, ends with the ratios and `_transposed`. Layouts that differ, and diagonal-encoded partitions, raise at every compute party alike |
+| `.broadcast(target)` | Spread an encrypted one-element column over the partitions of `target`. See [Broadcasting](#broadcasting) |
+| `.align_ratios(ratios, force)` | Move the rows to other ratios, encrypted. See [Aligning ratios](#aligning-ratios) |
 | `.sum(axis)` | Sum along axis: a column split within the partitions, a row at the hub across them (see [One-dimensional MPPs and sums](#one-dimensional-mpps-and-sums)). Call it at every party |
 | `.dot(axis)` | `(x * x).sum(axis)` |
+
+### Joining
+
+- The whole cohort as one encryption, at every compute party: for a 2-dim MPP the parties agree on their partitions in one round, and partitions held in the clear are encrypted in the layout of the encrypted ones (row-wise as held if none is encrypted), so that a transposed MPP encrypted column-wise at some parties joins with the others.
+- Encrypted layouts that differ, and diagonal storages, raise at every compute party (CP0 has returned by then).
+- A vector's parts join with their transposed flags cleared
+
+### Broadcasting
+
+- Spread a transposed vector of length 1, encrypted (such as a column's sum), over a transposed MPP encrypted at every compute party whose partitions all hold more than one element, their lengths all multiples of the slots or none.
+- An element-wise operand whose ratios sum to 1 goes here; one it cannot take (a held row, such as a column sum; a non-transposed target, a partition of fewer than two elements, lengths that are multiples of the slots at some partitions only; either of them held in the clear at some party) raises `NotImplementedError` at every party (the state takes one round with every party, CP0 included), and an element-wise operation between a 2-dim and a 1-dim MPP does not compile
+
+### Aligning ratios
+
+- The rows (a column's values) moved to other ratios (scaled to the rows with `force`), encrypted: the compute parties agree on one layout (one round; partitions in the clear are encrypted in that of the encrypted ones, row-wise if none is), every partition goes to the party holding the most rows, which joins row-wise partitions and splits them by whole stored rows (no HE), and moves column-wise partitions and a column's segments into each party's new rows (masked moves, refreshed in one council at every compute party), then sends each party its own.
+- Every party, CP0 included, ends with the ratios and `_transposed`.
+- Layouts that differ, and diagonal-encoded partitions, raise at every compute party alike
 
 ## Shape manipulation
 
@@ -154,11 +188,11 @@ The compute parties agree on how they hold their partitions in one round, and ea
 
 | Method | Description |
 |---|---|
-| `.via_mpc(fn, *args)` | Execute function through the [MPC layer](../user-guide/switching.md) (converts to Sharetensor, runs fn, converts back) |
+| `.via_mpc(fn, *args)` | Execute function through the [MPC layer](../guides/switching.md) (converts to Sharetensor, runs fn, converts back) |
 | `.sign(*args)` | Secure sign function |
 
 !!! info
-    Comparisons (`>`, `<`) and certain `matmul` cases automatically use `via_mpc` under the hood, and a product with a plaintext matrix may under `AllowMPCSwitch`. See the [MPC ↔ MHE Switching](../user-guide/switching.md) page.
+    Comparisons (`>`, `<`) and certain `matmul` cases automatically use `via_mpc` under the hood, and a product with a plaintext matrix may under `AllowMPCSwitch`. See the [MPC and MHE switching](../guides/switching.md) page.
 
 ## Conversion and creation
 

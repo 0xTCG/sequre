@@ -36,7 +36,7 @@ model = LinReg(initial_weights, optimizer="bgd")      # with initial weights
 | Attribute | Type | Description |
 |---|---|---|
 | `coef_` | `T` | Learned weight vector (including bias) |
-| `optimizer` | `str` | `"bgd"` (batch), `"mbgd"` (mini-batch), or `""` (auto: closed-form if features < 4) |
+| `optimizer` | `str` | `"bgd"` (batch) or `"mbgd"` (mini-batch) |
 
 ### Optimizers
 
@@ -44,7 +44,7 @@ model = LinReg(initial_weights, optimizer="bgd")      # with initial weights
 |---|---|
 | `"bgd"` | Batch gradient descent: pre-computes $X^TX$ and $X^Ty$, then iterates $w \leftarrow w + \eta(X^Ty - X^TXw)$ |
 | `"mbgd"` | Mini-batch gradient descent: splits data into 10 batches, same update rule per batch |
-| (auto) | If feature count < 4, uses closed-form: $w = (X^TX)^{-1}X^Ty$ |
+| Closed form | With fewer than three features, whatever the optimizer: $w = (X^TX)^{-1}X^Ty$. The initial weights, `step` and `epochs` are then ignored |
 
 ---
 
@@ -54,7 +54,7 @@ _Defined in `stdlib/sequre/stdlib/learn/log_reg.codon`_
 
 Secure logistic regression with a bias, trained by batch (`"bgd"`) or mini-batch (`"mbgd"`) gradient descent on the
 cross-entropy. The activation is evaluated by Chebyshev interpolation or by Decor, through
-[`sequre.stdlib.nonlinear`](../user-guide/nonlinear-functions.md). The default follows the variant: for `"binary"` the
+[`sequre.stdlib.nonlinear`](../guides/nonlinear-functions.md). The default follows the variant: for `"binary"` the
 shares' modulus, at each `fit`, `predict` and `loss` (`method_for(X)`): Decor on ring Sharetensors (11% faster than
 Chebyshev there, and exact) where Decor admits the interval (its default interval always), Chebyshev on field
 Sharetensors (about 3.4 times faster there, since Decor's sigmoid divides with the field's division), in the clear, on
@@ -91,11 +91,11 @@ model = LogReg(initial_weights, variant="multinomial", fixed_shift_softmax=4.0)
 |---|---|---|
 | `"binary"` | $\sigma(z)$, input clipped to the interval | (−50, 10) / (−10, 10) at F = 32 (for `method=""`, the one of the method each call uses) |
 | `"multinomial"` | the softmax of each row of $\tilde{X}w$ | (−20, 0] / (−16, 0] |
-| `"heuristic-multinomial"` | the shifted exp, not normalized (the earlier behavior, kept for comparison) | (−20, 0] / (−16, 0] |
+| `"heuristic-multinomial"` | the shifted exp, not normalized (kept for comparison) | (−20, 0] / (−16, 0] |
 
 The multinomial variants evaluate the exponent on $(-W, 0]$: the row maximum is subtracted first (`shift="max"`), or
 the public `fixed_shift_softmax` when it is set (the rows' maxima must then stay near it; see `softmax` in
-[Nonlinear Functions](../user-guide/nonlinear-functions.md)).
+[Nonlinear functions](../guides/nonlinear-functions.md)).
 
 ### Methods
 
@@ -311,7 +311,7 @@ Dense[type(X)](activation, size, kernel_initializer="uniform", bias_initializer=
 | `kernel_initializer`, `bias_initializer` | `"uniform"` | `"uniform"`, `"normal"`, `"zeros"` or `"ones"` |
 | `kernel_interval`, `kernel_scale` | `(0, 1)`, `1` | map the initializer's draw onto `kernel_interval`, then scale it (for example, SIREN's $U(-\sqrt{6/n}/\omega, \sqrt{6/n}/\omega)$); computed locally, no communication |
 | `pre_act_scale` | `1` | the factor $s$ (SIREN's $\omega$); the backward pass carries it too |
-| `method` | `"chebyshev"` | `"chebyshev"` (Sequre's method before Decor, as for binary `LogReg`) or `"decor"` (exact up to the fixed-point encodings; on the field its dividing activations cost a few times more, on the ring about the same) |
+| `method` | `"chebyshev"` | `"chebyshev"` (the default) or `"decor"` (exact up to the fixed-point encodings; on the field its dividing activations cost a few times more, on the ring about the same) |
 | `activation_interval` | `(0, 0)` | the activation's interval (`(0, 0)`: the method's default) |
 | `activation_degree` | `0` | Chebyshev degree (`0`: the default) |
 | `activation_clip` | `True` | clip pre-activations to the interval first (not for Decor's periodic sin, cos, tan, cot) |
@@ -372,7 +372,7 @@ interpolant refined by Newton's iteration through Decor's exp).
 
 ### Examples
 
-#### Credit score classification — [applications/credit_score.codon](https://github.com/0xTCG/sequre/blob/main/applications/credit_score.codon)
+#### Credit score classification — [applications/credit_score.codon](https://github.com/0xTCG/sequre/blob/develop/applications/credit_score.codon)
 
 Binary credit-score prediction with a single hidden layer. Trains on secret-shared data, then evaluates accuracy/precision/recall/F1.
 
@@ -391,7 +391,7 @@ model.fit(mpc, X=X, y=y, epochs=epochs, step=step_size, momentum=momentum, verbo
 prediction = model.predict(mpc, X)
 ```
 
-#### Drug-target interaction — [applications/dti.codon](https://github.com/0xTCG/sequre/blob/main/applications/dti.codon)
+#### Drug-target interaction — [applications/dti.codon](https://github.com/0xTCG/sequre/blob/develop/applications/dti.codon)
 
 DTI inference with a larger network (128 neurons) over 8192-dimensional feature vectors, using mini-batch gradient descent.
 
@@ -405,7 +405,7 @@ model = Sequential(layers).compile(mpc, loss="hinge", optimizer="bgd")
 model.fit(mpc, X=X, y=y, step=0.2, epochs=50, momentum=0.9, batch_size=16)
 ```
 
-#### SIREN — [applications/siren.codon](https://github.com/0xTCG/sequre/blob/main/applications/siren.codon)
+#### SIREN — [applications/siren.codon](https://github.com/0xTCG/sequre/blob/develop/applications/siren.codon)
 
 An implicit neural representation with periodic activations: two sine layers and a linear output fit an image as a
 function of its pixel coordinates. `siren_model` builds and compiles it for ndarray and Sharetensor (the tested
@@ -430,7 +430,7 @@ of 10 within `SIREN_SIN_TOLERANCE` ($10^{-6}$): 120 on (−90, 90). With `reduce
 raises `ValueError` when the model is built) the argument is reduced modulo $2\pi$ first, and degree 30 suffices for up
 to four compute parties.
 
-#### GWAS by logistic association — [applications/gwas_logreg.codon](https://github.com/0xTCG/sequre/blob/main/applications/gwas_logreg.codon)
+#### GWAS by logistic association — [applications/gwas_logreg.codon](https://github.com/0xTCG/sequre/blob/develop/applications/gwas_logreg.codon)
 
 One binary logistic regression per SNP, on the SNP, the covariates and a bias. `gwas_logreg` returns each SNP's
 coefficient (its log odds ratio) and the fraction of individuals its model classifies right; only those aggregates are

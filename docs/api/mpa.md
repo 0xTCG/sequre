@@ -6,15 +6,6 @@ _Defined in `stdlib/sequre/types/multiparty_aggregate.codon`_
 
 ---
 
-## Fields
-
-| Field | Description |
-|---|---|
-| `_mpc` | Reference to the MPC instance |
-| `_plain` | Plaintext share (ndarray) |
-| `_encryption` | Per-party encrypted share (`Ciphertensor`) |
-| `_aggregate` | Aggregated (summed) encrypted ciphertext |
-
 ## Construction
 
 ```python
@@ -62,13 +53,30 @@ mpa = MPA(mpc, my_ciphertensor)
 | `a * b` | Multiplication with lazy aggregation |
 | `a @ b` | Matrix multiplication |
 | `a / b` | Division by scalar |
-| `a ** n` | The value (the sum of the shares) to the power `n`, as `n - 1` products `a * a` give it: an MPA that is only an aggregate gives the aggregate's power (every party alike); one that holds shares gives each compute party's encrypted share times the aggregate's power `n - 1` (encrypted shares; `a` keeps the encryption and aggregate it built, as `a * a` does). `a ** 0` is ones (as `.ones()`), `a ** 1` a copy, a negative `n` raises `ValueError` at every party |
+| `a ** n` | The value (the sum of the shares) to the power `n`. See [Powers](#powers) |
 | `-a` | Negation |
-| `a > b` | Secure greater-than (uses [MPC switching](../user-guide/switching.md) internally) |
-| `a < b` | Secure less-than (uses [MPC switching](../user-guide/switching.md) internally) |
-| `a[i]`, `a[i] = v` | Indexing and slicing, at every party with the same index; negative ints count from the end (an int out of range raises `IndexError`). An MPA `v` (also `a[i] += w`, which sets `a[i] + w`) is written into one representation of the value: shares in the clear if both hold them; else the aggregate if both hold it; else encrypted shares, if each side holds them or a share in the clear to encrypt; else (one side holds only the aggregate) the aggregate, after aggregating the other side (one round among the compute parties; `a[i] + v` may instead add the aggregate into the hub's encrypted share). A share in the clear is encrypted in the layout of the other side's ciphertexts, a vector's as a vector. `a` then holds that representation only: after an element set from an encrypted value, `a` holds its share encrypted, and later operations on it run on ciphertexts. `v` is left as it was (it may keep the encryption or aggregate it built, as in `a[i] + v`), and a later write into `a` does not reach it. The value's shape must be the selection's, or the selection's without its leading ones (`m[1:2] = <a vector>`; shares in the clear broadcast as NumPy does); another shape raises `ValueError` (a value of more dimensions than the selection does not compile), and a layout that ciphertext setitems do not implement (diagonal storage; a row-wise encrypted row into column-wise shares or the reverse; two or more elements of a row of column-wise shares into a vector stored otherwise) `NotImplementedError`, at every compute party before any HE work, leaving `a` as it was. A float `v` sets the selected entries of the value: the hub's share takes `v` and the other compute parties' shares 0, in the clear or encrypted (trivial ciphertexts of the public value, in the share's layout), and an aggregate takes `v` in every copy alike; an encryption or aggregate kept beside shares in the clear is dropped (`encrypt()`, `aggregate()` rebuild it). What a setitem writes, of an MPA or a float, is copied first, so an MPA sharing storage with this one (a view's parent, the operand of `m + c`) is left as it was: a setitem on a view does not write through. The compute parties are expected to hold the MPAs alike (all in the clear or all encrypted) |
+| `a > b` | Secure greater-than (uses [MPC switching](../guides/switching.md) internally) |
+| `a < b` | Secure less-than (uses [MPC switching](../guides/switching.md) internally) |
+| `a[i]`, `a[i] = v` | Indexing and slicing, at every party with the same index. See [Indexing and assignment](#indexing-and-assignment) |
 | `bool(a)` | Boolean conversion |
 | `len(a)` | Length of first dimension |
+
+### Powers
+
+- The value (the sum of the shares) to the power `n`, as `n - 1` products `a * a` give it: an MPA that is only an aggregate gives the aggregate's power (every party alike); one that holds shares gives each compute party's encrypted share times the aggregate's power `n - 1` (encrypted shares; `a` keeps the encryption and aggregate it built, as `a * a` does).
+- `a ** 0` is ones (as `.ones()`), `a ** 1` a copy, a negative `n` raises `ValueError` at every party
+
+### Indexing and assignment
+
+- Indexing and slicing, at every party with the same index; negative ints count from the end (an int out of range raises `IndexError`).
+- An MPA `v` (also `a[i] += w`, which sets `a[i] + w`) is written into one representation of the value: shares in the clear if both hold them; else the aggregate if both hold it; else encrypted shares, if each side holds them or a share in the clear to encrypt; else (one side holds only the aggregate) the aggregate, after aggregating the other side (one round among the compute parties; `a[i] + v` may instead add the aggregate into the hub's encrypted share).
+- A share in the clear is encrypted in the layout of the other side's ciphertexts, a vector's as a vector.
+- `a` then holds that representation only: after an element set from an encrypted value, `a` holds its share encrypted, and later operations on it run on ciphertexts.
+- `v` is left as it was (it may keep the encryption or aggregate it built, as in `a[i] + v`), and a later write into `a` does not reach it.
+- The value's shape must be the selection's, or the selection's without its leading ones (`m[1:2] = <a vector>`; shares in the clear broadcast as NumPy does); another shape raises `ValueError` (a value of more dimensions than the selection does not compile), and a layout that ciphertext setitems do not implement (diagonal storage; a row-wise encrypted row into column-wise shares or the reverse; two or more elements of a row of column-wise shares into a vector stored otherwise) `NotImplementedError`, at every compute party before any HE work, leaving `a` as it was.
+- A float `v` sets the selected entries of the value: the hub's share takes `v` and the other compute parties' shares 0, in the clear or encrypted (trivial ciphertexts of the public value, in the share's layout), and an aggregate takes `v` in every copy alike; an encryption or aggregate kept beside shares in the clear is dropped (`encrypt()`, `aggregate()` rebuild it).
+- What a setitem writes, of an MPA or a float, is copied first, so an MPA sharing storage with this one (a view's parent, the operand of `m + c`) is left as it was: a setitem on a view does not write through.
+- The compute parties are expected to hold the MPAs alike (all in the clear or all encrypted)
 
 ## Reveal and encryption
 
@@ -101,11 +109,11 @@ mpa = MPA(mpc, my_ciphertensor)
 
 | Method | Description |
 |---|---|
-| `.via_mpc(fn, *args)` | Execute function through the [MPC layer](../user-guide/switching.md) (converts to Sharetensor, runs fn, converts back) |
+| `.via_mpc(fn, *args)` | Execute function through the [MPC layer](../guides/switching.md) (converts to Sharetensor, runs fn, converts back) |
 | `.sign(*args)` | Secure sign function |
 
 !!! info
-    Comparisons (`>`, `<`) automatically use `via_mpc` under the hood. See the [MPC ↔ MHE Switching](../user-guide/switching.md) page.
+    Comparisons (`>`, `<`) automatically use `via_mpc` under the hood. See the [MPC and MHE switching](../guides/switching.md) page.
 
 ## Conversion and creation
 

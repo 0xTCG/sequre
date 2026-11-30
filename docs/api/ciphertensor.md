@@ -10,32 +10,22 @@ _Defined in `stdlib/sequre/types/ciphertensor.codon`_
 |---|---|---|
 | `ctype` | `Ciphertext` or `Plaintext` | The underlying CKKS data type from Lattiseq |
 
-## Fields
-
-| Field | Type | Description |
-|---|---|---|
-| `_data` | `list[ctype]` | The underlying list of ciphertext/plaintext chunks |
-| `shape` | `list[int]` | Logical tensor shape |
-| `slots` | `int` | Number of CKKS slots per ciphertext (determined by ring degree) |
-| `_chunk_size` | `int` | Elements per chunk |
-| `_transposed` | `bool` | Whether the tensor is in transposed layout |
-| `_diagonal_contiguous` | `bool` | Whether data is stored in diagonal order |
-| `_skinny` | `bool` | Whether the matrix is "skinny" (rows >> cols) |
-| `_is_broadcast` | `bool` | Whether every computing party holds the same ciphertexts (aggregates, trivially encrypted public data). Refreshing such a tensor bootstraps each ciphertext once, collectively, and keeps the copies identical |
-
 ## Construction
 
 `Ciphertensor` objects are created via the `.enc` family of factory methods:
 
 ```python
+from sequre.lattiseq.ckks import Ciphertext
+from sequre.types.ciphertensor import Ciphertensor
+
 # Encrypt a 2-D ndarray (default encoding chosen automatically)
-ct = Ciphertensor.enc(mpc, my_array)
+ct = Ciphertensor[Ciphertext].enc(mpc, my_array)
 
 # Encrypt with explicit encoding
-ct = Ciphertensor.enc(mpc, my_array, encoding=ENC_DIAG)
+ct = Ciphertensor[Ciphertext].enc(mpc, my_array, encoding=ENC_DIAG)
 
 # Encrypt in row-wise encoding with padding
-ct = Ciphertensor.enc_row_wise(mpc, my_array, padding=16)
+ct = Ciphertensor[Ciphertext].enc_row_wise(mpc, my_array, padding=16)
 ```
 
 ### Factory methods
@@ -67,16 +57,6 @@ ct = Ciphertensor.enc_row_wise(mpc, my_array, padding=16)
 
 ## Arithmetic
 
-All operators dispatch to the CKKS evaluator:
-
-| Operation | HE operation | Cost estimate |
-|---|---|---|
-| `a + b` | Ciphertext-ciphertext add | ~0.3 ms |
-| `a * b` | Ciphertext-ciphertext multiply + relin | ~34.4 ms |
-| `a + plain` | Ciphertext-plaintext add | ~0.3 ms |
-| `a * plain` | Ciphertext-plaintext multiply | ~1.4 ms |
-| Rotation | Galois automorphism | ~32.9 ms |
-
 ### Operators
 
 | Operator | Description |
@@ -87,7 +67,7 @@ All operators dispatch to the CKKS evaluator:
 | `a @ b` | Matrix multiplication (adaptive algorithm selection) |
 | `a ** n` | Exponentiation |
 | `-a` | Negation |
-| `a > b`, `a < b` | Comparisons (via compiler IR pass) |
+| `a > b`, `a < b` | Comparisons, inside a `@sequre` function |
 
 ### Functional arithmetic
 
@@ -119,13 +99,13 @@ These methods take `mpc` as the first argument and return a new ciphertensor:
 | `.matmul(mpc, other)` | Matrix multiplication with adaptive MHE/MPC algorithm selection |
 | `.dot(mpc, other, axis)` | Dot product along axis |
 | `.dot(mpc, axis)` | Self dot product along axis |
-| `.aggregate(mpc)` | Aggregate distributed shares to party 0 |
+| `.aggregate(mpc)` | The sum of all compute parties' tensors, the same at every compute party |
 | `.sum(mpc, axis)` | Sum reduction along axis |
 | `.reduce_add(mpc, keep_dims=True)` | Sum all elements of a 1-D tensor |
 | `.reduce_add_tiled(mpc, tile_size)` | Tiled sum reduction for 1-D/2-D tensors |
 
 !!! note
-    `matmul` automatically selects between pure-MHE and [MPC ↔ MHE switching](../user-guide/switching.md) paths based on a cost estimator when `AllowMPCSwitch` is active.
+    `matmul` automatically selects between pure-MHE and [MPC and MHE switching](../guides/switching.md) paths based on a cost estimator when `AllowMPCSwitch` is active.
 
 ### Matrix products
 
@@ -147,7 +127,8 @@ With a plaintext `ndarray` B, the dispatcher estimates the cost of each kernel w
 
 ## Encoding modes
 
-The `@mhe_enc_opt` compiler pass selects the optimal encoding strategy per matrix multiplication:
+A matrix is laid out in one of three ways. `Ciphertensor.enc` picks rows or columns from the shape unless you pass
+`encoding`:
 
 | Mode | Constant | Description |
 |---|---|---|
@@ -194,19 +175,34 @@ The `@mhe_enc_opt` compiler pass selects the optimal encoding strategy per matri
 |---|---|
 | `.copy(shallow=False)` | Deep or shallow copy |
 | `.astype(T)` | Type conversion (currently identity) |
-| `.decrypt(mpc, source_pid=-2)` | Collective decryption to plaintext. `-2` (default): every compute party gets its own tensor decrypted and learns nothing of the others' (call it at every compute party, even if it's tensor is empty); `-1`: a tensor that is the same at every compute party. See [`MPCMHE.decrypt`](mpc-instance.md) |
+| `.decrypt(mpc, source_pid=-2)` | Collective decryption to plaintext. `-2` (default): every compute party gets its own tensor decrypted and learns nothing of the others' (call it at every compute party, even if it's tensor is empty); `-1`: a tensor that is the same at every compute party. See [`MPCMHE.decrypt`](mpc/mhe.md) |
 | `.decode(mpc)` | Decode plaintext tensor to `ndarray` |
 | `.reveal(mpc, source_pid=-2)` | Decrypt and decode in one step (same `source_pid` modes as `.decrypt`) |
-| `.via_mpc(mpc, fn, *args, mirrored=False, agree_with_cp0=True)` | Execute a function through the [MPC layer](../user-guide/switching.md) (E2S → fn → S2E); call it at every party, CP0 included (fn's protocol may need CP0). By default every compute party's tensor is switched in turn and each party gets back its own, except a tensor flagged broadcast (the same at every compute party, such as an aggregate), which the hub reports to every party in one small round and which is switched once: its result is the same at every party and flagged broadcast. `mirrored=True` switches it so without the round. A caller at the compute parties alone (fn needs no CP0) passes `agree_with_cp0=False`, and `mirrored` as it knows it. With `exclude_parties` there is no round: each party's tensor is switched apart |
+| `.via_mpc(mpc, fn, *args, mirrored=False, agree_with_cp0=True)` | Run `fn` on shares and convert the result back. See [Switching to MPC](#switching-to-mpc) |
+
+### Switching to MPC
+
+- Execute a function through the [MPC layer](../guides/switching.md) (E2S → fn → S2E); call it at every party, CP0 included (fn's protocol may need CP0).
+- By default every compute party's tensor is switched in turn and each party gets back its own, except a tensor flagged broadcast (the same at every compute party, such as an aggregate), which the hub reports to every party in one small round and which is switched once: its result is the same at every party and flagged broadcast.
+- `mirrored=True` switches it so without the round.
+- A caller at the compute parties alone (fn needs no CP0) passes `agree_with_cp0=False`, and `mirrored` as it knows it.
+- With `exclude_parties` there is no round: each party's tensor is switched apart
 
 ## Indexing and iteration
 
 | Method | Description |
 |---|---|
-| `ct[i]` | Index / slice (requires compiler IR pass): ints (negative ones count from the end), step-1 slices and `(row, column)` pairs of them; not on diagonal-encoded tensors (except a single row, stored as a row). Whole stored rows are views. A slice that masks (anything but whole stored rows, the whole vector, an empty range or whole full ciphertexts) refreshes what it masks in one refresh council per call (none for a broadcast tensor), whatever the number of rows: the parties holding a tensor's parts must take the same kind of range. A slice of a broadcast tensor stays broadcast, so every party must take the same slice (copy per-party slices, since whole rows are views, and clear their `_is_broadcast`) |
-| `ct[i] = v` | Set an element, slice or block (requires compiler IR pass; the same indices and council as `ct[i]`, and `v` not diagonal-encoded either). Assigned whole rows are `v`'s ciphertexts, except that a broadcast `v`'s are copied into a per-party target |
+| `ct[i]` | Index or slice. See [Indexing](#indexing) |
+| `ct[i] = v` | Set an element, slice or block (inside a `@sequre` function; the same indices and council as `ct[i]`, and `v` not diagonal-encoded either). Assigned whole rows are `v`'s ciphertexts, except that a broadcast `v`'s are copied into a per-party target |
 | `for row in ct` | Iterate over rows (asserts not transposed, ndim > 1) |
 | `bool(ct)` | `True` if the tensor contains data |
+
+### Indexing
+
+- Index / slice (inside a `@sequre` function): ints (negative ones count from the end), step-1 slices and `(row, column)` pairs of them; not on diagonal-encoded tensors (except a single row, stored as a row).
+- Whole stored rows are views.
+- A slice that masks (anything but whole stored rows, the whole vector, an empty range or whole full ciphertexts) refreshes what it masks in one refresh council per call (none for a broadcast tensor), whatever the number of rows: the parties holding a tensor's parts must take the same kind of range.
+- A slice of a broadcast tensor stays broadcast, so every party must take the same slice (copy per-party slices, since whole rows are views, and clear their `_is_broadcast`)
 
 ## Utility
 
