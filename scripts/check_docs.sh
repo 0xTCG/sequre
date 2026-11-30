@@ -54,6 +54,20 @@ if [ "$BUILD" = 1 ]; then
     fi
 fi
 
+# A page or example that git ignores builds here and is missing from every commit (a `perf*` rule once hid
+# docs/guides/performance.md): the strict build in CI then fails on the missing page
+if [ "$BUILD" = 1 ] && git -C "$REPO" rev-parse --git-dir > /dev/null 2>&1; then
+    ignored="$(git -C "$REPO" ls-files --others --ignored --exclude-standard -- docs examples mkdocs.yml \
+        | grep -v '^examples/data/')"
+    if [ -z "$ignored" ]; then
+        echo "ok    git: no page or example is ignored"
+    else
+        echo "FAIL  git: these files exist here but git ignores them, so no commit carries them:"
+        echo "$ignored" | sed 's/^/        /'
+        FAILED=$((FAILED + 1))
+    fi
+fi
+
 # The README shows examples/first_program.codon in full, and GitHub cannot include a file: check that the two agree
 if [ "$BUILD" = 1 ]; then
     awk '/^```python$/ && !seen { seen = 1; inside = 1; next } inside && /^```$/ { exit } inside { print }' \
