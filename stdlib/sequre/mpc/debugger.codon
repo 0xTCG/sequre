@@ -1,0 +1,476 @@
+"""
+The state of the @debug checks at one party (MPCEnv.debugger): the mode, the tolerances, and what the checks found.
+
+The @debug attribute (sequre/attributes.codon) makes the compiler follow every statement that computes a secure value
+with the same statement on plaintext copies of the secure variables (their plaintext twins) and with a call that
+reveals the secure result and compares the two. The compiler pass is ir/debugger.cpp, the calls it inserts are in
+sequre/debugger.codon, and this module holds what they share: the switches, the records, and the saved protocol state
+that keeps a plaintext twin from disturbing the secure run.
+
+This module knows no secure type, so that MPCEnv can hold its class.
+"""
+
+import os
+import sys
+
+import prg
+
+from copy import copy
+
+import openmp
+
+from stats import MPCStats
+from randomness import MPCRandomness
+from plaintext_version import RUNNING, PlaintextVersionCommunicates, twin_must_not_communicate
+from sequre.constants import (
+    MPC_NBIT_F, ENV_DEBUG, ENV_DEBUG_TOLERANCE, ENV_DEBUG_HE_TOLERANCE, ENV_DEBUG_VERBOSE, ENV_DEBUG_STRICT)
+
+
+DEBUG_STEP: str = "step"
+DEBUG_DRIFT: str = "drift"
+DEBUG_OFF: str = "off"
+
+# How many lines one statement prints before its later visits go to the summary only (verbose: every visit)
+_OK_LINES_PER_SITE: int = 1
+_MISMATCH_LINES_PER_SITE: int = 3
+
+def instrumented() -> bool:
+    # Whether this program has a @debug function. The compiler pass rewrites this body to return True when it
+    # instruments one (ir/debugger.cpp), so that a program without any ignores the debugger's switches.
+    return False
+
+
+def _padded(text: str, width: int) -> str:
+    return text + " " * max(0, width - len(text))
+
+
+def _env_flag(name: str) -> bool:
+    value = os.getenv(name, default="").lower()
+    return value != "" and value != "0" and value != "false" and value != "off" and value != "no"
+
+
+def _env_tolerance(name: str, default: float) -> float:
+    value = os.getenv(name, default="")
+    if not value:
+        return default
+    tolerance = -1.0
+    try:
+        tolerance = float(value)
+    except ValueError:
+        pass
+    if not (tolerance >= 0.0) or tolerance == float("inf"):  # also not a number
+        raise ValueError(f"{name} must be a finite number that is not negative (the tolerance of the @debug checks), "
+                         f"not '{value}'")
+    return tolerance
+
+
+class DebugComparison:
+    """What one comparison of a revealed value with its plaintext twin found."""
+    values: int          # values compared
+    off: int             # values out of tolerance
+    max_error: float     # the largest absolute difference
+    # The value furthest out of tolerance, relative to its tolerance
+    worst_ratio: float
+    worst_secure: float
+    worst_plain: float
+    worst_index: str
+    problem: str         # why the two do not agree, when it is not a value ("" otherwise)
+    skipped: str         # why the two were not compared ("" when they were)
+
+    def __init__(self):
+        self.values = 0
+        self.off = 0
+        self.max_error = 0.0
+        self.worst_ratio = -1.0
+        self.worst_secure = 0.0
+        self.worst_plain = 0.0
+        self.worst_index = ""
+        self.problem = ""
+        self.skipped = ""
+
+    def add(self, secure: float, plain: float, tolerance: float) -> bool:
+        # One pair of values. Out of tolerance: |secure - plain| > tolerance * (1 + |plain|), or a difference that is
+        # not a finite number. Returns whether the pair is the furthest out so far.
+        self.values += 1
+        error = abs(secure - plain)
+        finite = error == error and error != float("inf")  # neither nan nor inf
+        ratio = float("inf")
+        if finite and error == 0.0:
+            ratio = 0.0
+        elif finite and tolerance > 0.0:
+            ratio = error / (tolerance * (1.0 + abs(plain)))
+        if ratio > 1.0:
+            self.off += 1
+        if not finite:
+            self.max_error = float("inf")
+        elif error > self.max_error:
+            self.max_error = error
+        if ratio > self.worst_ratio:
+            self.worst_ratio = ratio
+            self.worst_secure = secure
+            self.worst_plain = plain
+            return True
+        return False
+
+    def fail(self, problem: str):
+        if not self.problem:
+            self.problem = problem
+
+    def skip(self, reason: str):
+        if not self.skipped:
+            self.skipped = reason
+
+    def ok(self) -> bool:
+        return self.off == 0 and not self.problem
+
+    def describe(self) -> str:
+        if self.problem:
+            return self.problem
+        if self.ok():
+            return f"max error {self.max_error:.3g}"
+        at = f" at {self.worst_index}" if self.worst_index else ""
+        return (f"max error {self.max_error:.3g} ({self.off} of {self.values} values off; worst{at}: "
+                f"secure {self.worst_secure:.6g}, plaintext {self.worst_plain:.6g})")
+
+
+class DebugSite:
+    """The record of one instrumented statement: how its checks went, over every visit."""
+    label: str
+    visits: int
+    ok: int
+    mismatches: int
+    unchecked: int
+    inputs: int
+    max_error: float
+    note: str    # the first mismatch
+    reason: str  # why it was not checked, the first time it was not
+
+    def __init__(self, label: str):
+        self.label = label
+        self.visits = 0
+        self.ok = 0
+        self.mismatches = 0
+        self.unchecked = 0
+        self.inputs = 0
+        self.max_error = 0.0
+        self.note = ""
+        self.reason = ""
+
+
+class _Isolation:
+    """
+    The protocol state saved while a check or a plaintext twin runs.
+
+    What must be as the statement left it afterwards: the statistics, so that they count the function and not its
+    checks, and the global PRG stream and the stream shared with the trusted dealer, because the dealer, which runs no
+    check, draws from them in step with this party. The private stream and the streams shared with other compute
+    parties are left as the checks' reveals leave them: every compute party runs the same reveals, and rewinding
+    those streams would make later protocols draw masks that a reveal has used.
+
+    A twin's own draws are another matter: it sends nothing, so nothing it drew was used, and it may stop at another
+    point at one party than at another (where it tries to use the network). Before a twin runs, every stream is
+    saved (streams), and all of them go back when the twin is done.
+    """
+    stats: MPCStats
+    global_state: tuple[prg.StateArray, int]
+    dealer_state: tuple[prg.StateArray, int]
+    streams: Dict[int, tuple[prg.StateArray, int]]
+    switches: int
+
+    def __init__(self, stats: MPCStats, randomness: MPCRandomness, every_stream: bool):
+        self.stats = stats.copy()
+        self.global_state = _stream_state(randomness, -1)
+        self.dealer_state = _stream_state(randomness, 0)
+        self.streams = Dict[int, tuple[prg.StateArray, int]]()
+        if every_stream:
+            for stream in randomness.prg_states.keys():
+                self.streams[stream] = _stream_state(randomness, stream)
+        self.switches = len(randomness.switch_stack)
+
+
+def _stream_state(randomness: MPCRandomness, stream: int) -> tuple[prg.StateArray, int]:
+    # A copy of where the stream is (nothing for a stream this party does not have: its own number)
+    if randomness.live == stream:
+        return prg._rnd.gen.get_state()
+    if stream not in randomness.prg_states:
+        return (prg.StateArray(Ptr[u32](), 0), 0)
+    state = randomness.prg_states[stream]
+    return (copy(state[0]), state[1])
+
+
+def _set_stream_state(randomness: MPCRandomness, stream: int, state: tuple[prg.StateArray, int]):
+    if randomness.live == stream:
+        prg._rnd.gen.set_state(state)
+    elif stream in randomness.prg_states:
+        randomness.prg_states[stream] = state
+
+
+class MPCDebugger:
+    """
+    The @debug checks' switches and findings at one party. Reached as mpc.debugger.
+
+    mode: "step" (default; before each statement the plaintext twins it reads take what the secure run holds, so every
+    statement is checked on its own), "drift" (the plaintext twins are never corrected, so the error accumulates as in
+    a plaintext run of the whole function) or "off" (no check runs). A function reads the switch when it is called:
+    turning the checks on or off inside a @debug function takes effect at the next call. Every party must be in the
+    same mode (step reveals where drift does not): the parties compare it at start (switch()), and a program that
+    changes it must do so at every party alike.
+    tolerance / he_tolerance: a value agrees when |secure - plaintext| <= tolerance * (1 + |plaintext|); the first is
+    for secret-shared values (Sharetensor), the second for encrypted ones (Ciphertensor, MPP, MPA, MPU).
+    verbose: print every check (by default a statement prints its first passing check and its first few mismatches).
+    strict: raise at the first mismatch, to stop the run there. The exception is raised at the compute parties only
+    (the trusted dealer runs no check), so a program that catches it and goes on is out of step with the dealer.
+
+    Set from the environment at start (SEQURE_DEBUG, SEQURE_DEBUG_TOLERANCE, SEQURE_DEBUG_HE_TOLERANCE,
+    SEQURE_DEBUG_VERBOSE, SEQURE_DEBUG_STRICT), or in the program at every party alike.
+    """
+    pid: int
+    reports: bool  # this party prints (local runs: one compute party; distributed runs: every compute party)
+    mode: str
+    tolerance: float
+    he_tolerance: float
+    verbose: bool
+    strict: bool
+    revealing: bool  # a check's own reveal is running (the multiparty types' reveals keep their warnings to themselves)
+
+    checks: int      # comparisons made
+    mismatches: int  # ... that found a difference
+    unchecked: int   # visits of statements that have no plaintext version
+    inputs: int      # values that entered (arguments, encryptions): nothing to compare
+    sites: List[DebugSite]
+    _index: Dict[str, int]
+    _isolations: List[_Isolation]
+    _warned: bool
+    _noted: bool
+    _stats: MPCStats
+    _randomness: MPCRandomness
+
+    def __init__(self, pid: int, local: bool, stats: MPCStats, randomness: MPCRandomness):
+        self.pid = pid
+        self.reports = pid == 1 or not local
+        self._stats = stats
+        self._randomness = randomness
+        self.mode = DEBUG_STEP
+        self.tolerance = 2.0 ** -float(MPC_NBIT_F // 2)
+        self.he_tolerance = 1e-3
+        self.verbose = False
+        self.strict = False
+        self.revealing = False
+        self.checks = 0
+        self.mismatches = 0
+        self.unchecked = 0
+        self.inputs = 0
+        self.sites = List[DebugSite]()
+        self._index = Dict[str, int]()
+        self._isolations = List[_Isolation]()
+        self._warned = False
+        self._noted = False
+
+        # A program without a @debug function has nothing to switch: it does not read the environment
+        if not instrumented():
+            return
+        self.verbose = _env_flag(ENV_DEBUG_VERBOSE)
+        self.strict = _env_flag(ENV_DEBUG_STRICT)
+        mode = os.getenv(ENV_DEBUG, default="").lower()
+        if mode:
+            self.set_mode(mode)
+        self.tolerance = _env_tolerance(ENV_DEBUG_TOLERANCE, self.tolerance)
+        self.he_tolerance = _env_tolerance(ENV_DEBUG_HE_TOLERANCE, self.he_tolerance)
+
+    def set_mode(self, mode: str):
+        mode = mode.lower()
+        if mode == "1" or mode == "on" or mode == "true" or mode == "yes":
+            mode = DEBUG_STEP
+        if mode == "0" or mode == "false" or mode == "no":
+            mode = DEBUG_OFF
+        if mode != DEBUG_STEP and mode != DEBUG_DRIFT and mode != DEBUG_OFF:
+            raise ValueError(
+                f"CP{self.pid}: the @debug mode is '{DEBUG_STEP}', '{DEBUG_DRIFT}' or '{DEBUG_OFF}' ({ENV_DEBUG}), "
+                f"not '{mode}'")
+        self.mode = mode
+
+    def enabled(self) -> bool:
+        # Whether this program's @debug checks run (at the compute parties: the trusted dealer holds no values)
+        return instrumented() and self.mode != DEBUG_OFF
+
+    def switch(self) -> int:
+        # What the parties compare at start: 0 no checks (the mode is off, or the program has no @debug function),
+        # 1 step mode, 2 drift mode
+        if not self.enabled():
+            return 0
+        return 2 if self.mode == DEBUG_DRIFT else 1
+
+    def entering(self) -> bool:
+        # A @debug function starts: whether its checks run in this call. The first time they do, every party says
+        # what that means (the dealer too, which runs none itself).
+        if self.mode == DEBUG_OFF or RUNNING[0]:  # a plaintext version's own callees run without checks
+            return False
+        if openmp.in_parallel():
+            # The checks reveal one value at a time, in program order: a function called from a loop that runs in
+            # parallel runs without them
+            if not self._noted:
+                self._noted = True
+                self._print("a function under @debug was called from a loop that runs in parallel: it runs without "
+                            "its checks there")
+            return False
+        if not self._warned:
+            self._warned = True
+            print(f"CP{self.pid}:\tWARNING! @debug checks are running ({self.mode} mode): they reveal the values of the "
+                  f"functions under @debug to all computing parties. Never run them on data that must stay private "
+                  f"({ENV_DEBUG}=off turns them off).")
+            sys.stdout.flush()
+        return self.pid != 0
+
+    def reset(self):
+        # Forgets every record (the switches stay)
+        self.checks = 0
+        self.mismatches = 0
+        self.unchecked = 0
+        self.inputs = 0
+        self.sites = List[DebugSite]()
+        self._index = Dict[str, int]()
+
+    def site(self, label: str) -> DebugSite:
+        if label not in self._index:
+            self._index[label] = len(self.sites)
+            self.sites.append(DebugSite(label))
+        return self.sites[self._index[label]]
+
+    def find(self, text: str) -> List[DebugSite]:
+        # The records of the statements whose label contains text (for example ":12 " or a variable's name)
+        return [s for s in self.sites if text in s.label]
+
+    def pending(self) -> int:
+        # How many saves of the protocol state are open: none between two statements
+        return len(self._isolations)
+
+    # The protocol state around a check and a plaintext twin
+
+    def global_state(self) -> tuple[prg.StateArray, int]:
+        # Where the global stream is (a copy). The twin of a statement draws from there what the statement drew.
+        return _stream_state(self._randomness, -1)
+
+    def save(self):
+        # Saves the protocol state as it is, until release()
+        self._isolations.append(_Isolation(self._stats, self._randomness, False))
+
+    def isolate(self, global_state: tuple[prg.StateArray, int]):
+        # Before a twin runs: saves the protocol state as the statement left it, every stream included, rewinds the
+        # global stream to where the statement found it, and bars the network and the shared streams
+        self._isolations.append(_Isolation(self._stats, self._randomness, True))
+        if len(global_state[0]):
+            _set_stream_state(self._randomness, -1, global_state)
+        RUNNING[0] = True
+
+    def resume(self, global_state: tuple[prg.StateArray, int]):
+        # Inside a twin: the global stream goes on from where the statement was at this point
+        if len(global_state[0]):
+            _set_stream_state(self._randomness, -1, (copy(global_state[0]), global_state[1]))
+
+    def twin_done(self):
+        # The twin has run (or raised): its draws are undone on every stream, and the checks that follow reveal over
+        # the network
+        RUNNING[0] = False
+        if not self._isolations:
+            return
+        saved = self._isolations[-1]
+        randomness = self._randomness
+        while len(randomness.switch_stack) > saved.switches:  # a switch the twin left open when it raised
+            randomness._close()
+        for stream, state in saved.streams.items():
+            if len(state[0]):
+                _set_stream_state(randomness, stream, (copy(state[0]), state[1]))
+        saved.streams = Dict[int, tuple[prg.StateArray, int]]()
+
+    def release(self):
+        # After the twin and its checks: the statistics, the global stream and the dealer's stream are again as the
+        # statement left them, so that the checks leave no trace where the trusted dealer could fall out of step
+        RUNNING[0] = False
+        if not self._isolations:
+            return
+        saved = self._isolations.pop()
+        self._stats.__init__(saved.stats)
+        randomness = self._randomness
+        while len(randomness.switch_stack) > saved.switches:  # a switch a twin left open when it raised
+            randomness._close()
+        _set_stream_state(randomness, -1, saved.global_state)
+        if len(saved.dealer_state[0]):
+            _set_stream_state(randomness, 0, saved.dealer_state)
+
+    # Records and report
+
+    def _print(self, text: str):
+        if self.reports:
+            print(f"CP{self.pid}:\t[debug] {text}")
+            sys.stdout.flush()
+
+    def record_check(self, label: str, comparison: DebugComparison):
+        site = self.site(label)
+        site.visits += 1
+        self.checks += 1
+        if comparison.max_error > site.max_error:
+            site.max_error = comparison.max_error
+        if comparison.ok():
+            site.ok += 1
+            if self.verbose or site.ok <= _OK_LINES_PER_SITE:
+                self._print(f"{label:<44} ok        {comparison.describe()}")
+            return
+        site.mismatches += 1
+        self.mismatches += 1
+        if not site.note:
+            site.note = comparison.describe()
+        if self.verbose or site.mismatches <= _MISMATCH_LINES_PER_SITE:
+            self._print(f"{label:<44} MISMATCH  {comparison.describe()}")
+        elif site.mismatches == _MISMATCH_LINES_PER_SITE + 1:
+            self._print(f"{label:<44} MISMATCH  (again; its later mismatches are in the summary only)")
+        if self.strict:
+            # The saved protocol state goes back first; the run ends here (see the class's note on strict)
+            while self._isolations:
+                self.release()
+            raise AssertionError(f"CP{self.pid}: @debug: {label}: the secure value differs from its plaintext version: "
+                                 f"{comparison.describe()}")
+
+    def record_unchecked(self, label: str, reason: str):
+        site = self.site(label)
+        site.visits += 1
+        site.unchecked += 1
+        self.unchecked += 1
+        if not site.reason:
+            site.reason = reason
+        if self.verbose or site.unchecked == 1:
+            self._print(f"{label:<44} unchecked ({reason})")
+
+    def record_input(self, label: str):
+        site = self.site(label)
+        site.visits += 1
+        site.inputs += 1
+        self.inputs += 1
+        if self.verbose or site.inputs == 1:
+            self._print(f"{label:<44} input")
+
+    def report(self):
+        # Prints the summary: one line per statement, in the order the run first reached them
+        if not self.reports or not self.sites:
+            return
+        checked = len([s for s in self.sites if s.ok or s.mismatches])
+        off = len([s for s in self.sites if s.mismatches])
+        unchecked = len([s for s in self.sites if s.unchecked])
+        self._print(f"summary ({self.mode} mode): {checked} statements checked ({self.checks} checks), {off} with "
+                    f"mismatches, {unchecked} not checked")
+        width = 44
+        for site in self.sites:
+            width = max(width, min(len(site.label), 96))
+        self._print(f"  {_padded('statement', width)} {'visits':>6} {'ok':>6} {'off':>6}  max error")
+        for site in self.sites:
+            label = _padded(site.label, width)
+            if site.ok or site.mismatches:
+                line = f"  {label} {site.visits:>6} {site.ok:>6} {site.mismatches:>6}  {site.max_error:.3g}"
+                if site.mismatches:
+                    line += f"  first mismatch: {site.note}"
+                if site.unchecked:
+                    line += f"  unchecked {site.unchecked} times ({site.reason})"
+                self._print(line)
+            elif site.unchecked:
+                self._print(f"  {label} {site.visits:>6} {'-':>6} {'-':>6}  unchecked ({site.reason})")
+            else:
+                self._print(f"  {label} {site.visits:>6} {'-':>6} {'-':>6}  input")

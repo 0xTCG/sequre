@@ -2,7 +2,7 @@
 
 _Defined in `stdlib/sequre/types/sharetensor.codon`_
 
-`Sharetensor[TP]` is the fundamental secure data type in Sequre's additive secret sharing layer. It represents a value (scalar, vector, or matrix) that has been split into additive shares distributed across computing parties.
+`Sharetensor[TP]` is the fundamental secure data type in Sequre's additive secret sharing layer. It represents a value (scalar, vector, or matrix) that has been split into additive shares, one per compute party.
 
 ## Type parameter
 
@@ -28,7 +28,7 @@ _Defined in `stdlib/sequre/types/sharetensor.codon`_
 
 ### `Sharetensor.enc(mpc, value, ...)`
 
-Secret-share a plaintext value. The trusted dealer (party 0) distributes shares to all parties. Overloads accept an optional `source_pid` and `modulus`.
+Secret-share a plaintext value. Without a source, the trusted dealer's copy of the value is shared. With `source_pid` and `modulus`, that party's value is shared, and the other parties' arguments only give its shape.
 
 ```python
 from sequre import Sharetensor as Stensor
@@ -41,8 +41,8 @@ v = Stensor.enc(mpc, [1, 2, 3]) # Share a vector
 
 | Method | Description |
 |---|---|
-| `Sharetensor.enc(mpc, data)` | Secret-share plaintext data from the dealer |
-| `Sharetensor.enc(mpc, data, source_pid, modulus)` | Secret-share from a specific party under a given modulus |
+| `Sharetensor.enc(mpc, data)` | Secret-share the dealer's `data` |
+| `Sharetensor.enc(mpc, data, source_pid, modulus)` | Secret-share party `source_pid`'s `data` under a given modulus |
 | `Sharetensor.zeros(size, modulus)` | Zero-filled vector |
 | `Sharetensor.zeros(rows, cols, modulus)` | Zero-filled matrix |
 | `Sharetensor.zeros(shape, modulus)` | Zero-filled tensor from a shape tuple |
@@ -92,13 +92,33 @@ All standard operators are supported and are automatically rewritten by the `@se
 | Addition | `a + b` | Local (no communication) |
 | Subtraction | `a - b` | Local |
 | Multiplication | `a * b` | Beaver triple protocol |
-| Matrix multiply | `a @ b` | Beaver triple |
+| Matrix multiply | `a @ b` | Beaver triple; with a public `ndarray` operand, each party multiplies its own shares (exactly mod the modulus), plus a truncation for a float `ndarray` times fixed-point shares |
 | Division | `a / b` | Fixed-point iterative protocol |
 | Power | `a ** n` | Repeated multiplication |
-| Comparison | `a == b`, `a > b`, `a < b` | Bit decomposition protocol |
+| Comparison | `a > b`, `a < b`, `a == b`, `a != b` | Sign test; equality test (see [Comparisons](#comparisons)) |
 | Dot product | `a.dot(mpc, b, axis=0)` | Beaver inner product |
 
 In-place variants (`+=`, `-=`, `*=`, `**=`) are also supported.
+
+A sum of two secret tensors keeps cached Beaver partitions only when both have them (their sum); otherwise it has none,
+and the next product partitions it. A public sum keeps the secret operand's partitions, moved by the public value.
+No arithmetic writes into an operand's shares or partitions (products may cache partitions in an operand, and `sqrt`
+its roots): `A + A.I` and other public sums leave `A` as it was, and the result shares no list with the operand at any
+party.
+
+### Comparisons
+
+`a > b`, `a < b`, `a == b` and `a != b` return 0/1 integer shares. Either operand may be a public int, float or
+`mpc_uint` constant, or a public Sharetensor (counted once). Fixed point on either side puts both in fixed point. What
+they compute is the difference $d = a - b$ (in raw units: scaled by $2^F$ in fixed point) and its sign or whether it is
+zero. Both operands must be on one modulus: shares of two moduli raise `ValueError` naming both, as in every operation
+on two Sharetensors (`+`, `-`, `*`, `/`, `@`, `dot`, `append`, `extend`, `hstack`, `vstack`, item assignment) and in the
+division helpers `fp_div` and `decor_div`, before any round.
+
+| Modulus | `>`, `<` | `==`, `!=` |
+|---|---|---|
+| Ring ($2^L$) | Exact. The ring's sign test over $K + 1$ bits for a difference of two fixed-point values ($\lvert d \rvert < 2^K$), $K + F + 1$ inside `mpc.delayed_truncation()`, all $L$ bits for integers and wide differences (an integer operand put in fixed point, a constant beyond the fixed-point range) | Exact: an equality test (`mpc.boolean.is_nonzero`, 3 rounds) over $K$ bits for a difference of two fixed-point values, $K + F + 1$ inside `mpc.delayed_truncation()`, all $L$ bits for integers and wide differences |
+| Field ($p = 2^L - c$) | Integers, wide differences and inside `mpc.delayed_truncation()`: exact (`mpc.boolean.is_positive` over all $L$ bits). A difference of two fixed-point values: over $K + F$ bits, wrong with probability about $2\lvert d \rvert / 2^{K+F}$, which stays below $2^{1-F}$ in the fixed-point range ($2^{-31}$ with 192-bit shares, $2^{-63}$ with 256-bit ones) and is about $2^{-63}$ for values near 1 with 192-bit shares | Exact for every difference: an equality test (`mpc.boolean.is_nonzero`, 4 rounds), about a quarter of a sign test's cost |
 
 ## Fixed-point support
 
@@ -139,8 +159,6 @@ Manual truncation is available via `.trunc(mpc.fp)` / `.itrunc(mpc)` for advance
 | Method | Description |
 |---|---|
 | `.to_fp()` | Convert to fixed-point representation |
-| `.to_ring(mpc)` | Convert from field to ring |
-| `.to_field(mpc)` | Convert from ring to field |
 | `.to_bits(mpc, bitlen, delimiter_prime)` | Bit decomposition |
 | `.diag(other)` | Create diagonal matrix with values from `other` |
 | `.diagonal_contig(antidiagonal=False)` | Extract diagonal elements into a contiguous vector |

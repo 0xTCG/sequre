@@ -6,9 +6,9 @@ Ported from https://github.com/tuneinsight/lattigo/tree/master/ckks
 import math
 
 from pickler import pickle, unpickle
-from sequre.stdlib.numpy.create import zeros
+from numpy import zeros
 
-from sequre.types.builtin import u64xN, f64xN
+from sequre.types.builtin import *
 from sequre.utils.stats import PrecisionStats, evaluate_precision
 from sequre.utils.utils import zeros_vec
 from sequre.constants import (
@@ -18,15 +18,46 @@ from sequre.constants import (
 
 
 import rlwe, ring, ringqp, utils
+from threads import lattiseq_threads
+from sequre.settings import DEBUG
 
 
-class Parameters(Static[rlwe.Parameters]):
+# Scales of two operands that differ by less than this, relative to the larger, count as the same scale: scales built
+# from the same moduli can differ in their last bits, while a real mismatch (a rescale by a modulus near the default
+# scale) is 1e-8 or more with the shipped parameter sets (1e-6 to 8e-5 with PN14QP438's 34-bit moduli). An addition
+# brings operands whose scales differ by more onto one scale first (Evaluator._mm_match_scales).
+CKKS_SCALE_REL_TOL = 1e-9
+
+# A scale ratio this large is a rescale still pending on the larger-scale operand.
+CKKS_PENDING_RESCALE_RATIO = 1048576.0
+
+# The integer factor of a move onto another scale (Evaluator._mm_move_onto) rounds within CKKS_SCALE_REL_TOL from here.
+CKKS_MOVE_MIN_FACTOR = 536870912.0
+
+
+def _nearest_integer(x: float) -> float:
+    # The integer nearest to x >= 0, as a float, without the 64-bit conversion math.floor makes (every float of 2^52 or
+    # more is an integer already)
+    if x >= 4503599627370496.0:
+        return x
+    return float(int(x + 0.5))
+
+
+def _scales_match(a: float, b: float) -> bool:
+    hi = a if a > b else b
+    return abs(a - b) <= CKKS_SCALE_REL_TOL * hi
+
+
+class Parameters(rlwe.Parameters):
     log_slots: int
     default_scale: float
 
-    def __init__(self, log_slots, default_scale):
+    def __init__(self, log_slots, default_scale, rlwe_params):
+        # Every field at construction: Codon 0.20 rejects an __init__ that leaves a field unset (the RLWE ones were
+        # set afterwards, through from_rlwe_params)
         self.log_slots = log_slots
         self.default_scale = default_scale
+        self.set_rlwe_params(rlwe_params)
     
     def __repr__(self) -> str:
         return f"""\tCKKSParams:
@@ -35,6 +66,27 @@ class Parameters(Static[rlwe.Parameters]):
                 \t{self.get_rlwe_params()}
         """
     
+    def __pickle__(self, jar: Jar, pasteurized: bool):
+        pickle(self.log_slots, jar, pasteurized)
+        if not pasteurized: jar += self.log_slots._pickle_size()
+        pickle(self.default_scale, jar, pasteurized)
+        if not pasteurized: jar += self.default_scale._pickle_size()
+        pickle(self.get_rlwe_params(), jar, pasteurized)
+
+    def __unpickle__(jar: Jar, pasteurized: bool) -> Parameters:
+        log_slots = unpickle(jar, pasteurized, int)
+        if not pasteurized: jar += log_slots._pickle_size()
+        default_scale = unpickle(jar, pasteurized, float)
+        if not pasteurized: jar += default_scale._pickle_size()
+        rlwe_params = unpickle(jar, pasteurized, rlwe.Parameters)
+
+        return Parameters(log_slots, default_scale, rlwe_params)
+
+    def _pickle_size(self) -> int:
+        return (self.log_slots._pickle_size() +
+                self.default_scale._pickle_size() +
+                self.get_rlwe_params()._pickle_size())
+
     def get_rlwe_params(self) -> rlwe.Parameters:
         return rlwe.Parameters(
             self.logn,
@@ -57,10 +109,6 @@ class Parameters(Static[rlwe.Parameters]):
         self.ring_q = rlwe_params.ring_q
         self.ring_p = rlwe_params.ring_p
         self.ring_type = rlwe_params.ring_type
-    
-    def from_rlwe_params(self, rlwe_params) -> Parameters:
-        self.set_rlwe_params(rlwe_params)
-        return self
     
     # Returns the maximum ciphertext level
     def max_level(self) -> int:
@@ -86,10 +134,15 @@ class Parameters(Static[rlwe.Parameters]):
     
     # Returns the size of the modulus q in bits at a specific level
     def logq_lvl(self, level: int) -> int:
-        return int(self.q_lvl(level).bitlen())
-    
+        return rlwe.product_bitlen(self.q()[:level + 1])
+
     # Returns the product of the moduli at the given level as a big.Int
     def q_lvl(self, level: int) -> lattiseq_uint:
+        if self.logq_lvl(level) > LATTISEQ_INT_SIZE:
+            raise ValueError(
+                f"cannot q_lvl: the product of the moduli up to level {level} has {self.logq_lvl(level)} bits"
+                f" and does not fit the bigint in use ({LATTISEQ_INT_SIZE} bits)")
+
         tmp = lattiseq_uint(1)
         for qi in self.q().slice_reference(0, level + 1): tmp *= qi.ext_to_lattiseq_uint()
         return tmp
@@ -103,7 +156,7 @@ def new_parameters(rlwe_params, log_slots, default_scale):
     if log_slots > max_log_slots or log_slots < LATTISEQ_MIN_LOG_SLOTS:
         raise ValueError(f"logSlot={log_slots} is larger than the logn-1={max_log_slots} or smaller than {LATTISEQ_MIN_LOG_SLOTS}")
 
-    return Parameters(log_slots, default_scale).from_rlwe_params(rlwe_params)
+    return Parameters(log_slots, default_scale, rlwe_params)
 
 
 def new_parameters_from_literal(pl):
@@ -116,7 +169,7 @@ def new_parameters_from_literal(pl):
     return new_parameters(rlwe_params, pl.log_slots, pl.default_scale)
 
 
-class KeyGenerator(Static[rlwe.KeyGenerator]):
+class KeyGenerator(rlwe.KeyGenerator):
     ckks_params: Parameters
 
     def __init__(self, rlwe_keygen, ckks_params):
@@ -143,7 +196,7 @@ class KeyGenerator(Static[rlwe.KeyGenerator]):
 
 
 # Plaintext is is a Element with only one Poly.
-class Plaintext(Static[rlwe.Plaintext]):
+class Plaintext(rlwe.Plaintext):
     scale: float
     _nil_ideal: bool
 
@@ -204,13 +257,13 @@ class Plaintext(Static[rlwe.Plaintext]):
         if not pasteurized: jar += scale._pickle_size()
         value = unpickle(jar, pasteurized, ring.Poly)
 
-        return Plaintext(value, scale, _nil_ideal)
+        return Plaintext(value=value, scale=scale, _nil_ideal=_nil_ideal)
 
     def get_rlwe_plaintext(self):
         return rlwe.Plaintext(value=self.value)
     
     def copy(self):
-        return Plaintext(self.value.copy(), self.scale, self._nil_ideal)
+        return Plaintext(value=self.value.copy(), scale=self.scale, _nil_ideal=self._nil_ideal)
 
     def level(self):
         if self._nil_ideal:
@@ -222,7 +275,7 @@ class Plaintext(Static[rlwe.Plaintext]):
 
 
 # Ciphertext is *ring.Poly array representing a polynomial of degree > 0 with coefficients in R_Q.
-class Ciphertext(Static[rlwe.Ciphertext]):
+class Ciphertext(rlwe.Ciphertext):
     scale: float
     _nil_ideal: bool
 
@@ -288,7 +341,7 @@ class Ciphertext(Static[rlwe.Ciphertext]):
         if not pasteurized: jar += scale._pickle_size()
         value = unpickle(jar, pasteurized, list[ring.Poly])
 
-        return Ciphertext(value, scale, _nil_ideal)
+        return Ciphertext(value=value, scale=scale, _nil_ideal=_nil_ideal)
 
     def _pickle_size(self) -> int:
         return self._nil_ideal._pickle_size() + self.scale._pickle_size() + self.value._pickle_size()
@@ -326,7 +379,7 @@ class Ciphertext(Static[rlwe.Ciphertext]):
         return self
     
     def copy(self) -> Ciphertext:
-        return Ciphertext(self.value.copy(), self.scale, self._nil_ideal)
+        return Ciphertext(value=self.value.copy(), scale=self.scale, _nil_ideal=self._nil_ideal)
 
     def requires_bootstrap(self, min_level: int):
         if self._nil_ideal: return False
@@ -369,7 +422,7 @@ def new_ciphertext(params: Parameters, degree: int, level: int, scale: float) ->
 	return ciphertext
 
 
-class PkEncryptor(Static[rlwe.PkEncryptor]):
+class PkEncryptor(rlwe.PkEncryptor):
     ckks_params: Parameters
 
     def __init__(self, rlwe_enc, params):
@@ -394,7 +447,7 @@ class PkEncryptor(Static[rlwe.PkEncryptor]):
         return ciphertext
 
 
-class SkEncryptor(Static[rlwe.SkEncryptor]):
+class SkEncryptor(rlwe.SkEncryptor):
     ckks_params: Parameters
 
     def __init__(self, rlwe_enc, params):
@@ -430,7 +483,7 @@ def new_plaintext(params: Parameters, level: int, scale: float) -> Plaintext:
 	return pt
 
 
-class Decryptor(Static[rlwe.Decryptor]):
+class Decryptor(rlwe.Decryptor):
     params: Parameters
 
     def __init__(self, rlwe_dec, params):
@@ -509,20 +562,24 @@ def new_decryptor(params: Parameters, sk: rlwe.SecretKey) -> Decryptor:
 	return Decryptor(rlwe.new_decryptor(params.get_rlwe_params(), sk), params)
 
 
+# gen_bigint_chain returns the product of the moduli q_0..q_level for each level at which the CRT
+# reconstruction of ring.poly_to_bigint_lvl is exact in the bigint in use: it sums level + 1 products
+# of a coefficient (< q_i) and a CRT factor (< q_0*...*q_level) before reducing them.
+# A chain that does not fit as a whole (any bootstrappable chain) used to be rejected here by an
+# assert. It now yields a chain shorter than q, and plaintext_to_complex reads only those levels.
 def gen_bigint_chain(q: list[u64]) -> list[lattiseq_uint]:
-    num_bits_total = 1
-    for m in q: num_bits_total += int(m.bitlen())
-    assert num_bits_total <= LATTISEQ_INT_SIZE, (
-        f"Moduli product too large for the bigint in use. Increase the bigint size."
-        f" Current bigint size: {LATTISEQ_INT_SIZE}. Required size: {num_bits_total}")
-
     bigint_chain = list[lattiseq_uint](len(q))
     bigint_chain.append(q[0].ext_to_lattiseq_uint())
-	
+
+    num_bits_total = int(q[0].bitlen())
+    max_bits_qi = num_bits_total
     for i in range(1, len(q)):
+        num_bits_total += int(q[i].bitlen())
+        max_bits_qi = max(max_bits_qi, int(q[i].bitlen()))
+        if num_bits_total + max_bits_qi + int((i + 1).bitlen()) > LATTISEQ_INT_SIZE: break
         bigint_chain.append(q[i].ext_to_lattiseq_uint())
         bigint_chain[i] *= bigint_chain[i-1]
-	
+
     return bigint_chain
 
 
@@ -840,6 +897,21 @@ def special_fft_ul8_vec(values: list[complex], n: int, m: int, rot_group: list[i
                 values[i + 14], values[i + 15] = values[i + 14] + values[i + 15], values[i + 14] - values[i + 15]
 
 
+# float_to_u64_mod returns floor(x) mod q for a non-negative float x of any magnitude.
+# A float is m * 2^e with m an integer below 2^53, so the reduction is exact. It stands in for the
+# big.Float -> big.Int -> Mod chain Lattigo uses on values that do not fit a machine word.
+def float_to_u64_mod(x: float, q: u64) -> u64:
+    mantissa, exponent = math.frexp(x)  # x = mantissa * 2^exponent with 0.5 <= mantissa < 1
+    m = u64(int(mantissa * 9007199254740992.0))  # mantissa * 2^53 is an integer below 2^53
+    e = exponent - 53
+
+    if e <= 0:
+        if e <= -64: return u64(0)
+        return (m >> u64(-e)).__naive_mod(q)
+
+    return ring.bred(m.__naive_mod(q), ring.mod_exp_u64(u64(2), u64(e), q), q, ring.bred_params(q))
+
+
 def single_float_to_fixed_point_crt(level: int, i: int, value: float, scale: float, ring_q: ring.Ring, coeffs: list[list[u64]]):
     is_negative = False
 
@@ -850,15 +922,15 @@ def single_float_to_fixed_point_crt(level: int, i: int, value: float, scale: flo
     value *= scale
     moduli = ring_q.modulus.slice_reference(0, level + 1)
 
-    if value > 1.8446744073709552e+19:
-        # x_flo = big_float(value)
-        # x_flo += big_float(0.5)
-        # x_int = lattiseq_uint(x_flo)
-        # for j, qi in enumerate(moduli.slice_reference(0, level + 1)):
-        #     tmp = x_int % qi
-        #     if is_negative: coeffs[j][i] = qi - tmp
-        #     else: coeffs[j][i] = tmp
-        raise NotImplementedError()
+    if value >= 9.223372036854775808e+18:
+        # Values that do not fit the signed 64-bit conversion below (this branch used to raise
+        # NotImplementedError). Lattigo goes through big.Float and big.Int; a float this large is an
+        # integer already, so it is reduced modulo each qi exactly, without any big number.
+        for j in range(level + 1):
+            qi = moduli[j]
+            tmp = float_to_u64_mod(value, qi)
+            if is_negative: coeffs[j][i] = qi - tmp
+            else: coeffs[j][i] = tmp
     else:
         bred_params = ring_q.bred_params
 
@@ -882,32 +954,30 @@ def _mm_ntt_and_montgomery_lvl(level: int, log_slots: int, ring_q: ring.Ring, mo
         ring_q._mm_ntt_lvl(level, pol, pol)
         if montgomery: ring_q._mm_mform_lvl(level, pol, pol)
     else:
-        # n = 0
-        
-        # if ring_q.type() == LATTISEQ_STANDARD_RING_ENUM:
-        #     n = 2 << log_slots
-        # elif ring_q.type() == LATTISEQ_CONJUGATE_INVARIANT_RING_ENUM:
-        #     n = 1 << log_slots
-        #     # NTT = ring_NTTConjugateInvariant
-        #     raise NotImplementedError()
-        # else: raise ValueError("Invalid ring type")
+        # Sparse plaintext (this branch used to raise NotImplementedError). pol holds, in its first n
+        # coefficients, a polynomial of Z[Y]/(Y^n + 1) where Y = X^(N/n). Lattigo runs an NTT of
+        # dimension n and repeats each of its values N/n times. Here the coefficients are instead moved
+        # to their place in Z[X]/(X^N + 1) and a full NTT is run: same result, with the vectorised NTT.
+        n = 0
 
-        # gap = ring_q.n // n
-        # for i in range(level + 1):
-        #     _mm_coeffs = pol._mm_coeffs[i]
+        if ring_q.type() == LATTISEQ_STANDARD_RING_ENUM:
+            n = 2 << log_slots
+        elif ring_q.type() == LATTISEQ_CONJUGATE_INVARIANT_RING_ENUM:
+            raise NotImplementedError("Sparse plaintexts are not supported in the conjugate invariant ring.")
+        else: raise ValueError("Invalid ring type")
 
-        #     # NTT in dimension n
-        #     ring._mm_ntt(_mm_coeffs, _mm_coeffs, n, ring_q.ntt_psi[i], ring_q._mm_modulus[i], ring_q._mm_mred_params[i], ring_q._mm_bred_params[i][0])
-        #     if montgomery: ring._mm_mform_vec(_mm_coeffs, _mm_coeffs, ring_q._mm_modulus[i], ring_q._mm_bred_params[i])
+        gap = ring_q.n // n
+        for i in range(level + 1):
+            coeffs = pol._buf_coeffs[i]
+            # Top-down, so that a coefficient is read before its slot is overwritten.
+            for j in range(n - 1, -1, -1):
+                c = coeffs[j]
+                for w in range(gap): coeffs[j * gap + w] = u64(0)
+                coeffs[j * gap] = c
 
-        #     coeffs = pol._buf_coeffs[i]
-        #     # Maps NTT in dimension n to NTT in dimension n
-        #     for j in range(n - 1, -1, -1):
-        #         c = coeffs[j]
-        #         for w in range(gap): coeffs[j * gap + w] = c
-        #     pol._buf_coeffs[i] = coeffs
-        raise NotImplementedError("Please tell code owners to implement this corner case.")
-            
+        ring_q._mm_ntt_lvl(level, pol, pol)
+        if montgomery: ring_q._mm_mform_lvl(level, pol, pol)
+
 
 def complex_to_fixed_point_crt(values: list[complex], scale: float, ring_q: ring.Ring, is_ring_standard: bool, pol: ring.Poly):
     level = pol.level()
@@ -962,13 +1032,17 @@ def poly_to_complex_crt(level: int, coeffs: list[list[u64]], bigint_coeffs: list
     slots = 1 << log_slots
     gap = max_slots // slots
 
+    # poly_to_bigint reduces each coefficient modulo the product of the moduli up to level, which is q: both are the
+    # product of the same moduli (the encoder's chain, gen_bigint_chain, is params.q(), the ring's moduli, and is never
+    # longer than ring_q.modulus_at_level), so the coefficients need no second reduction
+    if DEBUG:
+        assert q == ring_q._modulus_bigint_at(level), "poly_to_complex_crt: q is not the ring's modulus at this level"
     ring_q.poly_to_bigint(level, coeffs, gap, bigint_coeffs)
 
     q_half = q >> lattiseq_uint(1)
 
     for i in range(slots):
         c = bigint_coeffs[i]
-        c = c.gmp_mod(q)
         c_intn = c.to_intn()
         if c >= q_half: c_intn -= q.to_intn()
         values[i] = complex(scale_down(c_intn, scale), 0)
@@ -977,7 +1051,6 @@ def poly_to_complex_crt(level: int, coeffs: list[list[u64]], bigint_coeffs: list
         i, j = 0, slots
         while i < slots:
             c = bigint_coeffs[j]
-            c = c.gmp_mod(q)
             c_intn = c.to_intn()  # TODO: #10 Handle edge-case where c_intn != c due to sign bit (make sure lattiseq_int is big enough)
             if c >= q_half: c_intn -= q.to_intn()
             values[i] += complex(0, scale_down(c_intn, scale))
@@ -1002,7 +1075,7 @@ def standard_deviation(vec: list[float], scale: float) -> float:
     return math.sqrt(err / n) * scale
 
 
-class EncoderComplex128(Static[Encoder]):
+class EncoderComplex128(Encoder):
     values: list[complex]
     values_float: list[float]
     roots: list[complex]
@@ -1076,7 +1149,7 @@ class EncoderComplex128(Static[Encoder]):
             for i, v in enumerate(values):
                 self.values[i] = complex(v, 0)
         else:
-            compile_error(f"cannot embed: values.(type) must be []complex128 or []float64.")
+            compile_error("cannot embed: values.(type) must be []complex128 or []float64.")
 
         for i in range(len_values, slots):
             self.values[i] = complex(0)
@@ -1137,6 +1210,10 @@ class EncoderComplex128(Static[Encoder]):
     
     def plaintext_to_complex(self, level: int, scale: float, log_slots: int, coeffs: list[list[u64]], values: list[complex]):
         isreal = self.params.ring_type == LATTISEQ_CONJUGATE_INVARIANT_RING_ENUM
+        # A plaintext is fully determined by its residues modulo q_0..q_k as long as it is smaller than
+        # q_0*...*q_k / 2, so the levels above the ones the bigint in use can reconstruct (see
+        # gen_bigint_chain) are not read. For a moduli chain that fits the bigint this changes nothing.
+        level = min(level, len(self.bigint_chain) - 1)
         if level == 0:
             poly_to_complex_no_crt(coeffs[0], values, scale, log_slots, isreal, self.params.ring_q)
         else:
@@ -1253,8 +1330,14 @@ def scale_up_exact(value: float, n: float, q: u64) -> u64:
     x_flo += 0.5  # x_flo.add(x_flo, big.NewFloat(0.5))
 
     # x_int = new(big.Int)
-    x_int = u64(x_flo)  # x_flo.Int(x_int)
-    x_int = x_int.__naive_mod(q)
+    x_int = u64(0)
+    if x_flo >= 9.223372036854775808e+18:
+        # Does not fit the machine conversion below: exact reduction instead (see float_to_u64_mod).
+        # The polynomial evaluation adds constants at scales around 2^120.
+        x_int = float_to_u64_mod(x_flo, q)
+    else:
+        x_int = u64(x_flo)  # x_flo.Int(x_int)
+        x_int = x_int.__naive_mod(q)
 
     res = x_int
     if is_negative: res = q - res
@@ -1264,11 +1347,13 @@ def scale_up_exact(value: float, n: float, q: u64) -> u64:
 
 # evaluator is a struct that holds the necessary elements to execute the homomorphic operations between Ciphertexts and/or Plaintexts.
 # It also holds a memory buffer used to store intermediate computations.
-class Evaluator(Static[EvaluatorBase], Static[EvaluatorBuffers], Static[rlwe.Evaluator]):
+class Evaluator(EvaluatorBase, EvaluatorBuffers, rlwe.Evaluator):
     def __init__(self, eval_base: EvaluatorBase, eval_buffers: EvaluatorBuffers, eval: rlwe.Evaluator):
-        self.set_evaluator_base(eval_base)
-        self.set_evaluator_buffers(eval_buffers)
-        self.set_rlwe_evaluator(eval)
+        # Codon 0.20 deduces fields from any `self.` in the __init__ of a class that declares none of its own (method
+        # calls included), and then rejects the inherited ones: the setters are called through the class
+        Evaluator.set_evaluator_base(self, eval_base)
+        Evaluator.set_evaluator_buffers(self, eval_buffers)
+        Evaluator.set_rlwe_evaluator(self, eval)
 
     def set_evaluator_base(self, eval_base: EvaluatorBase):
         self.ckks_params = eval_base.ckks_params
@@ -1409,7 +1494,7 @@ class Evaluator(Static[EvaluatorBase], Static[EvaluatorBuffers], Static[rlwe.Eva
         # Which is equivalent outside of the NTT domain to adding a to the first coefficient of ct_0 and b to the N/2-th coefficient of ct_0.
         ring_q = self.params.ring_q
 
-        @par(num_threads=NUM_THREADS)
+        @par(num_threads=lattiseq_threads())
         for i in range(level + 1):
             qi = ring_q.modulus[i]
             _mm_qi = ring_q._mm_modulus[i]
@@ -1464,60 +1549,23 @@ class Evaluator(Static[EvaluatorBase], Static[EvaluatorBuffers], Static[rlwe.Eva
             return
 
         assert not ct_out._nil_ideal, "CKKS.Ciphertext: output cipher cannot be nil-ideal"
-        
-        level = min(min(c_0.level(), c_1.level()), ct_out.level())
-        max_degree = max(c_0.degree(), c_1.degree())
-        min_degree = min(c_0.degree(), c_1.degree())
-
-        # Else resizes the receiver element
-        ct_out.resize(max_degree, ct_out.level())
-
-        c_0_scale = c_0.scale
-        c_1_scale = c_1.scale
-        ct_out_scale = ct_out.scale
-
-        if ct_out.level() > level:
-            self.drop_level(Ciphertext(ct_out, ct_out_scale), ct_out.level() - min(c_0.level(), c_1.level()))
 
         c_1_cipher = c_1.ciphertext() if isinstance(c_1, Plaintext) else c_1
-        tmp_0, tmp_1 = c_0, c_1_cipher
-        # Checks whether or not the receiver element is the same as one of the input elements
-        # and acts accordingly to avoid unnecessary element creation or element overwriting,
-        # and scales properly the element before the evaluation.
-        if __ptr__(ct_out) == __ptr__(c_0):
-            if c_0_scale > c_1_scale and math.floor(c_0_scale / c_1_scale) > 1:
-                tmp_1 = self.buff_ct
-                self._mm_mul_by_const(Ciphertext(c_1_cipher, c_1_scale), math.floor(c_0_scale / c_1_scale), Ciphertext(tmp_1, ct_out_scale))
-            elif c_1_scale > c_0_scale and math.floor(c_1_scale / c_0_scale) > 1:
-                self._mm_mul_by_const(Ciphertext(c_0, c_0_scale), math.floor(c_1_scale / c_0_scale), Ciphertext(c_0, c_0_scale))
-                ct_out.set_scale(c_1_scale)
-                tmp_1 = c_1_cipher
-            else:
-                tmp_1 = c_1_cipher
-            tmp_0 = c_0
-        elif ct_out == c_1_cipher:
-            if c_1_scale > c_0_scale and math.floor(c_1_scale / c_0_scale) > 1:
-                tmp_0 = self.buff_ct
-                self._mm_mul_by_const(Ciphertext(c_0, c_0_scale), math.floor(c_1_scale / c_0_scale), Ciphertext(tmp_0, ct_out_scale))
-            elif c_0_scale > c_1_scale and math.floor(c_0_scale / c_1_scale) > 1:
-                self._mm_mul_by_const(Ciphertext(c_1_cipher, c_1_scale), math.floor(c_0_scale / c_1_scale), Ciphertext(ct_out, ct_out_scale))
-                ct_out.set_scale(c_0_scale)
-                tmp_0 = c_0
-            else:
-                tmp_0 = c_0
-            tmp_1 = c_1_cipher
-        else:
-            if c_1_scale > c_0_scale and math.floor(c_1_scale / c_0_scale) > 1:
-                tmp_0 = self.buff_ct
-                self._mm_mul_by_const(Ciphertext(c_0, c_0_scale), math.floor(c_1_scale / c_0_scale), Ciphertext(tmp_0, ct_out_scale))
-                tmp_1 = c_1_cipher
-            elif c_0_scale > c_1_scale and math.floor(c_0_scale / c_1_scale) > 1:
-                tmp_1 = self.buff_ct
-                self._mm_mul_by_const(Ciphertext(c_1_cipher, c_1_scale), math.floor(c_0_scale / c_1_scale), Ciphertext(tmp_1, ct_out_scale))
-                tmp_0 = c_0
-            else:
-                tmp_0 = c_0
-                tmp_1 = c_1_cipher
+
+        # Both operands on one scale (_mm_match_scales): tmp_0 and tmp_1 are the operands themselves, new ciphertexts or
+        # the evaluator's buffer, holding the operands' values at the common scale up to level_0 and level_1, with the
+        # operands' degrees. Neither input is changed (except ct_out, by the result).
+        tmp_0, tmp_1, level_0, level_1 = self._mm_match_scales(c_0, c_1_cipher, ct_out)
+
+        level = min(min(level_0, level_1), ct_out.level())
+        max_degree = max(c_0.degree(), c_1_cipher.degree())
+        min_degree = min(c_0.degree(), c_1_cipher.degree())
+        out_scale = max(tmp_0.scale, tmp_1.scale)
+
+        # Resizes the receiver element
+        ct_out.resize(max_degree, ct_out.level())
+        if ct_out.level() > level:
+            self.drop_level(ct_out, ct_out.level() - level)
 
         for i in range(min_degree + 1):
             if evaluate_callable == "ring.add_lvl":
@@ -1527,17 +1575,145 @@ class Evaluator(Static[EvaluatorBase], Static[EvaluatorBuffers], Static[rlwe.Eva
             else:
                 raise NotImplementedError("Generic evaluator supports only addition and subtraction at the moment.")
 
-        ct_out.set_scale(max(c_0_scale, c_1_scale))
+        ct_out.set_scale(out_scale)
 
         # If the inputs degrees differ, it copies the remaining degree on the receiver.
         # Also checks that the receiver is not one of the inputs to avoid unnecessary work.
-        if c_0.degree() > c_1.degree() and tmp_0 != ct_out:
+        if c_0.degree() > c_1_cipher.degree() and tmp_0 is not ct_out:
             for i in range(min_degree + 1, max_degree + 1):
                 ring._mm_copy_values_lvl(level, tmp_0.value[i], ct_out.value[i])
-        elif c_1.degree() > c_0.degree() and tmp_1 != ct_out:
+        elif c_1_cipher.degree() > c_0.degree() and tmp_1 is not ct_out:
             for i in range(min_degree + 1, max_degree + 1):
                 ring._mm_copy_values_lvl(level, tmp_1.value[i], ct_out.value[i])
-    
+
+    # _mm_match_scales returns the two operands of an addition on one scale (within CKKS_SCALE_REL_TOL), as the operands
+    # themselves, new ciphertexts or the evaluator's buffer holding their values, with the levels up to which each holds
+    # them (the buffer is at the top level); the inputs are not changed. A sum is computed at
+    # level_sum, the lowest of the operands' and the receiver's levels, so an operand above it has levels to spare:
+    #   1. A ratio of CKKS_PENDING_RESCALE_RATIO or more is a rescale still pending on the larger-scale operand (a
+    #      product). At level 0 such an operand above level 0 is rescaled toward the other's scale first (then moved onto
+    #      it, 3., where it keeps a level to spare): at the product's scale the sum's values would not fit level 0's
+    #      modulus. Above level 0 the integer of 2. matches it exactly, and the sum keeps the product's scale for its own
+    #      later rescale, as in Lattigo. Rescaling the product here would keep a level of the sum, and that staggers the
+    #      refreshes of recurrences such as Clenshaw's (a term kept one level low drags the next sums down, so the
+    #      multiparty layer refreshes more often). A sum at the multiparty layer's bootstrap level that still needs its
+    #      rescale could not be refreshed: MPCMHE rescales the product before such an addition (MPCMHE._unstranded).
+    #   2. An integer ratio (a rescale pending on the larger-scale operand, or scales chosen so) multiplies the
+    #      smaller-scale operand by that integer: exact, no level.
+    #   3. Any other ratio moves an operand with a level to spare onto the other's scale (_mm_move_onto): a product by
+    #      an integer constant and one rescale, exact to about 2^-30, and only that operand's level.
+    #   4. Otherwise (both operands at level_sum, or a ratio no move reaches exactly), as Lattigo and without a level:
+    #      the smaller-scale operand times the nearest integer for a ratio of 2 or more, the scales taken as equal below.
+    #      Exactness there would spend a level of the sum: that sum would sit one level lower with the same scale, so near
+    #      the bootstrap level it could no longer be refreshed, and near level 0 its values would no longer fit the
+    #      modulus. The residual is the ratio's distance to that integer (a rescale's 1e-6 to 1e-4 below 2).
+    def _mm_match_scales(self, a: Ciphertext, b: Ciphertext, out: Ciphertext) -> Tuple[Ciphertext, Ciphertext, int, int]:
+        if _scales_match(a.scale, b.scale):
+            return a, b, a.level(), b.level()
+
+        level_sum = min(min(a.level(), b.level()), out.level())
+        a_is_hi = a.scale > b.scale
+        hi = a if a_is_hi else b
+        lo = b if a_is_hi else a
+        ratio = hi.scale / lo.scale
+
+        # 1. At level 0, a pending rescale on a degree-1 operand above it: the integer of 2. would leave the sum at level 0
+        #    at the product's scale, where its values do not fit the modulus. Rescaled with its own levels, down to level 1
+        #    (then moved onto the other's scale, 3.) or, from level 1, to level 0 (then a rescale's ratio, 4.). A degree-2
+        #    operand (not relinearized) is not rescaled inside an addition: its rescale's noise is larger.
+        if ratio >= CKKS_PENDING_RESCALE_RATIO and hi.degree() == 1 and level_sum == 0 and hi.level() >= 1:
+            rescaled = self._mm_rescale_toward(hi, lo.scale, 1 if hi.level() >= 2 else 0)
+            if rescaled is not hi:
+                return self._mm_match_scales(rescaled, b, out) if a_is_hi else self._mm_match_scales(a, rescaled, out)
+
+        # 2. An integer ratio (above 2^62 any ratio is one to within CKKS_SCALE_REL_TOL: two integer factors)
+        k = _nearest_integer(ratio)
+        if k >= 2.0 and abs(ratio - k) <= CKKS_SCALE_REL_TOL * ratio:
+            scaled, factor = self._mm_scale_by_integer(lo, ratio)
+            scaled.scale = lo.scale * factor
+            return (a, scaled, a.level(), lo.level()) if a_is_hi else (scaled, b, lo.level(), b.level())
+
+        # 3. An operand with a level to spare moves onto the other's scale: the higher-level one first
+        first, second = (a, b) if a.level() >= b.level() else (b, a)
+        for x, y in [(first, second), (second, first)]:
+            if x.level() > level_sum and self._mm_can_move_onto(x, y.scale):
+                moved = self._mm_move_onto(x, y.scale)
+                return (moved, b, moved.level(), b.level()) if x is a else (a, moved, a.level(), moved.level())
+
+        # 4. No operand can move onto the other's scale without spending a level of the sum (both at level_sum, or a
+        #    ratio no move reaches exactly): as Lattigo, without a level. A ratio of 2 or more multiplies the smaller-scale
+        #    operand by the nearest integer, a residual of at most 1 / (2 ratio); below 2 the scales count as equal.
+        if ratio >= 2.0:
+            scaled, factor = self._mm_scale_by_integer(lo, ratio)
+            scaled.scale = hi.scale
+            return (a, scaled, a.level(), lo.level()) if a_is_hi else (scaled, b, lo.level(), b.level())
+        return a, b, a.level(), b.level()
+
+    # _mm_scale_by_integer multiplies ct by the integer nearest to ratio (ratio >= 2), into the evaluator's buffer
+    # (degree 2, top level: a common case, kept free of allocations, as Lattigo does) or a new ciphertext for a larger
+    # degree, and returns it with the factor used. Above 2^62 the factor is the product of two integers,
+    # 2^floor(log2(ratio) / 2) and the one nearest to the rest: within 2^-31 of ratio. The returned ciphertext's scale
+    # is the caller's to set.
+    def _mm_scale_by_integer(self, ct: Ciphertext, ratio: float) -> Tuple[Ciphertext, float]:
+        scaled = self.buff_ct
+        if ct.degree() > scaled.degree():
+            scaled = new_ciphertext(self.ckks_params, ct.degree(), ct.level(), ct.scale)
+        k = _nearest_integer(ratio)
+        if k < 4.6e18:
+            self._mm_mul_by_const(ct, u64(k), scaled)
+            return scaled, k
+        if ratio >= 2.1e37:
+            raise ValueError(f"CKKS: cannot add ciphertexts whose scales differ by the ratio {ratio} (2^124 or more)")
+        first = math.pow(2.0, float(int(math.log2(ratio) / 2.0)))
+        second = _nearest_integer(ratio / first)
+        self._mm_mul_by_const(ct, u64(first), scaled)
+        self._mm_mul_by_const(scaled, u64(second), scaled)
+        return scaled, first * second
+
+    # _mm_rescale_toward returns a new ciphertext: ct divided by its last moduli, as Rescale(ct, target) divides (the
+    # scale stays at target / 2 or more), but by no more moduli than ct's level above floor_level. ct itself when no
+    # modulus can be divided.
+    def _mm_rescale_toward(self, ct: Ciphertext, target: float, floor_level: int) -> Ciphertext:
+        ring_q = self.params.ring_q
+        level = ct.level()
+        scale = ct.scale
+        nb_rescales = 0
+        while level - nb_rescales > floor_level and scale / float(ring_q.modulus[level - nb_rescales]) >= target / 2:
+            scale /= float(ring_q.modulus[level - nb_rescales])
+            nb_rescales += 1
+        if nb_rescales == 0:
+            return ct
+        out = new_ciphertext(self.ckks_params, ct.degree(), level, ct.scale)
+        for i in range(ct.degree() + 1):
+            ring_q._mm_div_round_by_last_modulus_many_ntt_lvl(level, nb_rescales, ct.value[i], self.buff_q[0], out.value[i])
+        out.resize(ct.degree(), level - nb_rescales)
+        out.scale = scale
+        return out
+
+    # _mm_can_move_onto tells whether _mm_move_onto reaches target exactly: its integer factor round(q * target / scale)
+    # must be large enough to round within CKKS_SCALE_REL_TOL (2^29 or more) and fit 63 bits; ct must be above level 0.
+    def _mm_can_move_onto(self, ct: Ciphertext, target: float) -> bool:
+        if ct.level() == 0:
+            return False
+        k = float(self.params.ring_q.modulus[ct.level()]) * target / ct.scale
+        return k >= CKKS_MOVE_MIN_FACTOR and k < 9.2e18
+
+    # _mm_move_onto returns a new ciphertext, one level below ct, holding ct's values at the scale target: ct times the
+    # integer k = round(q * target / scale) (q the modulus at ct's level), divided by q in one rescale. Its scale,
+    # scale * k / q, is target to within 1 / (2k).
+    def _mm_move_onto(self, ct: Ciphertext, target: float) -> Ciphertext:
+        ring_q = self.params.ring_q
+        level = ct.level()
+        q = float(ring_q.modulus[level])
+        k = _nearest_integer(q * target / ct.scale)
+        out = new_ciphertext(self.ckks_params, ct.degree(), level, ct.scale)
+        self._mm_mul_by_const(ct, u64(k), out)
+        for i in range(out.degree() + 1):
+            ring_q._mm_div_round_by_last_modulus_many_ntt_lvl(level, 1, out.value[i], self.buff_q[0], out.value[i])
+        out.resize(ct.degree(), level - 1)
+        out.scale = ct.scale * k / q
+        return out
+
     def new_ciphertext_binary(self, op_0, op_1) -> Ciphertext:
         max_degree = max(op_0.degree(), op_1.degree())
         max_scale = max(op_0.scale, op_1.scale)
@@ -1556,7 +1732,7 @@ class Evaluator(Static[EvaluatorBase], Static[EvaluatorBuffers], Static[rlwe.Eva
             raise ValueError("cannot check_binary: receiver operand degree is too small")
 
         op_0_values = [op_0.value] if isinstance(op_0, Plaintext) else op_0.value
-        op_1_values = [op_1.value] if isinstance(op_1, Plaintext) else op_0.value
+        op_1_values = [op_1.value] if isinstance(op_1, Plaintext) else op_1.value
 
         for pol in op_0_values:
             if not pol.is_ntt:
@@ -1592,27 +1768,59 @@ class Evaluator(Static[EvaluatorBase], Static[EvaluatorBuffers], Static[rlwe.Eva
         self.neg(ct_0, ct_out)
         return ct_out
 
+    # add_const adds the constant to every slot of ct_in and writes the result in ct_out. With ct_out not ct_in, ct_out
+    # first receives every component of ct_in (at the lower of their levels) and its scale, so that ct_in stays as it
+    # was and ct_out shares no polynomial with it; the constant then goes to ct_out's first component.
     def add_const(self, ct_in: Ciphertext, constant, ct_out: Ciphertext):
-        if constant == type(constant)(0):
-            ct_out.set(ct_in)
+        if ct_out is not ct_in:
+            if ct_in._nil_ideal and constant == type(constant)(0):
+                # A fresh empty list: ct_out's own may be shared
+                ct_out.value = list[ring.Poly]()
+                ct_out.scale = 0.0
+                ct_out._nil_ideal = True
+                return
+            assert not ct_in._nil_ideal, "CKKS.Ciphertext: ciphers cannot be nil-ideal in add_const"
+            if constant == type(constant)(0):
+                self._mm_copy_into(ct_in, ct_out, 0)
+                return
+            # The components after the first; the first is ct_in's plus the constant, written by _mm_add_const
+            self._mm_copy_into(ct_in, ct_out, 1)
+            self._mm_add_const(ct_in, constant, ct_out)
             return
-        
-        self._mm_add_const(ct_in, constant, ct_out)
-    
+
+        if constant == type(constant)(0):
+            return
+
+        self._mm_add_const(ct_in, constant, ct_in)
+
+    # _mm_copy_into makes ct_out a copy of ct_in at the lower of their levels: its degree, its scale, and its components
+    # from first on, written into ct_out's own polynomials (resized as needed).
+    def _mm_copy_into(self, ct_in: Ciphertext, ct_out: Ciphertext, first: int):
+        assert not ct_out._nil_ideal, "CKKS.Ciphertext: output cipher cannot be nil-ideal"
+        level = min(ct_in.level(), ct_out.level())
+        ct_out.resize(ct_in.degree(), level)
+        for i in range(first, ct_in.degree() + 1):
+            ring._mm_copy_lvl(level, ct_in.value[i], ct_out.value[i])
+        ct_out.scale = ct_in.scale
+
     def add_const_new(self, ct_in: Ciphertext, constant) -> Ciphertext:
-        ct_out = new_ciphertext(self.ckks_params, ct_in.degree(), ct_in.level(), 0)
+        if ct_in._nil_ideal and constant == type(constant)(0):
+            # A new nil-ideal ciphertext: the shared NIL_IDEAL_CIPHERTEXT must not reach a caller that may write into it
+            return Ciphertext(value=list[ring.Poly](), scale=0.0, _nil_ideal=True)
+        ct_out = new_ciphertext(self.ckks_params, ct_in.degree(), ct_in.level(), ct_in.scale)
         self.add_const(ct_in, constant, ct_out)
         return ct_out
-    
+
     def sub_const(self, ct_in: Ciphertext, constant, ct_out: Ciphertext):
         self.add_const(ct_in, -constant, ct_out)
-    
-    def sub_const_new(self, ct_in: Ciphertext, constant) -> Ciphertext:
-        ct_out = new_ciphertext(self.ckks_params, ct_in.degree(), ct_in.level(), 0)
-        self.sub_const(ct_in, constant, ct_out)
-        return ct_out
 
-    # add adds op_1 to ct_in and returns the result in ct_out.
+    def sub_const_new(self, ct_in: Ciphertext, constant) -> Ciphertext:
+        return self.add_const_new(ct_in, -constant)
+
+    # add adds op_1 to ct_in and returns the result in ct_out, at the lowest of the three levels. Operands whose scales
+    # differ are brought onto one scale first (_mm_match_scales), never by spending a level of the sum: exactly where the
+    # ratio is an integer or an operand above the sum's level can move onto the other's scale; otherwise as Lattigo (a
+    # residual of the ratio's distance to the nearest integer, or to 1 below 2).
     def add(self, ct_in: Ciphertext, op_1, ct_out: Ciphertext):
         if ct_in._nil_ideal:
             ct_out.set(op_1)
@@ -1637,7 +1845,7 @@ class Evaluator(Static[EvaluatorBase], Static[EvaluatorBuffers], Static[rlwe.Eva
         self.add(ct_in, op_1, ct_out)
         return ct_out
     
-    # sub subtracts op_1 from ct_in and returns the result in ct_out.
+    # sub subtracts op_1 from ct_in and returns the result in ct_out; the scales are matched as in add.
     def sub(self, ct_in: Ciphertext, op_1, ct_out: Ciphertext):
         if ct_in._nil_ideal:
             ct_out.set(self.neg_new(op_1.ciphertext()))
@@ -1684,7 +1892,7 @@ class Evaluator(Static[EvaluatorBase], Static[EvaluatorBuffers], Static[rlwe.Eva
         ring_q = self.params.ring_q
 
         # Equivalent to a product by the monomial x^(n/2) outside of the NTT domain
-        @par(num_threads=NUM_THREADS)
+        @par(num_threads=lattiseq_threads())
         for i in range(level + 1):
             imag = ring_q.ntt_psi[i][1]  # Psi^2
             
@@ -1808,7 +2016,7 @@ class Evaluator(Static[EvaluatorBase], Static[EvaluatorBuffers], Static[rlwe.Eva
             else: ct_out.resize(1, level)
             
             tmp0, tmp1 = ct_in, op_1
-            if __ptr__(op_1) == __ptr__(ct_out):
+            if op_1.value is ct_out.value:
                 tmp0, tmp1 = op_1, ct_in
 
             ring_q._mm_mform_lvl(level, tmp0.value[0], c00)
@@ -1818,7 +2026,7 @@ class Evaluator(Static[EvaluatorBase], Static[EvaluatorBuffers], Static[rlwe.Eva
             ring_q._mm_mul_coeffs_montgomery_lvl(level, c01, tmp1.value[1], c2)  # c2 = c[1]*c[1]
             ring_q._mm_mul_coeffs_montgomery_lvl(level, c00, tmp1.value[1], c1)
 
-            if ct_in == op_1:  # squaring case
+            if ct_in is op_1:  # squaring case (the same object; two equal ciphertexts take the general case, alike)
                 ring_q._mm_add_lvl(level, c1, c1, c1)  # c1 = 2*c[0]*c[1]
             else:  # regular case
                 ring_q._mm_mul_coeffs_montgomery_and_add_lvl(level, c01, tmp1.value[0], c1)  # c1 = c0[0]*c1[1] + c0[1]*c1[0]
@@ -1876,6 +2084,9 @@ class Evaluator(Static[EvaluatorBase], Static[EvaluatorBuffers], Static[rlwe.Eva
             rotated_cipher = self.rotate_new(ct_0, rotation_step)
             self.add(ct_0, rotated_cipher, ct_0)
             rotation_step <<= 1
+
+        # In place, as above (Codon 0.20 raises at the end of a function that returns no value there)
+        return ct_0
     
     # Rescale divides ct0 by the last modulus in the moduli chain, and repeats this
     # procedure (consuming one level each time) until the scale reaches the original scale or before it goes below it, and returns the result
@@ -1910,8 +2121,9 @@ class Evaluator(Static[EvaluatorBase], Static[EvaluatorBuffers], Static[rlwe.Eva
             for i in range(len(ct_out.value)):
                 ring_q._mm_div_round_by_last_modulus_many_ntt_lvl(level, nb_rescales, ct_in.value[i], self.buff_q[0], ct_out.value[i])
             ct_out.resize(ct_out.degree(), level - nb_rescales)
-        elif ct_in != ct_out:
-            ct_out = ct_in.copy()
+        elif ct_in.value is not ct_out.value:
+            # Nothing to rescale: ct_out receives a copy of ct_in
+            for i in range(len(ct_out.value)): ct_out.value[i] = ct_in.value[i].copy()
     
     # drop_level reduces the level of ct0 by levels and returns the result in ct0.
     # No rescaling is applied during this procedure.

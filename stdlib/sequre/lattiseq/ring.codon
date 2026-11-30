@@ -8,17 +8,19 @@ from patch import *  # @extend Vec: adds u64xN.fdiv(u64xN) -> f64xN
 
 from copy import copy
 from simd import Vec
-from sequre.stdlib.numpy.create import zeros
-from sequre.stdlib.numpy.ndarray import ndarray
+from numpy import zeros
+from numpy import ndarray
 
 import utils
+import limbs
+from threads import lattiseq_threads
 
 from pickler import pickle, unpickle
 
-from sequre.types.builtin import u64xN, f64xN
+from sequre.types.builtin import *
 from sequre.utils.utils import zeros_vec, zeros_mat, arange
 from sequre.constants import (
-    lattiseq_uint, lattiseq_int, SIMD_LANE_SIZE,
+    lattiseq_uint, lattiseq_int, lattiseq_crt_uint, SIMD_LANE_SIZE,
     LATTISEQ_INT_SIZE, NUM_THREADS, LATTISEQ_STANDARD_RING_ENUM,
     LATTISEQ_CONJUGATE_INVARIANT_RING_ENUM)
 
@@ -192,9 +194,8 @@ def _mm_mform(a, q, u):
 # standard domain by computing a*(1/2^64) mod q.
 def _mm_inv_mform(a: u64xN, q: u64xN, q_inv: u64xN) -> u64xN:
 	(a * q_inv).mulx(q, __ptr__(a))
-	r, c = q.sub_overflow(a)
-	r = r.sub_if(q, c)
-	return r
+	r = q - a
+	return r.sub_if(q, r.__ge__(q))
 
 
 # MRedParams computes the parameter q_inv = (q^-1) mod 2^64,
@@ -805,7 +806,7 @@ def _mm_inv_ntt_lazy(coeffs_in: list[u64xN], coeffs_out: list[u64xN], n: int, nt
 
 # Poly is the structure that contains the coefficients of a polynomial.
 class Poly:
-    _ndarray: ndarray[Tuple[int, int], u64xN]
+    _ndarray: ndarray[u64xN, 2]
     _mm_coeffs: list[list[u64xN]]
     _buf_coeffs: list[list[u64]]
     is_ntt: bool
@@ -813,7 +814,7 @@ class Poly:
 
     def __init__(
             self,
-            _ndarray: ndarray[Tuple[int, int], u64xN],
+            _ndarray: ndarray[u64xN, 2],
             _mm_coeffs: list[list[u64xN]],
             _buf_coeffs: list[list[u64]],
             is_ntt: bool = False,
@@ -859,7 +860,7 @@ class Poly:
         pickle(self.is_mform, jar, pasteurized)
     
     def __unpickle__(jar: Jar, pasteurized: bool) -> Poly:
-        _ndarray = unpickle(jar, pasteurized, ndarray[Tuple[int, int], u64xN])
+        _ndarray = unpickle(jar, pasteurized, ndarray[u64xN, 2])
         if not pasteurized: jar += _ndarray._pickle_size()
         is_ntt = unpickle(jar, pasteurized, bool)
         if not pasteurized: jar += is_ntt._pickle_size()
@@ -882,19 +883,19 @@ class Poly:
             self._ndarray.shape[1]._pickle_size()
 
     def zero_out(self):
-        @par(num_threads=NUM_THREADS)
+        @par(num_threads=lattiseq_threads())
         for i in range(len(self._buf_coeffs)):
             for j in range(len(self._buf_coeffs[i])):
                 self._buf_coeffs[i][j] = u64(0)
     
     def set_coeffs(self, coeffs: list[list[u64]]):
-        @par(num_threads=NUM_THREADS)
+        @par(num_threads=lattiseq_threads())
         for i, row in enumerate(coeffs):
             for j, coeff in enumerate(row):
                 self._buf_coeffs[i][j] = coeff
 
     def _mm_set_coeffs(self, _mm_coeffs: list[list[u64xN]]):
-        @par(num_threads=NUM_THREADS)
+        @par(num_threads=lattiseq_threads())
         for i, row in enumerate(_mm_coeffs):
             for j, _mm_coeff in enumerate(row):
                 self._mm_coeffs[i][j] = _mm_coeff
@@ -933,7 +934,7 @@ class Poly:
     # coefficients, otherwise dereferences the coefficients above the provided level.
     def resize(self, level: int):
         if self.level() == level: return
-        self._ndarray = self._ndarray.resize((level + 1, self._mm_n()))
+        self._ndarray = self._ndarray.pad_or_crop((level + 1, self._mm_n()))
         self._mm_coeffs = self._ndarray.to_list()
         self._buf_coeffs = self._mm_coeffs.scatter_bitcast()
     
@@ -961,28 +962,28 @@ class NumberTheoreticTransformerStandard:
     # forward_lvl writes the forward NTT in Z[X]/(X^n+1) of p1 on p2.
     # Only computes the NTT for the first level+1 moduli.
     def _mm_forward_lvl(r, level: int, p1: Poly, p2: Poly):
-        @par(num_threads=NUM_THREADS)
+        @par(num_threads=lattiseq_threads())
         for x in range(level + 1):
             _mm_ntt(p1._mm_coeffs[x], p2._mm_coeffs[x], r.n, r.ntt_psi[x], r._mm_modulus[x], r._mm_mred_params[x], r._mm_bred_params[x][0])
 
     # backward_lvl writes the backward NTT in Z[X]/(X^n+1) on p2.
     # Only computes the NTT for the first level+1 moduli.
     def _mm_backward_lvl(r, level, p1, p2):
-        @par(num_threads=NUM_THREADS)
+        @par(num_threads=lattiseq_threads())
         for x in range(level + 1):
             _mm_inv_ntt(p1._mm_coeffs[x], p2._mm_coeffs[x], r.n, r.ntt_psi_inv[x], r._mm_ntt_n_inv[x], r._mm_modulus[x], r._mm_mred_params[x], r.modulus[x], r.mred_params[x])
     
     # BackwardLazyLvl writes the backward NTT in Z[X]/(X^n+1) on p2.
     # Only computes the NTT for the first level+1 moduli and returns values in the range [0, 2q-1].
     def _mm_backward_lazy_lvl(r, level: int, p1: Poly, p2: Poly):
-        @par(num_threads=NUM_THREADS)
+        @par(num_threads=lattiseq_threads())
         for x in range(level + 1):
             _mm_inv_ntt_lazy(p1._mm_coeffs[x], p2._mm_coeffs[x], r.n, r.ntt_psi_inv[x], r._mm_ntt_n_inv[x], r._mm_modulus[x], r._mm_mred_params[x], r.modulus[x], r.mred_params[x])
     
     # forward_lazy_lvl writes the forward NTT in Z[X]/(X^n+1) of p1 on p2.
     # Only computes the NTT for the first level+1 moduli and returns values in the range [0, 2q-1].
     def _mm_forward_lazy_lvl(r, level, p1, p2):
-        @par(num_threads=NUM_THREADS)
+        @par(num_threads=lattiseq_threads())
         for x in range(level + 1):
             _mm_ntt_lazy(p1._mm_coeffs[x], p2._mm_coeffs[x], r.n, r.ntt_psi[x], r._mm_modulus[x], r._mm_mred_params[x])
     
@@ -1049,10 +1050,65 @@ class Ring:
     ntt_type: str
 
     def __init__(self, n: int = 0):
+        # A ring of degree n without moduli (n = 0 is the empty ring, a missing P ring): set_parameters,
+        # set_number_theoretic_transformer and gen_ntt_params fill it in. Codon 0.20 rejects an __init__ that leaves a
+        # field unset, so the rest start zero or empty (capacity 0: no buffer is allocated).
         self.n = n
+        self._mm_n = 0
+        self.modulus = list[u64](capacity=0)
+        self.aided_mod_const = list[u64](capacity=0)
+        self._mm_modulus = list[u64xN](capacity=0)
+        self.mask = list[u64](capacity=0)
+        self.allows_ntt = False
+        self.modulus_at_level = list[lattiseq_uint](capacity=0)
+        self.bred_params = list[list[u64]](capacity=0)
+        self._mm_bred_params = list[Tuple[u64xN, u64xN]](capacity=0)
+        self.mred_params = list[u64](capacity=0)
+        self._mm_mred_params = list[u64xN](capacity=0)
+        self.rescale_params = list[list[u64]](capacity=0)
+        self._mm_rescale_params = list[list[u64xN]](capacity=0)
+        self.nth_root = u64(0)
+        self.psi_mont = list[u64](capacity=0)
+        self.psi_inv_mont = list[u64](capacity=0)
+        self.ntt_psi = list[list[u64]](capacity=0)
+        self.ntt_psi_inv = list[list[u64]](capacity=0)
+        self.ntt_n_inv = list[u64](capacity=0)
+        self._mm_ntt_n_inv = list[u64xN](capacity=0)
+        self.ntt_type = ''
 
     def __bool__(self):
         return bool(self.n)
+    
+    def __pickle__(self, jar: Jar, pasteurized: bool):
+        pickle(self.n, jar, pasteurized)
+        if not pasteurized: jar += self.n._pickle_size()
+        pickle(self.modulus, jar, pasteurized)
+        if not pasteurized: jar += self.modulus._pickle_size()
+        pickle(self.ntt_type, jar, pasteurized)
+        if not pasteurized: jar += self.ntt_type._pickle_size()
+        pickle(self.nth_root, jar, pasteurized)
+
+    def __unpickle__(jar: Jar, pasteurized: bool) -> Ring:
+        n = unpickle(jar, pasteurized, int)
+        if not pasteurized: jar += n._pickle_size()
+        modulus = unpickle(jar, pasteurized, list[u64])
+        if not pasteurized: jar += modulus._pickle_size()
+        ntt_type = unpickle(jar, pasteurized, str)
+        if not pasteurized: jar += ntt_type._pickle_size()
+        nth_root = unpickle(jar, pasteurized, u64)
+
+        ring = Ring()
+        ring.set_parameters(n, modulus)
+        ring.set_number_theoretic_transformer(ntt_type)
+        ring.gen_ntt_params(nth_root)
+
+        return ring
+
+    def _pickle_size(self) -> int:
+        return (self.n._pickle_size() + 
+                self.modulus._pickle_size() + 
+                self.ntt_type._pickle_size() + 
+                self.nth_root._pickle_size())
     
     def set_parameters(self, n, modulus):
 	    # Checks if n is a power of 2
@@ -1082,22 +1138,19 @@ class Ring:
             self._mm_modulus.append(u64xN(qi))
             self.mask.append((u64(1) << qi.bitlen()) - u64(1))
 
-        # Computes bigQ for all levels
+        # Computes bigQ for all levels whose product of moduli fits the bigint in use.
+        # A chain that does not fit as a whole (any bootstrappable chain) used to be rejected here by
+        # an assert. It now keeps only the levels that fit: modulus_at_level is then shorter than the
+        # chain, and reading it above that level raises an IndexError instead of using a wrapped product.
         self.modulus_at_level = list[lattiseq_uint](len(modulus))
         self.modulus_at_level.append(self.modulus[0].ext_to_lattiseq_uint())
 
-        num_bits_total = 1
-        for m in self.modulus:
-            num_bits_total += int(m.bitlen())
-
-        assert num_bits_total <= LATTISEQ_INT_SIZE, (
-            f"moduli product too large for the bigint in use."
-            f" Increase the bigint size. Current bigint size: {LATTISEQ_INT_SIZE}."
-            f" Required size: {num_bits_total}")
-
+        num_bits_total = 1 + int(self.modulus[0].bitlen())
         for i in range(1, len(self.modulus)):
+            num_bits_total += int(self.modulus[i].bitlen())
+            if num_bits_total > LATTISEQ_INT_SIZE: break
             self.modulus_at_level.append(self.modulus_at_level[i - 1] * self.modulus[i].ext_to_lattiseq_uint())
-        
+
         # Computes the fast reduction parameters
         self.bred_params = list[list[u64]](len(modulus))
         self.mred_params = list[u64](len(modulus))
@@ -1252,7 +1305,7 @@ class Ring:
     # It maps the coefficients x^i to x^(gen*i) using the PermuteNTTIndex table.
     # It must be noted that the result cannot be in-place.
     def permute_ntt_with_index_lvl(self, level: int, pol_in: Poly, index: list[u64], pol_out: Poly):
-        @par(num_threads=NUM_THREADS)
+        @par(num_threads=lattiseq_threads())
         for i in range(level + 1):
             y = pol_in._buf_coeffs[i]
             for j in range(self.n):
@@ -1268,7 +1321,7 @@ class Ring:
         in_buf_coeffs_t = pol_in._buf_coeffs.transpose()
         out_buf_coeffs_t = pol_out._buf_coeffs.transpose()
 
-        @par(num_threads=NUM_THREADS)
+        @par(num_threads=lattiseq_threads())
         for i in range(self.n):
             index_raw = u64(i) * gen
             index = int(index_raw & mask)
@@ -1347,7 +1400,7 @@ class Ring:
         b = p2._ndarray._data
         row_size = p1._ndarray.shape[-1]
         
-        @par(num_threads=NUM_THREADS)
+        @par(num_threads=lattiseq_threads())
         for i in range(level + 1):
             qi = self._mm_modulus[i]
             bparams = self._mm_bred_params[i]
@@ -1363,7 +1416,7 @@ class Ring:
     
     # InvMFormLvl switches back p1 from the Montgomery domain to the conventional domain and writes the result on p2.
     def _mm_inv_mform_lvl(self, level: int, p1: Poly, p2: Poly):
-        @par(num_threads=NUM_THREADS)
+        @par(num_threads=lattiseq_threads())
         for i in range(level + 1):
             _mm_inv_mform_vec(
                 p1._mm_coeffs[i].slice_reference(0, self._mm_n),
@@ -1377,7 +1430,7 @@ class Ring:
     # mul_coeffs_montgomery_lvl muliplies p1 by p2 coefficient-wise with a Montgomery
     # modular reduction for the moduli from q_0 up to q_level and returns the result on p3.
     def _mm_mul_coeffs_montgomery_lvl(self, level, p1, p2, p3):
-        @par(num_threads=NUM_THREADS)
+        @par(num_threads=lattiseq_threads())
         for i in range(level + 1):
             _mm_mul_coeffs_montgomery_vec(
                 p1._mm_coeffs[i].slice_reference(0, self._mm_n),
@@ -1406,7 +1459,7 @@ class Ring:
     # MulcoeffsMontgomeryConstantLvl muliplies p1 by p2 coefficient-wise with a Montgomery
     # modular reduction for the moduli from q_0 up to q_level and returns the result on p3.
     def _mm_mul_coeffs_montgomery_constant_lvl(self, level: int, p1: Poly, p2: Poly, p3: Poly):
-        @par(num_threads=NUM_THREADS)
+        @par(num_threads=lattiseq_threads())
         for i in range(level + 1):
             _mm_mul_coeffs_montgomery_constant_vec(
                 p1._mm_coeffs[i].slice_reference(0, self._mm_n),
@@ -1419,7 +1472,7 @@ class Ring:
     
     # mul_scalar_lvl muliplies each coefficient of p1 by a scalar for the moduli from q_0 up to q_level and writes the result on p2.
     def _mm_mul_scalar_lvl(self, level, p1, scalar, p2):
-        @par(num_threads=NUM_THREADS)
+        @par(num_threads=lattiseq_threads())
         for i in range(level + 1):
             _mm_m = u64xN(mform(bred_add(u64(scalar), self.modulus[i], self.bred_params[i][0]), self.modulus[i], self.bred_params[i]))
             _mm_mul_scalar_montgomery_vec(
@@ -1429,7 +1482,7 @@ class Ring:
     # MulcoeffsMontgomeryAndAddLvl muliplies p1 by p2 coefficient-wise with a Montgomery
     # modular reduction for the moduli from q_0 up to q_level and adds the result to p3.
     def _mm_mul_coeffs_montgomery_and_add_lvl(self, level: int, p1: Poly, p2: Poly, p3: Poly):
-        @par(num_threads=NUM_THREADS)
+        @par(num_threads=lattiseq_threads())
         for i in range(level + 1):
             _mm_mul_coeffs_montgomery_and_add_vec(
                 p1._mm_coeffs[i].slice_reference(0, self._mm_n),
@@ -1439,7 +1492,7 @@ class Ring:
     # mul_coeffs_montgomery_and_sub_lvl muliplies p1 by p2 coefficient-wise with
     # a Montgomery modular reduction and subtracts the result from p3.
     def _mm_mul_coeffs_montgomery_and_sub_lvl(self, level, p1, p2, p3):
-        @par(num_threads=NUM_THREADS)
+        @par(num_threads=lattiseq_threads())
         for i in range(level + 1):
             _mm_mul_coeffs_montgomery_and_sub_vec(
                 p1._mm_coeffs[i].slice_reference(0, self._mm_n),
@@ -1450,7 +1503,7 @@ class Ring:
     # modular reduction for the moduli from q_0 up to q_level and adds the result to p3 without modular reduction.
     # Return values in [0, 3q-1]
     def _mm_mul_coeffs_montgomery_constant_and_add_no_mod_lvl(self, level: int, p1: Poly, p2: Poly, p3: Poly):
-        @par(num_threads=NUM_THREADS)
+        @par(num_threads=lattiseq_threads())
         for i in range(level + 1):
             _mm_mul_coeffs_montgomery_constant_and_add_no_mod_vec(
                 p1._mm_coeffs[i].slice_reference(0, self._mm_n),
@@ -1460,7 +1513,7 @@ class Ring:
     # neg_lvl sets the coefficients of p1 to their additive inverse for
     # the moduli from q_0 up to q_level and writes the result on p2.
     def _mm_neg_lvl(self, level: int, p1: Poly, p2: Poly):
-        @par(num_threads=NUM_THREADS)
+        @par(num_threads=lattiseq_threads())
         for i in range(level + 1):
             _mm_neg_vec(
                 p1._mm_coeffs[i].slice_reference(0, self._mm_n),
@@ -1469,7 +1522,7 @@ class Ring:
     # add_lvl adds p1 to p2 coefficient-wise for the moduli from
     # q_0 up to q_level and writes the result on p3.
     def _mm_add_lvl(self, level: int, p1: Poly, p2: Poly, p3: Poly):
-        @par(num_threads=NUM_THREADS)
+        @par(num_threads=lattiseq_threads())
         for i in range(level + 1):
             _mm_add_vec(
                 p1._mm_coeffs[i].slice_reference(0, self._mm_n),
@@ -1477,7 +1530,7 @@ class Ring:
     
     # sub_lvl subtracts p2 to p1 coefficient-wise and writes the result on p3.
     def _mm_sub_lvl(self, level: int, p1: Poly, p2: Poly, p3: Poly):
-        @par(num_threads=NUM_THREADS)
+        @par(num_threads=lattiseq_threads())
         for i in range(level + 1):
             _mm_sub_vec(
                 p1._mm_coeffs[i].slice_reference(0, self._mm_n),
@@ -1486,7 +1539,7 @@ class Ring:
     # reduce_lvl applies a modular reduction on the coefficients of p1
     # for the moduli from q_0 up to q_level and writes the result on p2.
     def _mm_reduce_lvl(self, level: int, p1: Poly, p2: Poly):
-        @par(num_threads=NUM_THREADS)
+        @par(num_threads=lattiseq_threads())
         for i in range(level + 1):
             _mm_reduce_vec(p1._mm_coeffs[i], p2._mm_coeffs[i], self._mm_modulus[i], self._mm_bred_params[i][0])
     
@@ -1497,10 +1550,12 @@ class Ring:
         _mm_phalf = u64xN((self.modulus[level] - 1) >> 1)
         _mm_add_scalar_vec(p0._mm_coeffs[level], p0._mm_coeffs[level], _mm_phalf, self._mm_modulus[level])
 
-        @par(num_threads=NUM_THREADS)
+        @par(num_threads=lattiseq_threads())
         for i in range(level):
+            # Built again inside the loop: Codon miscompiles parallel loops that capture a SIMD vector from outside.
+            _mm_phalf_i = u64xN((self.modulus[level] - 1) >> 1)
             _mm_qi = self._mm_modulus[i]
-            _mm_add_scalar_no_mod_and_neg_two_qi_no_mod_vec(p0._mm_coeffs[i], p0._mm_coeffs[i], _mm_qi - _mm_bred_add(_mm_phalf, _mm_qi, self._mm_bred_params[i][0]), _mm_qi)
+            _mm_add_scalar_no_mod_and_neg_two_qi_no_mod_vec(p0._mm_coeffs[i], p0._mm_coeffs[i], _mm_qi - _mm_bred_add(_mm_phalf_i, _mm_qi, self._mm_bred_params[i][0]), _mm_qi)
             _mm_add_vec_no_mod_and_mul_scalar_montgomery_vec(p0._mm_coeffs[level], p0._mm_coeffs[i], p1._mm_coeffs[i], self._mm_rescale_params[level - 1][i], _mm_qi, self._mm_mred_params[i])
 
     # DivRoundByLastModulusNTTLvl divides (rounded) the polynomial by its last modulus. The input must be in the NTT domain.
@@ -1513,7 +1568,7 @@ class Ring:
         _mm_p_half = u64xN(p_half)
         _mm_add_scalar_vec(buff._mm_coeffs[level], buff._mm_coeffs[level], _mm_p_half, self._mm_modulus[level])
 
-        @par(num_threads=NUM_THREADS)
+        @par(num_threads=lattiseq_threads())
         for i in range(level):
             qi = self.modulus[i]
             _mm_scalar = u64xN(qi - bred_add(p_half, qi, self.bred_params[i][0]))
@@ -1525,7 +1580,7 @@ class Ring:
     # Output poly level must be equal or nb_rescales less than input level.
     def _mm_div_round_by_last_modulus_many_ntt_lvl(self, level: int, nb_rescales: int, p0: Poly, buff: Poly, p1: Poly):
         if nb_rescales == 0:
-            if p0 != p1:
+            if p0 is not p1:
                 p1._mm_set_coeffs(p0._mm_coeffs.copy())
         else:
             if nb_rescales > 1:
@@ -1548,24 +1603,61 @@ class Ring:
     # For example, if gap = 1, then all coefficients are reconstructed, while
     # if gap = 2 then only coefficients X^{2*i} are reconstructed.
     def poly_to_bigint_lvl(self, level: int, coeffs: list[list[u64]], gap: int, coeffs_bigint: list[lattiseq_uint]):
-        crt_reconstruction = list[lattiseq_uint](level + 1)
-        modulus_bigint = self.modulus_at_level[level]
-
-        for i in range(level + 1):
-            qi = self.modulus[i]
-            qib = qi.ext_to_lattiseq_uint()
-            crt_reconstruction.append(modulus_bigint.gmp_floordiv_ui(qi))
-            crt_reconstruction[i] *= crt_reconstruction[i].gmp_mod_inv(qib)
+        modulus_bigint = self._modulus_bigint_at(level)
+        crt_reconstruction = self._crt_reconstruction(level, modulus_bigint)
 
         i, j = 0, 0
 
         coeffs_t = coeffs.transpose()
-        while j < self.n:
-            coeffs_bigint[i] = lattiseq_uint(0)
-            for k in range(level + 1):
-                coeffs_bigint[i] += coeffs_t[j][k].ext_to_lattiseq_uint() * crt_reconstruction[k]
-            coeffs_bigint[i] = coeffs_bigint[i].gmp_mod(modulus_bigint)
-            i, j = i + 1, j + gap
+        if self._crt_sum_fits(level):
+            while j < self.n:
+                coeffs_bigint[i] = lattiseq_uint(0)
+                for k in range(level + 1):
+                    coeffs_bigint[i] += coeffs_t[j][k].ext_to_lattiseq_uint() * crt_reconstruction[k]
+                coeffs_bigint[i] = coeffs_bigint[i] % modulus_bigint
+                i, j = i + 1, j + gap
+        else:
+            modulus_wide = lattiseq_crt_uint(modulus_bigint)
+            crt_wide = [lattiseq_crt_uint(c) for c in crt_reconstruction]
+            while j < self.n:
+                acc = lattiseq_crt_uint(0)
+                for k in range(level + 1):
+                    acc += lattiseq_crt_uint(coeffs_t[j][k]) * crt_wide[k]
+                coeffs_bigint[i] = lattiseq_uint(acc % modulus_wide)
+                i, j = i + 1, j + gap
+
+    # _modulus_bigint_at returns Q, the product of the moduli up to level: modulus_at_level holds only the levels whose
+    # Q fits the bigint in use, and a level above them is refused with a clear error instead of an IndexError.
+    def _modulus_bigint_at(self, level: int) -> lattiseq_uint:
+        if level >= len(self.modulus_at_level):
+            raise ValueError(
+                f"Ring: the product of the moduli up to level {level} does not fit the {LATTISEQ_INT_SIZE}-bit integer "
+                f"in use (levels up to {len(self.modulus_at_level) - 1} do): no CRT reconstruction at this level")
+        return self.modulus_at_level[level]
+
+    # _crt_reconstruction returns the CRT basis (Q / q_k) * ((Q / q_k)^-1 mod q_k), each element below Q. Q / q_k is
+    # exact (a division by one limb), and its inverse modulo the word q_k is computed on words.
+    def _crt_reconstruction(self, level: int, modulus_bigint: lattiseq_uint) -> list[lattiseq_uint]:
+        crt_reconstruction = list[lattiseq_uint](level + 1)
+        for i in range(level + 1):
+            qi = self.modulus[i]
+            qib = qi.ext_to_lattiseq_uint()
+            factor = modulus_bigint // qib
+            inverse = limbs.inv_mod_u64((factor % qib).trunc_to(64), qi)
+            crt_reconstruction.append(factor * inverse.ext_to_lattiseq_uint())
+        return crt_reconstruction
+
+    # _crt_sum_fits tells whether the CRT sum, level + 1 products c_k * crt_k each below q_k * Q, fits the bigint in
+    # use, with a bit to spare for the sign (the centered variant sums in the signed lattiseq_int). Where it may not
+    # (long chains: PN15QP880 from level 11, PN16QP1761 from level 9), the reconstruction sums in lattiseq_crt_uint,
+    # LATTISEQ_CRT_EXTRA_BITS wider, which holds it for every level modulus_at_level holds.
+    def _crt_sum_fits(self, level: int) -> bool:
+        bits, widest = 0, 0
+        for i in range(level + 1):
+            b = int(self.modulus[i].bitlen())
+            bits += b
+            widest = max(widest, b)
+        return bits + widest + int((level + 1).bitlen()) < LATTISEQ_INT_SIZE
     
     # PolyToBigintCenteredLvl reconstructs p1 and returns the result in an array of Int.
     # Coefficients are centered around Q/2
@@ -1573,35 +1665,44 @@ class Ring:
     # For example, if gap = 1, then all coefficients are reconstructed, while
     # if gap = 2 then only coefficients X^{2*i} are reconstructed.
     def poly_to_bigint_centered_lvl(self, level: int, p1: Poly, gap: int, coeffs_bigint: list[lattiseq_int]):
-        crt_reconstruction = list[lattiseq_uint](level + 1)
-        modulus_biguint = self.modulus_at_level[level]
+        modulus_biguint = self._modulus_bigint_at(level)
         modulus_bigsint = lattiseq_int(modulus_biguint)
-
-        for i in range(level + 1):
-            qi = self.modulus[i]
-            qib = qi.ext_to_lattiseq_uint()
-            crt_reconstruction.append(modulus_biguint.gmp_floordiv_ui(qi))
-            crt_reconstruction[i] *= crt_reconstruction[i].gmp_mod_inv(qib)
+        crt_reconstruction = self._crt_reconstruction(level, modulus_biguint)
 
         modulus_bigint_half = modulus_bigsint.half()
 
         i, j = 0, 0
         p1_buf_coeffs_t = p1._buf_coeffs.transpose()
-        while j < self.n:
-            coeffs_bigint[i] = lattiseq_int(0)
-            for k in range(level + 1):
-                coeffs_bigint[i] += lattiseq_int(p1_buf_coeffs_t[j][k].ext_to_lattiseq_uint() * crt_reconstruction[k])
-            coeffs_bigint[i] = coeffs_bigint[i].gmp_mod(modulus_bigsint)
+        if self._crt_sum_fits(level):
+            while j < self.n:
+                coeffs_bigint[i] = lattiseq_int(0)
+                for k in range(level + 1):
+                    coeffs_bigint[i] += lattiseq_int(p1_buf_coeffs_t[j][k].ext_to_lattiseq_uint() * crt_reconstruction[k])
+                coeffs_bigint[i] = coeffs_bigint[i].mod_nonneg(modulus_bigsint)
 
-            # Centers the coefficients
-            if coeffs_bigint[i] >= modulus_bigint_half:
-                coeffs_bigint[i] -= modulus_bigsint
+                # Centers the coefficients
+                if coeffs_bigint[i] >= modulus_bigint_half:
+                    coeffs_bigint[i] -= modulus_bigsint
 
-            i, j = i + 1, j + gap
+                i, j = i + 1, j + gap
+        else:
+            modulus_wide = lattiseq_crt_uint(modulus_biguint)
+            crt_wide = [lattiseq_crt_uint(c) for c in crt_reconstruction]
+            while j < self.n:
+                acc = lattiseq_crt_uint(0)
+                for k in range(level + 1):
+                    acc += lattiseq_crt_uint(p1_buf_coeffs_t[j][k]) * crt_wide[k]
+                coeffs_bigint[i] = lattiseq_int(lattiseq_uint(acc % modulus_wide))
+
+                # Centers the coefficients
+                if coeffs_bigint[i] >= modulus_bigint_half:
+                    coeffs_bigint[i] -= modulus_bigsint
+
+                i, j = i + 1, j + gap
     
     # SetCoefficientsBigintLvl sets the coefficients of p1 from an array of Int variables.
     def set_coefficients_bigint_lvl(self, level: int, coeffs: list[lattiseq_int], p1: Poly):
-        @par(num_threads=NUM_THREADS)
+        @par(num_threads=lattiseq_threads())
         for i in range(level + 1):
             for j, coeff in enumerate(coeffs):
                 p1._buf_coeffs[i][j] = coeff.__fast_mod_aided_64_bits_mod_const(self.modulus[i], self.aided_mod_const[i])
@@ -1617,10 +1718,11 @@ class BaseSampler:
         """
 
 
-class UniformSampler(Static[BaseSampler]):
+class UniformSampler(BaseSampler):
     def __init__(self, prng, base_ring):
-        self.prng = prng
-        self.base_ring = base_ring
+        # Through the base's constructor: assigning self.prng here would make Codon 0.20 infer fields that the base
+        # already has, since this class declares none of its own
+        super().__init__(prng, base_ring)
     
     def __bool__(self):
         return bool(self.base_ring)
@@ -1714,6 +1816,10 @@ class BasisExtender:
     params_p_to_q: list[ModupParams]
     _mm_mod_down_params_p_to_q: list[list[u64xN]]
     mod_down_params_q_to_p: list[list[u64]]
+    # (P - 1) / 2 modulo each prime of P and of Q, for P the product of the first level_p + 1 primes of P: the shift
+    # that makes the mod-down's division by P a rounding (see _mm_mod_down_qp_to_q)
+    _mm_half_p_mod_p: list[list[u64xN]]
+    _mm_half_p_mod_q: list[list[u64xN]]
 
     buff_q: Poly
     buff_p: Poly
@@ -1725,6 +1831,8 @@ class BasisExtender:
         self.params_p_to_q = []
         self._mm_mod_down_params_p_to_q = []
         self.mod_down_params_q_to_p = []
+        self._mm_half_p_mod_p = []
+        self._mm_half_p_mod_q = []
         self.buff_q = Poly()
         self.buff_p = Poly()
 
@@ -1761,9 +1869,10 @@ class BasisExtender:
         # We loop over each coefficient and apply the basis extension. Chunked
         # @par with one `y` scratch buffer per worker: the loop body itself must
         # stay allocation-free or the workers serialize on the GC lock.
-        chunk = (_mm_n + NUM_THREADS - 1) // NUM_THREADS
-        @par(num_threads=NUM_THREADS)
-        for c in range(NUM_THREADS):
+        n_threads = lattiseq_threads()
+        chunk = (_mm_n + n_threads - 1) // n_threads
+        @par(num_threads=n_threads)
+        for c in range(n_threads):
             y = [u64xN(u64(0)) for _ in range(n_src)]
             x_end = min((c + 1) * chunk, _mm_n)
             for x in range(c * chunk, x_end):
@@ -1775,6 +1884,32 @@ class BasisExtender:
                 for j in range(n_dst):
                     dst[j][x] = _mm_mul_sum(v, y, dst_mod[j], dst_mred[j], vtimesqmodp[j], qoverqimodp[j])
                 
+    def _mm_shift_by_half_p(self, level_p: int, src: Poly, dst: Poly):
+        # dst = src + (P - 1) / 2 on every coefficient of the P basis (coefficient domain). Unreduced: the basis extension
+        # reduces its inputs (Montgomery), and src may be lazy (below 2 * p_j).
+        half = self._mm_half_p_mod_p[level_p]
+        for j in range(level_p + 1):
+            h = half[j]
+            s_row = src._mm_coeffs[j]
+            d_row = dst._mm_coeffs[j]
+            for x in range(len(s_row)):
+                d_row[x] = s_row[x] + h
+
+    def _mm_unshift_by_half_p(self, level_p: int, level_q: int, pol_q: Poly):
+        # pol_q - (P - 1) / 2 on every coefficient of the Q basis (coefficient domain), reduced to [0, q_i): the basis
+        # extension leaves its outputs below 3 * q_i
+        half = self._mm_half_p_mod_q[level_p]
+        @par(num_threads=lattiseq_threads())
+        for i in range(level_q + 1):
+            q = self.ring_q._mm_modulus[i]
+            two_q = q << u64xN(u64(1))
+            q_minus_h = q - half[i]
+            row = pol_q._mm_coeffs[i]
+            for x in range(len(row)):
+                t = row[x] + q_minus_h
+                t = t.sub_if(two_q, t.__ge__(two_q))
+                row[x] = t.sub_if(q, t.__ge__(q))
+
     # ModDownQPtoQNTT reduces the basis of a polynomial.
     # Given a polynomial with coefficients in basis {Q0,Q1....Qi} and {P0,P1...Pj},
     # it reduces its basis from {Q0,Q1....Qi} and {P0,P1...Pj} to {Q0,Q1....Qi}
@@ -1789,14 +1924,17 @@ class BasisExtender:
 
         # First we get the P basis part of p1 out of the NTT domain
         ring_p._mm_inv_ntt_lazy_lvl(level_p, p1_p, buff_p)
+        # Rounding: the residue the division removes must be centered (see _mm_mod_down_qp_to_q)
+        self._mm_shift_by_half_p(level_p, buff_p, buff_p)
         # Then we target this P basis of p1 and convert it to a q basis (at the "level" of p1) and copy it on the buffer.
         # The buffer is now the representation of the P basis of p1 but in basis q (at the "level" of p1)
         self._mm_mod_up_p_to_q(level_p, level_q, buff_p, buff_q)
+        self._mm_unshift_by_half_p(level_p, level_q, buff_q)
         # First, we switch back the buffer CRT array back to the NTT domain
         ring_q._mm_ntt_lazy_lvl(level_q, buff_q, buff_q)
         
         # Finally, for each level of p1 (and the buffer since they now share the same basis) we compute p2 = (P^-1) * (p1 - buff) mod q
-        @par(num_threads=NUM_THREADS)
+        @par(num_threads=lattiseq_threads())
         for i in range(level_q + 1):
             # Then for each coefficient we compute (P^-1) * (p1[i][j] - buff[i][j]) mod qi
             _mm_sub_vec_and_mul_scalar_montgomery_two_qi_vec(
@@ -1815,12 +1953,19 @@ class BasisExtender:
         mod_down_params = self._mm_mod_down_params_p_to_q
         buff = self.buff_q
 
+        # p2 = (p1 - r) / P exactly, for r the residue of p1 modulo P. The basis extension gives r in [0, P), which makes
+        # the division a floor: an error in (-1, 0] per coefficient, of mean -1/2. A ciphertext's two components both
+        # carry it, so its decryption carries e0 + e1 * s with E[e1] = -1/2 on every coefficient: a fixed pattern per
+        # secret key, up to about 4e-5 in the first slots at the default scale. The residue of p1 + (P - 1) / 2, less
+        # (P - 1) / 2, is the centered one (in [-(P - 1) / 2, (P + 1) / 2)): the division then rounds.
+        self._mm_shift_by_half_p(level_p, p1_p, self.buff_p)
         # Then we target this P basis of p1 and convert it to a q basis (at the "level" of p1) and copy it on buff
         # buff is now the representation of the P basis of p1 but in basis q (at the "level" of p1)
-        self._mm_mod_up_p_to_q(level_p, level_q, p1_p, buff)
+        self._mm_mod_up_p_to_q(level_p, level_q, self.buff_p, buff)
+        self._mm_unshift_by_half_p(level_p, level_q, buff)
 
         # Finally, for each level of p1 (and buff since they now share the same basis) we compute p2 = (P^-1) * (p1 - buff) mod q
-        @par(num_threads=NUM_THREADS)
+        @par(num_threads=lattiseq_threads())
         for i in range(level_q + 1):
             _mm_sub_vec_and_mul_scalar_montgomery_two_qi_vec(
                 buff._mm_coeffs[i], p1_q._mm_coeffs[i], p2_q._mm_coeffs[i], ring_q._mm_modulus[i] - mod_down_params[level_p][i], ring_q._mm_modulus[i], ring_q._mm_mred_params[i])
@@ -1829,7 +1974,7 @@ class BasisExtender:
 
 
 # GaussianSampler keeps the state of a truncated Gaussian polynomial sampler.
-class GaussianSampler(Static[BaseSampler]):
+class GaussianSampler(BaseSampler):
     _mm_sigma: f64xN
     _mm_bound: u64xN
 
@@ -1884,7 +2029,7 @@ class GaussianSampler(Static[BaseSampler]):
         
 
 # TernarySampler keeps the state of a polynomial sampler in the ternary distribution.
-class TernarySampler(Static[BaseSampler]):
+class TernarySampler(BaseSampler):
     matrix_proba: list[list[u8]]  # (2)(RING_PRECISION - 1)
     matrix_values: list[list[u64]]  # (3)(0)
     p: float
@@ -1926,8 +2071,10 @@ class TernarySampler(Static[BaseSampler]):
     
         index = arange(self.base_ring.n, TP=int)
         for i in range(self.hw):
-            bit_len = int((self.base_ring.n - i).bitlen()) - 1  # rejection sampling of a random variable between [0, len(index)]
+            bit_len = int((self.base_ring.n - i).bitlen())  # rejection sampling of a random variable between [0, len(index)]
             j = self.prng.getrandbits(bit_len)
+            while j >= self.base_ring.n - i:
+                j = self.prng.getrandbits(bit_len)
 
             coeff = self.prng.getrandbits(1)  # random binary digit [0, 1] from the random bytes (0 = 1, 1 = -1)
             idx = index[j]
@@ -1938,6 +2085,12 @@ class TernarySampler(Static[BaseSampler]):
             last_val = index.pop()
             if j < len(index):
                 index[j] = last_val
+
+        # The coefficients that were not drawn are zero, whatever pol held before
+        for idx in index:
+            for k in range(lvl + 1):
+                pol._buf_coeffs[k][idx] = u64(0)
+
         pol._mm_set_coeffs(pol._buf_coeffs.vectorize_bitcast())
     
     def initialize_matrix(self, montgomery):
@@ -2152,6 +2305,24 @@ def gen_mod_down_params(ring_q, ring_p):
     return params
 
 
+def gen_half_p_params(ring_q, ring_p) -> Tuple[list[list[u64xN]], list[list[u64xN]]]:
+    # (P - 1) / 2 modulo p_j and q_i, for each P = p_0 * ... * p_level_p. Modulo a prime p_j of P it is (p_j - 1) / 2
+    # (P is 0 there, so (P - 1) / 2 = -1/2); modulo q_i it is (P mod q_i - 1) * 2^-1.
+    half_p = list[list[u64xN]](len(ring_p.modulus))
+    half_q = list[list[u64xN]](len(ring_p.modulus))
+    for level_p in range(len(ring_p.modulus)):
+        half_p.append([u64xN((ring_p.modulus[j] - u64(1)) >> u64(1)) for j in range(level_p + 1)])
+        row = list[u64xN](len(ring_q.modulus))
+        for qi in ring_q.modulus:
+            p_mod = u64(1)
+            for j in range(level_p + 1):
+                p_mod = u64((u128(p_mod) * u128(ring_p.modulus[j] % qi)) % u128(qi))
+            inv2 = (qi + u64(1)) >> u64(1)
+            row.append(u64xN(u64((u128((p_mod + qi - u64(1)) % qi) * u128(inv2)) % u128(qi))))
+        half_q.append(row)
+    return half_p, half_q
+
+
 def new_basis_extender(ring_q, ring_p):
     new_params = BasisExtender()
 
@@ -2169,6 +2340,7 @@ def new_basis_extender(ring_q, ring_p):
     mod_down_params_p_to_q = gen_mod_down_params(ring_q, ring_p)
     new_params._mm_mod_down_params_p_to_q = [[u64xN(e) for e in row] for row in mod_down_params_p_to_q]
     new_params.mod_down_params_q_to_p = gen_mod_down_params(ring_p, ring_q)
+    new_params._mm_half_p_mod_p, new_params._mm_half_p_mod_q = gen_half_p_params(ring_q, ring_p)
 
     new_params.buff_q = ring_q.new_poly()
     new_params.buff_p = ring_p.new_poly()
@@ -2202,7 +2374,7 @@ def new_ternary_sampler_with_hamming_weight(prng, base_ring, hw, montgomery):
 
 # CopyValuesLvl copies the values of p0 on p1, up to level+1 moduli.
 def _mm_copy_values_lvl(level, p0, p1):
-    @par(num_threads=NUM_THREADS)
+    @par(num_threads=lattiseq_threads())
     for i in range(level + 1):
         for j in range(len(p0._mm_coeffs[0])):
             p1._mm_coeffs[i][j] = p0._mm_coeffs[i][j]
@@ -2249,11 +2421,11 @@ class Decomposer:
         # key-switch hot path and allocations here serialize the whole region.
         if decomp_lvl == -1:
             src = p0_q._mm_coeffs[lvl_q_start]
-            @par(num_threads=NUM_THREADS)
+            @par(num_threads=lattiseq_threads())
             for j in range(level_q + 1):
                 dst_q = p1_q._mm_coeffs[j]
                 for k in range(len(src)): dst_q[k] = src[k]
-            @par(num_threads=NUM_THREADS)
+            @par(num_threads=lattiseq_threads())
             for j in range(level_p + 1):
                 dst_p = p1_p._mm_coeffs[j]
                 for k in range(len(src)): dst_p[k] = src[k]
@@ -2284,9 +2456,10 @@ class Decomposer:
             # We loop over each coefficient and apply the basis extension. Chunked
             # @par with one `y` scratch buffer per worker: the loop body itself
             # must stay allocation-free or the workers serialize on the GC lock.
-            chunk = (_mm_n + NUM_THREADS - 1) // NUM_THREADS
-            @par(num_threads=NUM_THREADS)
-            for c in range(NUM_THREADS):
+            n_threads = lattiseq_threads()
+            chunk = (_mm_n + n_threads - 1) // n_threads
+            @par(num_threads=n_threads)
+            for c in range(n_threads):
                 y = [u64xN(u64(0)) for _ in range(decomp_lvl + 2)]
                 x_end = min((c + 1) * chunk, _mm_n)
                 for x in range(c * chunk, x_end):

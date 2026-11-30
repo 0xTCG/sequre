@@ -5,10 +5,12 @@ import math
 import prg
 
 from functools import partial
+from internal.types.str import LEN_MASK as STR_LEN_MASK
 from internal.gc import sizeof, atomic, alloc
 from simd import Vec
-from sequre.stdlib.numpy.ndarray import ndarray
-from sequre.stdlib.numpy.create import zeros, ones, zeros_like, array, identity, rand
+from numpy import ndarray, ndindex
+from numpy import zeros, ones, zeros_like, array, identity
+from sequre.utils.arrays import rand, shape_count, empty_ndarray, default_of
 
 from pickler import pickle, unpickle, _write_raw, _read_raw
 from patch import pickle_tuple_unpasteurized, unpickle_tuple_unpasteurized, tuple_pickle_size, bitcast_scatter, bitcast_vectorize
@@ -19,12 +21,10 @@ from sequre.utils.utils import __rand_int, __rand_vec, __rand_mat, \
     __rand_bits, __rand_vec_bits, __rand_mat_bits, zeros_vec, zeros_mat
 from sequre.utils.primitives import mod_pow
 
-from gmp import *
 from llvm import *
 from utils import double_to_fp
 
-from sequre.experimental.fast_modular_multiplication.u128_w_llvm_overflow_intrinsic import modular_mul_u128u128_v1, modular_mul_u128u64_v1
-from sequre.experimental.fast_modular_multiplication.u192_w_llvm_overflow_intrinsic import modular_mul_u192u192, modular_mul_u192u64
+import limbs
 
 
 # Frequently used vectors
@@ -132,10 +132,13 @@ class bool:
 @extend
 class str:
     def __getitem__(self, indices: list[int]):
-        substr_ptr = Ptr[byte](len(indices))
+        # The characters at indices, kept in self's kind (1, 2 or 4 bytes per character), as Codon's own slices are
+        width = self._width()
+        n = len(indices)
+        substr_ptr = Ptr[u8](n * width)
         for i, ind in enumerate(indices):
-            str.memcpy(substr_ptr + i, self.ptr + ind, 1)
-        return str(substr_ptr, len(indices))
+            str.memcpy(substr_ptr + i * width, self._ptr + ind * width, width)
+        return str(substr_ptr, (self._meta & ~STR_LEN_MASK) | n)
     
     def to_int(self) -> int:
         return int(self)
@@ -146,10 +149,8 @@ class str:
         return mpc_uint(self) % modulus
     
     def nbytes(self) -> int:
-        return len(self)
-    
-    def _pickle_size(self) -> int:
-        return self.nbytes() + sizeof(int)
+        # The characters' bytes; pickler.codon's _pickle_size adds the meta word
+        return len(self) * self._width()
 
 
 @extend
@@ -224,25 +225,71 @@ class float:
     
 
 @extend
-class int:
-    def __truediv__[T](self, other: List[T]) -> List[float]:
+class Int:
+    # int is Int[64] since Codon 0.20, so this block also extends int. A method typed `self: int` (or taking an int
+    # base) is int's alone, as when int was a type of its own; the others hold for every width and give int's results
+    # at 64 bits.
+    def __new__(other) -> Int[N]:
+        if isinstance(other, int): return superf(other)
+        elif isinstance(other, float):
+            if N == 64:
+                # int(x): Codon's own conversion (float.__int__), as when int was a type of its own. The path below
+                # asserts on NaN, infinities and |x| >= 2^64.
+                return superf(other)
+            negative = other < 0
+            if negative: other = -other
+            other_int = Int[N](UInt[N](other))
+            if negative: return -other_int
+            return other_int
+        else: return superf(other)
+
+    def __truediv__[T](self: int, other: List[T]) -> List[float]:
         return [self / other[i] for i in range(len(other))]
 
     def __mod__(self: int, other: int) -> int:
-        # TODO: #138 Check why performance gets worsened with the fast modulus enabled (Note: naive_mod includes ring check)OND_FIELD_SIZE, SECOND_MOD_CONST)
         return self.__naive_mod(other)
     
     def astype[t](self) -> t:
         return t(self)
+
+    def __fast_mod_aided_64_bits(self, q: u64) -> u64:
+        s_neg = self < Int[N](0)
+        if s_neg: self = -self
+        
+        r = UInt[N](self).__fast_mod_aided_64_bits(q)
+        if s_neg:
+            return q - r
+        
+        return r
     
-    def bitlen(self: int) -> int:
-        if self >> 63: self = -self
-        return int(u64(self).bitlen())
+    def __fast_mod_aided_64_bits_mod_const(self, q: u64, mod_const: u64) -> u64:
+        s_neg = self < Int[N](0)
+        if s_neg: self = -self
+        
+        r = UInt[N](self).__fast_mod_aided_64_bits_mod_const(q, mod_const)
+        if s_neg:
+            return q - r
+        
+        return r
+    
+    def div_floor(self, other: Int[N]) -> Int[N]:
+        # self / other rounded towards minus infinity, at every width (// truncates towards zero: C numerics);
+        # ZeroDivisionError for other == 0
+        return limbs.floor_div(self, other)
+
+    def mod_nonneg(self, other: Int[N]) -> Int[N]:
+        # self mod |other| in [0, |other|), whatever the signs, at every width (% takes the dividend's sign: C
+        # numerics); ZeroDivisionError for other == 0
+        return limbs.nonneg_mod(self, other)
+
+    def bitlen(self: Int[N]) -> Int[N]:
+        if self < Int[N](0): self = -self
+        return Int[N](UInt[N](self).bitlen())
     
     def bit_reverse_subset(self: int, bitlen: int) -> int:
         return self.bit_reverse() >> (64 - bitlen)
     
-    def reveal(self, *args) -> int:
+    def reveal(self, *args) -> Int[N]:
         return self
     
     def neg_mod(self: int, modulus: int) -> int:
@@ -263,13 +310,13 @@ class int:
     def lsh_mod(self: int, other: int, modulus: int) -> int:
         return (self << other) % modulus
     
-    def to_fp(self, modulus) -> mpc_uint:
+    def to_fp(self: int, modulus) -> mpc_uint:
         return double_to_fp(float(self), modulus)
     
     def iter(self):
         for _ in static.range(1): yield self
     
-    def to_int_t(self, modulus: mpc_uint) -> mpc_uint:
+    def to_int_t(self: int, modulus: mpc_uint) -> mpc_uint:
         return (modulus + self) % modulus
     
     @staticmethod
@@ -282,41 +329,53 @@ class int:
         return __rand_int(base)
     
     @staticmethod
-    def zeros() -> int:
-        return 0
+    def zeros() -> Int[N]:
+        return Int[N](0)
     
-    def to_float(self) -> float:
-        return float(self)
+    def to_float(self: Int[N]) -> float:
+        # TODO: Implement a more efficient and hardware-friendly solution        
+        if N <= 64: return float(self)
+
+        sign = 1.0
+        if self >> Int[N]((N - 1)):  # Case negative
+            self = -self
+            sign = -1.0
+
+        return UInt[N](self).to_float() * sign
     
-    def to_complex(self) -> complex:
-        return complex(self)
+    def to_complex(self: Int[N]) -> complex:
+        return self.to_float().to_complex()
     
-    def copy(self: int) -> int:
-        return int(self)
+    def copy(self) -> Int[N]:
+        return self
     
     @staticmethod
     def zeros_float() -> float:
         return 0.0
     
     @staticmethod
-    def ones() -> int:
-        return 1
+    def ones() -> Int[N]:
+        return Int[N](1)
     
-    def has_zero(self: int) -> bool:
-        return self == 0
+    def has_zero(self) -> bool:
+        return self == Int[N](0)
+    
+    def __repr__(self) -> str:
+        # The decimal value at every width (Codon's own repr wraps widths other than 64 as "Int[N](...)")
+        return self.__str__()
     
     @staticmethod
     def nbytes() -> int:
-        return sizeof(int)
+        return (N + 7) // 8
     
     @staticmethod
     def _pickle_size() -> int:
-        return int.nbytes()
+        return Int[N].nbytes()
     
-    def flatten(self) -> int:
+    def flatten(self) -> Int[N]:
         return self
     
-    def sqrt(self) -> float:
+    def sqrt(self: int) -> float:
         return math.sqrt(self)
 
 
@@ -405,33 +464,22 @@ class UInt:
         return self >> UInt[N](other)
     
     def __mod__(self: UInt[N], other: UInt[N]) -> UInt[N]:
-        if other == MPC_RING_SIZE:
-            return self.__fast_mod_ring()
-        elif other == MPC_FIELD_SIZE:
-            return self.__fast_mod_field()
-        elif N > 128:
-            return self.gmp_mod(other)
-        else:
-            return self.__naive_mod(other)
+        # The fast paths recognize the two MPC moduli, which are mpc_uint-wide; narrower or wider operands (a bitwise
+        # protocol's operational modulus, say) skip them at compile time.
+        if N == MPC_INT_SIZE:
+            if other == MPC_RING_SIZE:
+                return self.__fast_mod_ring()
+            elif other == MPC_FIELD_SIZE:
+                return self.__fast_mod_field()
+
+        if N > 128:
+            return limbs.umod(self, other)
+
+        return self.__naive_mod(other)
     
     def __repr__(self: UInt[N]) -> str:
-        # TODO: Implement faster solution
-        self_cp = self
-        int_str = ''
-        while self_cp:
-            remainder = 0
-            quotient = UInt[N](0)
-            # Euclidean division
-            for bit_idx in static.range(N - 1, -1, -1):
-                mask = int((self_cp & (UInt[N](1) << UInt[N](bit_idx))) != UInt[N](0))
-                remainder = (remainder << 1) + mask
-                if remainder >= 10:
-                    quotient = (quotient << UInt[N](1)) + UInt[N](1)
-                    remainder -= 10
-                else: quotient = quotient << UInt[N](1)
-            int_str = str(remainder) + int_str
-            self_cp = quotient
-        return int_str if int_str else '0'
+        # The decimal value, as str() gives it (Codon's own repr wraps it as "UInt[N](...)")
+        return self.__str__()
     
     def split_lo_hi_u64(self: UInt[64]) -> Tuple[UInt[64], UInt[64]]:
         self_lo = self & MASK32
@@ -464,71 +512,40 @@ class UInt:
     
     def bit_reverse_subset(self: UInt[N], bitlen: int) -> UInt[N]:
         return self.bit_reverse() >> UInt[N](N - bitlen)
-    
-    def __fast_mod_mersenne(self: UInt[N], field_size: UInt[N] = MPC_FIELD_SIZE):
-        """
-        Bit-hack for computing modulus with the field size of the form 2^k - 1 (Mersenne form of a prime).
-        There is no explicit check for the shape of the field,
-        so please make sure that the field_size is a Mersenne prime in this method.
-        """
-        n = self
-        m = n
-        while n > field_size:
-            m = UInt[N](0)
-            while n:
-                m += (n & field_size)
-                n >>= MPC_MODULUS_BITS
-            n = m
-        if m == field_size: m = UInt[N](0)
-        return m
-    
-    def __fast_mod_mersenne_fixed(self: UInt[N], field_size: UInt[N] = MPC_FIELD_SIZE):
-        """
-        Bit-hack for computing modulus with the field size equal to 2^127 - 1.
-        There is no explicit check for the shape of the field,
-        so please make sure that the field_size is equal to 2^127 - 1.
-        """
-        n = self
-        if n < field_size: return n
-        if n == field_size: return UInt[N](0)
 
-        m = (n & field_size)
-        n >>= UInt[N](127)
-        m += n
-        m = (m & field_size) + (m >> UInt[N](127))
-        
-        if m == field_size: return UInt[N](0)
-        return m
-    
-    def __fast_mod_semi_mersenne(self: UInt[N], field_size: UInt[N] = MPC_FIELD_SIZE, ring_mask: UInt[N] = MPC_RING_MASK, modulus_bits: int = MPC_MODULUS_BITS, s: int = 3):
+    def rand_full(self: UInt[N]) -> UInt[N]:
         """
-        Bit-hack for computing modulus with the field size of the form 2^k - s (semi-Mersenne).
-        There is no explicit check for the shape of the field,
-        so please make sure that the field_size has the form 2^k - s in this method.
+        Uniform over the whole register width.
+
+        Unlike rand(base, ...), which is uniform below base and leaves the top bits of a full-width register fixed,
+        every bit is random. XOR (bitwise) sharing needs every bit of a mask to be random, so it draws through this.
         """
-        m = (self & ring_mask) + ((self >> modulus_bits) * s)
-        while m > ring_mask: m = (m & ring_mask) + ((m >> modulus_bits) * s)
-        if m >= field_size: return m - field_size
-        return m
-    
-    def __fast_mod_semi_mersenne_fixed(self: UInt[N], field_size: UInt[N] = MPC_FIELD_SIZE, ring_mask: UInt[N] = MPC_RING_MASK):
+        return prg.getrandbits_intn(N, TP=UInt[N])
+
+    def _shl_no_wrap(self: UInt[N], shift: int) -> UInt[N]:
+        # Left shift that gives zero instead of an undefined value when shift >= N.
+        if shift >= N:
+            return UInt[N](0)
+
+        return self << UInt[N](shift)
+
+    def bit_replicate(self: UInt[N], k) -> UInt[N]:
         """
-        Bit-hack for computing modulus with the field size of the form 2^174 - 3 (semi-Mersenne).
-        There is no explicit check for the shape of the field,
-        so please make sure that the field_size has the form 2^174 - 3 in this method.
+        Copies every set bit of self into the k positions below it (k a power of two; the bit's own position is not
+        kept). Aligns the operands of the bitwise prefix operation.
         """
-        m = (self & ring_mask) + ((self >> 174) * 3)
-        m = (m & ring_mask) + ((m >> 174) * 3)
-        if m >= field_size: return m - field_size
-        return m
+        if DEBUG:
+            assert k.popcnt() == 1, f"k must be a power of two, got {k}"
+
+        x = self >> UInt[N](1)
+        for i in range(int(k.bitlen() - 1)):
+            x = (x >> UInt[N](1 << i)) | x
+
+        return x
     
     def __fast_mod_field(self: UInt[N]):
-        if isinstance(self, UInt[192]):
-            return self.__fast_mod_semi_mersenne_fixed()
-        if isinstance(self, UInt[128]):
-            return self.__fast_mod_mersenne_fixed()
-        
-        return self.gmp_mod(MPC_FIELD_SIZE)
+        # self mod the field 2^L - c (L = MPC_MODULUS_BITS, c = MPC_MERSENNE_OFFSET) for any self < 2^N
+        return limbs.pm_reduce(self, MPC_MODULUS_BITS, MPC_MERSENNE_OFFSET)
     
     def __fast_mod_ring(self: UInt[N]) -> UInt[N]:
         return self & MPC_RING_MASK
@@ -573,31 +590,26 @@ class UInt:
                 return (self * other) & MPC_RING_MASK
         
         if modulus == MPC_FIELD_SIZE:
-            if isinstance(self, UInt[128]):
-                if isinstance(other, UInt[N]):
-                    return modular_mul_u128u128_v1(self, other)
-                if isinstance(other, u64) or isinstance(other, int):
-                    return modular_mul_u128u64_v1(self, u64(other))
-            
-            elif isinstance(self, UInt[192]):
-                if isinstance(other, UInt[N]):
-                    return modular_mul_u192u192(self, other)
-                if isinstance(other, u64) or isinstance(other, int):
-                    return modular_mul_u192u64(self, u64(other))
-            
+            # The field's product (limbs.pm_mul and its u64 and int variants: exact for any factors below 2^N, the
+            # result in [0, p)); a negative int factor (which DEBUG builds refuse above) multiplies as a negative number
             if isinstance(other, int):
-                return self.gmp_mul_mod_si(other, modulus)
+                return limbs.pm_mul_int(self, other, MPC_MODULUS_BITS, MPC_MERSENNE_OFFSET)
             elif isinstance(other, u64):
-                return self.gmp_mul_mod_ui(other, modulus)
+                return limbs.pm_mul_u64(self, other, MPC_MODULUS_BITS, MPC_MERSENNE_OFFSET)
             else:
-                return self.gmp_mul_mod(other, modulus)
+                return limbs.pm_mul(self, other, MPC_MODULUS_BITS, MPC_MERSENNE_OFFSET)
         
-        if DEBUG:
-            assert self == int(self), f"Factor {self} is not within the length of 64 bits.\nIt must be no longer than 64 bits if the modulus differs the size of field/ring."
-            assert other == int(other), f"Factor {other} is not within the length of 64 bits.\nIt must be no longer than 64 bits if the modulus differs the size of field/ring."
-            assert modulus == int(modulus), f"Modulus {modulus} is not within the length of 64 bits.\nIt must be no longer than 64 bits if it differs the size of field/ring."
-        
-        return UInt[N]((int(self) * int(other)) % int(modulus))        
+        # Any other modulus: the product modulo it, exactly (a negative int factor, refused in DEBUG builds, multiplies
+        # as a negative number)
+        if isinstance(other, int):
+            if other < 0:
+                r = limbs.mul_mod_any(self, limbs.from_u64(u64(0) - u64(other), N), modulus)
+                return modulus - r if r != UInt[N](0) else r
+            return limbs.mul_mod_any(self, limbs.from_u64(u64(other), N), modulus)
+        elif isinstance(other, u64):
+            return limbs.mul_mod_any(self, limbs.from_u64(other, N), modulus)
+        else:
+            return limbs.mul_mod_any(self, other, modulus)
 
     def pow_mod(self, other, modulus) -> UInt[N]:
         return mod_pow(self, other, modulus)
@@ -625,7 +637,7 @@ class UInt:
     
     @staticmethod
     def rand_bits(bitlen: int) -> UInt[N]:
-        return __rand_bits(bitlen)
+        return __rand_bits(bitlen, TP=UInt[N])
     
     @staticmethod
     def zeros() -> UInt[N]:
@@ -681,73 +693,72 @@ class UInt:
         return self
 
 
-@extend
-class Int:
-    def __new__(other) -> Int[N]:
-        if isinstance(other, int): return superf(other)
-        elif isinstance(other, float):
-            negative = other < 0
-            if negative: other = -other
-            other_int = Int[N](UInt[N](other))
-            if negative: return -other_int
-            return other_int
-        else: return superf(other)
-    
-    def __fast_mod_aided_64_bits(self, q: u64) -> u64:
-        s_neg = self < Int[N](0)
-        if s_neg: self = -self
-        
-        r = UInt[N](self).__fast_mod_aided_64_bits(q)
-        if s_neg:
-            return q - r
-        
-        return r
-    
-    def __fast_mod_aided_64_bits_mod_const(self, q: u64, mod_const: u64) -> u64:
-        s_neg = self < Int[N](0)
-        if s_neg: self = -self
-        
-        r = UInt[N](self).__fast_mod_aided_64_bits_mod_const(q, mod_const)
-        if s_neg:
-            return q - r
-        
-        return r
-    
-    def bitlen(self: Int[N]) -> Int[N]:
-        if self < Int[N](0): self = -self
-        return Int[N](UInt[N](self).bitlen())
-    
-    def to_float(self: Int[N]) -> float:
-        # TODO: Implement a more efficient and hardware-friendly solution        
-        if N <= 64: return float(self)
+# A public matrix of small signed entries times shares, exact mod the field in one reduction per cell (H-08: the raw
+# N-bit products of List.matmul wrap mod 2^N, not mod p). A public entry v, read as signed (above p / 2: negative), with
+# -2^(K - 1) <= v < 2^(K - 1) (double_to_fp clamps fixed-point values below 2^(K - 1); 64-bit ints fit) is shifted to
+# v + 2^(K - 1), a K-bit unsigned value. Its products with shares (below 2^L) stay below 2^(K + L), so a
+# SMALL_MATMUL_WIDE-bit accumulator adds 2^SMALL_MATMUL_CHUNK_BITS of them before a reduction, and 2^(K - 1) times the
+# shares' sum over the inner dimension comes off again.
+SMALL_MATMUL_BITS: Static[int] = MPC_NBIT_K
+SMALL_MATMUL_WIDE: Static[int] = 256 if MPC_INT_SIZE < 256 else 512
+SMALL_MATMUL_CHUNK_BITS: Static[int] = 20 if SMALL_MATMUL_WIDE - MPC_NBIT_K - MPC_MODULUS_BITS - 1 > 20 else SMALL_MATMUL_WIDE - MPC_NBIT_K - MPC_MODULUS_BITS - 1
 
-        sign = 1.0
-        if self >> Int[N]((N - 1)):  # Case negative
-            self = -self
-            sign = -1.0
 
-        return UInt[N](self).to_float() * sign
-    
-    def to_complex(self: Int[N]):
-        return self.to_float().to_complex()
-    
-    def __repr__(self: Int[N]) -> str:
-        negative = self < Int[N](0)
-        if negative: self = -self
-        _str = UInt[N](self).__repr__()
-        if negative: return f"-{_str}"
-        return _str
-    
-    @staticmethod
-    def nbytes() -> int:
-        return (N + 7) // 8
-    
-    @staticmethod
-    def _pickle_size() -> int:
-        return Int[N].nbytes()
-    
-    def flatten(self) -> Int:
-        return self
+def _wide_mod_field(x: UInt[SMALL_MATMUL_WIDE]) -> mpc_uint:
+    # x mod p for the field p = 2^L - s (s = MPC_MERSENNE_OFFSET): 2^L = s mod p, so the bits above L fold back in
+    # times s until none are left
+    bits = UInt[SMALL_MATMUL_WIDE](MPC_MODULUS_BITS)
+    mask = (UInt[SMALL_MATMUL_WIDE](1) << bits) - UInt[SMALL_MATMUL_WIDE](1)
+    while x >> bits:
+        x = (x & mask) + (x >> bits) * UInt[SMALL_MATMUL_WIDE](MPC_MERSENNE_OFFSET)
+    v = x.trunc_to(MPC_INT_SIZE)
+    return v - MPC_FIELD_SIZE if v >= MPC_FIELD_SIZE else v
+
+
+def _small_shifted(m, modulus: mpc_uint) -> Tuple[List[List[UInt[SMALL_MATMUL_BITS]]], bool]:
+    # (each entry of the matrix m, read as signed, plus 2^(K - 1), True) when every entry lies in [-2^(K - 1), 2^(K - 1));
+    # (empty, False) otherwise
+    half = mpc_uint(1) << mpc_uint(SMALL_MATMUL_BITS - 1)
+    top = modulus >> mpc_uint(1)
+    out = List[List[UInt[SMALL_MATMUL_BITS]]](len(m))
+    for row in m:
+        shifted = List[UInt[SMALL_MATMUL_BITS]](len(row))
+        for v in row:
+            if v > top:
+                magnitude = modulus - v
+                if magnitude > half:
+                    return List[List[UInt[SMALL_MATMUL_BITS]]](), False
+                shifted.append((half - magnitude).trunc_to(SMALL_MATMUL_BITS))
+            else:
+                if v >= half:
+                    return List[List[UInt[SMALL_MATMUL_BITS]]](), False
+                shifted.append((half + v).trunc_to(SMALL_MATMUL_BITS))
+        out.append(shifted)
+    return out, True
+
+
+def _small_dot_field(w: List[UInt[SMALL_MATMUL_BITS]], y: List[mpc_uint]) -> mpc_uint:
+    # sum_k w[k] y[k] mod p for K-bit w and shares y, in wide accumulators of 2^SMALL_MATMUL_CHUNK_BITS terms
+    n = len(w)
+    chunk = 1 << SMALL_MATMUL_CHUNK_BITS
+    total = mpc_uint(0)
+    start = 0
+    while start < n:
+        stop = start + chunk if start + chunk < n else n
+        acc = UInt[SMALL_MATMUL_WIDE](0)
+        for k in range(start, stop):
+            acc += w[k].ext_to(SMALL_MATMUL_WIDE) * y[k].ext_to(SMALL_MATMUL_WIDE)
+        total = total.add_mod(_wide_mod_field(acc), MPC_FIELD_SIZE)
+        start = stop
+    return total
+
+
+def _small_correction(y: List[mpc_uint]) -> mpc_uint:
+    # 2^(K - 1) sum_k y[k] mod p: what the shift adds to a row of products with y
+    s = mpc_uint(0)
+    for e in y:
+        s = s.add_mod(e, MPC_FIELD_SIZE)
+    return s.lsh_mod(SMALL_MATMUL_BITS - 1, MPC_FIELD_SIZE)
 
 
 @extend
@@ -1122,6 +1133,98 @@ class List:
         for s in self: l.append(s ^ scalar)
         return l
 
+    # Element-wise bitwise operations. Bitwise (XOR) shared MPC represents a secret as a list of registers, so these
+    # are its workhorse operations.
+    def __iand__(self: list[T], other: list[T]) -> list[T]:
+        for i in range(len(self)):
+            self[i] &= other[i]
+        return self
+
+    def __and__(self: list[T], other: list[T]) -> list[T]:
+        l = list[T](len(self))
+        for i in range(len(self)): l.append(self[i] & other[i])
+        return l
+
+    def __ior__(self: list[T], other: list[T]) -> list[T]:
+        for i in range(len(self)):
+            self[i] |= other[i]
+        return self
+
+    def __or__(self: list[T], other: list[T]) -> list[T]:
+        l = list[T](len(self))
+        for i in range(len(self)): l.append(self[i] | other[i])
+        return l
+
+    def __ixor__(self: list[T], other: list[T]) -> list[T]:
+        for i in range(len(self)):
+            self[i] ^= other[i]
+        return self
+
+    def __xor__(self: list[T], other: list[T]) -> list[T]:
+        l = list[T](len(self))
+        for i in range(len(self)): l.append(self[i] ^ other[i])
+        return l
+
+    # Scalar variants for unsigned integers of any width (size_t registers, for one).
+    def __iand__(self: list[T], scalar: UInt[M], M: Static[int]) -> list[T]:
+        for i in range(len(self)):
+            self[i] &= scalar
+        return self
+
+    def __and__(self: list[T], scalar: UInt[M], M: Static[int]) -> list[T]:
+        l = list[T](len(self))
+        for s in self: l.append(s & scalar)
+        return l
+
+    def __ior__(self: list[T], scalar: UInt[M], M: Static[int]) -> list[T]:
+        for i in range(len(self)):
+            self[i] |= scalar
+        return self
+
+    def __or__(self: list[T], scalar: UInt[M], M: Static[int]) -> list[T]:
+        l = list[T](len(self))
+        for s in self: l.append(s | scalar)
+        return l
+
+    def __ixor__(self: list[T], scalar: UInt[M], M: Static[int]) -> list[T]:
+        for i in range(len(self)):
+            self[i] ^= scalar
+        return self
+
+    def __xor__(self: list[T], scalar: UInt[M], M: Static[int]) -> list[T]:
+        l = list[T](len(self))
+        for s in self: l.append(s ^ scalar)
+        return l
+
+    def get_bit(self: list[T], bit: Static[int]) -> list[T]:
+        # Bit number `bit` of each register, as 0 or 1 in the register's type.
+        if isinstance(T, list):
+            return [x.get_bit(bit) for x in self]
+
+        return [(x >> T(bit)) & T(1) for x in self]
+
+    def bit_reverse(self: list[T]) -> list[T]:
+        return [x.bit_reverse() for x in self]
+
+    def bit_reverse_subset(self: list[T], bitlen: int) -> list[T]:
+        return [x.bit_reverse_subset(bitlen) for x in self]
+
+    def bit_replicate(self: list[T], k) -> list[T]:
+        return [x.bit_replicate(k) for x in self]
+
+    def ext_to(self: list[T], bitlen: Static[int]):
+        return [x.ext_to(bitlen) for x in self]
+
+    def trunc_to(self: list[T], bitlen: Static[int]):
+        return [x.trunc_to(bitlen) for x in self]
+
+    def popcnt(self: list[T]):
+        return [x.popcnt() for x in self]
+
+    def rand_full(self: list[T]) -> list[T]:
+        # Uniform over every bit of every register (XOR masks).
+        return [x.rand_full() for x in self]
+
     def __ilshift__(self: list[T], scalar: mpc_uint) -> list[T]:
         for i in range(len(self)):
             self[i] <<= scalar
@@ -1164,7 +1267,8 @@ class List:
     
     def __lt__(self: list[T], other: list[T]) -> bool:
         # TODO: Change to reflect numpy's behavior
-        if DEBUG: assert len(self) == len(other), 'Comparing lists of different sizes'
+        if len(self) != len(other):  # zip would compare only the shorter prefix
+            raise ValueError(f'Comparing lists of different sizes: {len(self)} and {len(other)}')
 
         for s, o in zip(self, other):
             if s < o: continue
@@ -1174,7 +1278,8 @@ class List:
 
     def __gt__(self: list[T], other: list[T]) -> bool:
         # TODO: Change to reflect numpy's behavior
-        if DEBUG: assert len(self) == len(other), 'Comparing lists of different sizes'
+        if len(self) != len(other):  # zip would compare only the shorter prefix
+            raise ValueError(f'Comparing lists of different sizes: {len(self)} and {len(other)}')
         
         for s, o in zip(self, other):
             if s > o: continue
@@ -1184,7 +1289,8 @@ class List:
 
     def __ge__(self: list[T], other: list[T]) -> bool:
         # TODO: Change to reflect numpy's behavior
-        if DEBUG: assert len(self) == len(other), 'Comparing lists of different sizes'
+        if len(self) != len(other):  # zip would compare only the shorter prefix
+            raise ValueError(f'Comparing lists of different sizes: {len(self)} and {len(other)}')
 
         for s, o in zip(self, other):
             if s >= o: continue
@@ -1194,7 +1300,8 @@ class List:
 
     def __le__(self: list[T], other: list[T]) -> bool:
         # TODO: Change to reflect numpy's behavior
-        if DEBUG: assert len(self) == len(other), 'Comparing lists of different sizes'
+        if len(self) != len(other):  # zip would compare only the shorter prefix
+            raise ValueError(f'Comparing lists of different sizes: {len(self)} and {len(other)}')
 
         for s, o in zip(self, other):
             if s <= o: continue
@@ -1405,6 +1512,81 @@ class List:
 
         return new_mat
 
+    def small_matmul_mod(self: list[T], other: list[T], modulus) -> list[T]:
+        """
+        self @ other mod modulus, exact, for a public self of small signed entries: read as signed (above modulus / 2:
+        negative), each in [-2^(K - 1), 2^(K - 1)), as fixed-point floats (double_to_fp clamps below 2^(K - 1)) and
+        64-bit ints are. The public operand of `ndarray @ Sharetensor`. On the field: one wide accumulation and one
+        reduction per cell (_small_dot_field), as fast as the raw matmul, whose N-bit products wrap mod 2^N, not mod p;
+        on a power-of-two ring the raw products are exact and masked to it. Entries out of range, or another modulus:
+        matmul_mod.
+        """
+        assert self.shape[1] == other.shape[0], f"Not aligned shapes {self.shape} and {other.shape} for matmul"
+        if modulus.popcnt() == 1:
+            return self.matmul(other) & (modulus - type(modulus)(1))
+        if modulus != MPC_FIELD_SIZE:
+            return self.matmul_mod(other, modulus)
+        w, small = _small_shifted(self, modulus)
+        if not small:
+            return self.matmul_mod(other, modulus)
+
+        other_t = other.transpose()
+        corrections = [_small_correction(column) for column in other_t]
+        n = len(other)
+        one_chunk = n <= (1 << SMALL_MATMUL_CHUNK_BITS)
+        new_mat = list[T](len(self))
+        for i in range(len(self)):
+            wi = w[i]
+            new_row = list[type(modulus)](len(other_t))
+            for j in range(len(other_t)):
+                yj = other_t[j]
+                if one_chunk:
+                    # inline (a call per cell costs about a third more)
+                    acc = UInt[SMALL_MATMUL_WIDE](0)
+                    for k in range(n):
+                        acc += wi[k].ext_to(SMALL_MATMUL_WIDE) * yj[k].ext_to(SMALL_MATMUL_WIDE)
+                    cell = _wide_mod_field(acc)
+                else:
+                    cell = _small_dot_field(wi, yj)
+                new_row.append(cell.sub_mod(corrections[j], modulus))
+            new_mat.append(new_row)
+        return new_mat
+
+    def matmul_small_mod(self: list[T], other: list[T], modulus) -> list[T]:
+        """
+        self @ other mod modulus, exact, for a public other of small signed entries (as in small_matmul_mod): the
+        public operand of `Sharetensor @ ndarray`.
+        """
+        assert self.shape[1] == other.shape[0], f"Not aligned shapes {self.shape} and {other.shape} for matmul"
+        if modulus.popcnt() == 1:
+            return self.matmul(other) & (modulus - type(modulus)(1))
+        if modulus != MPC_FIELD_SIZE:
+            return self.matmul_mod(other, modulus)
+        w, small = _small_shifted(other, modulus)
+        if not small:
+            return self.matmul_mod(other, modulus)
+
+        w_t = w.transpose()
+        n = len(other)
+        one_chunk = n <= (1 << SMALL_MATMUL_CHUNK_BITS)
+        new_mat = list[T](len(self))
+        for i in range(len(self)):
+            yi = self[i]
+            correction = _small_correction(yi)
+            new_row = list[type(modulus)](len(w_t))
+            for j in range(len(w_t)):
+                wj = w_t[j]
+                if one_chunk:
+                    acc = UInt[SMALL_MATMUL_WIDE](0)
+                    for k in range(n):
+                        acc += wj[k].ext_to(SMALL_MATMUL_WIDE) * yi[k].ext_to(SMALL_MATMUL_WIDE)
+                    cell = _wide_mod_field(acc)
+                else:
+                    cell = _small_dot_field(wj, yi)
+                new_row.append(cell.sub_mod(correction, modulus))
+            new_mat.append(new_row)
+        return new_mat
+
     @property
     def shape(self: list[T]):
         if isinstance(T, ByVal): return [len(self)]
@@ -1456,6 +1638,16 @@ class List:
             return [e for row in self for e in row]
 
     def unfence(self: list[T], *args):
+        if isinstance(T, ndarray):
+            # The non-empty arrays' rows one after the other, in a new array: concat returns it (Codon's ndarray is a
+            # value type), where the in-place path below would drop it
+            result = empty_ndarray(T.dtype, T.ndim)
+            first = True
+            for e in self:
+                if not e.is_empty():
+                    result = e.copy() if first else result.concat(e)
+                    first = False
+            return result
         return self._conditional_iop(T.extend, *args, PREPEND_ARGS=1)
 
     def resize(self: list[T], shape) -> list[T]:
@@ -1514,16 +1706,19 @@ class List:
             return new_mat
     
     def expand_dims(self, axis: int = 0) -> List[List[T]]:
-        assert 0 <= axis < self.ndim, "List: axis out of range for expand dim"
+        assert 0 <= axis <= self.ndim, "List: axis out of range for expand dim"  # the new axis may come last
         assert axis <= 1, "Not implemented yet: expanding list dimension over arbitrary axis"
 
         if axis == 0:
             return [self]
         else:  # axis == 1
             return [[e] for e in self]
-    
+
     def erase_element(self, index: int) -> List[T]:
         assert self.ndim == 1, "Not implemented yet: List erase_element for arbitrary dimension"
+        if index < 0:
+            index += len(self)  # -1 is the last element
+        assert 0 <= index < len(self), f"List: erase_element index {index} out of range for length {len(self)}"
 
         new_arr = [T(0) for _ in range(len(self) - 1)]
 
@@ -1656,13 +1851,14 @@ class List:
             return __rand_vec(len(self), base)
     
     def rand_bits(self: list[T], bitlen: int):
+        # Keeps the element type: a list of size_t registers draws size_t values.
         if isinstance(self, list[list[list]]):
             compile_error("Sequre does not support dimensions higher than 2.")
 
         if isinstance(self, list[list]):
-            return __rand_mat_bits(self.shape, bitlen)
+            return __rand_mat_bits(self.shape, bitlen, TP=type(self[0][0]))
         else:
-            return __rand_vec_bits(len(self), bitlen)
+            return __rand_vec_bits(len(self), bitlen, TP=T)
     
     def get_identity(self: list[T]) -> list[T]:
         identity = self.zeros()
@@ -1683,6 +1879,10 @@ class List:
         compile_error('Invalid type within a fixed value method')
     
     def zeros(self: list[T]) -> list[T]:
+        if isinstance(T, UInt):
+            # UInt.zeros is a static method without arguments, so self[i].zeros() would fall back (UFCS) to the numpy
+            # zeros(shape) imported above, with the element as the shape: an ndarray for narrow widths.
+            return [T.zeros() for _ in range(len(self))]
         return [self[i].zeros() for i in range(len(self))]
     
     def ones(self: list[T]) -> list[T]:
@@ -1701,7 +1901,8 @@ class List:
         new_list = list[T](len(self))
 
         for e in self:
-            new_list.append(e if isinstance(e, ByVal) else e.copy())
+            # Codon's ndarray is a value type (ByVal) that shares its buffer: copy it like the reference types
+            new_list.append(e.copy() if isinstance(e, ndarray) or not isinstance(e, ByVal) else e)
         
         return new_list
     
@@ -1737,13 +1938,14 @@ class List:
         return l
     
     def sum(self: list[T]) -> T:
-        if isinstance(T, ByVal):
+        if isinstance(T, ByVal) and not isinstance(T, ndarray):
             if not self:
                 return T(0)
         
         assert len(self), "Cannot sum an empty list"
         init_val = self[0]
-        s = init_val if isinstance(init_val, ByVal) else init_val.copy()
+        # A copy of an ndarray too (a value type sharing its buffer): the sum must not write into the list's first item
+        s = init_val.copy() if isinstance(init_val, ndarray) or not isinstance(init_val, ByVal) else init_val
         for i in range(1, len(self)): s += self[i]
         return s
 
@@ -1781,11 +1983,7 @@ class List:
     
     def slice_reference(self: list[T], begin: int, end: int) -> list[T]:
         len_: int = end - begin
-        return list[T](
-            arr=Array(
-                ptr=self.arr.ptr + begin,
-                sz=len_),
-            len=len_)
+        return list[T](self._ptr + begin, len_)
 
     def nbytes(self: List[T]) -> int:
         sum_of_sizes = 0
@@ -1811,15 +2009,14 @@ class List:
     
     def scatter_bitcast(self: List[u64xN]) -> List[u64]:
         n = len(self) * SIMD_LANE_SIZE
-        _arr = Array(ptr=bitcast_scatter(self.arr.ptr, N=SIMD_LANE_SIZE), sz=n)
-        return List(arr=_arr, len=n)
+        return List[u64](bitcast_scatter(self._ptr, N=SIMD_LANE_SIZE), n)
     
     def scatter_bitcast(self: List[List[u64xN]]) -> List[List[u64]]:
         return [row.scatter_bitcast() for row in self]
 
     def shuffle(self: List[u64], vec: Vec[u64, SIMD_LANE_SIZE]) -> Vec[u64, SIMD_LANE_SIZE]:
         if SIMD_LANE_SIZE == 8:
-            return _mm_gather8(self.arr.ptr, vec)
+            return _mm_gather8(self._ptr, vec)
         else:
             return Vec[u64, SIMD_LANE_SIZE](self[[vec[i] for i in static.range(SIMD_LANE_SIZE)]])
     
@@ -1827,14 +2024,13 @@ class List:
         if isinstance(T, List):
             return [e.vectorize(lane_size) for e in self]
         elif isinstance(T, u64) or isinstance(T, float):
-            return [Vec[T, lane_size](self.arr.ptr + i) for i in range(0, len(self), lane_size)]
+            return [Vec[T, lane_size](self._ptr + i) for i in range(0, len(self), lane_size)]
         else:
             compile_error("Invalid vectorization argument.")
     
     def vectorize_bitcast(self: List[u64]) -> List[u64xN]:
         _mm_n = len(self) // SIMD_LANE_SIZE
-        _arr = Array(ptr=bitcast_vectorize(self.arr.ptr, N=SIMD_LANE_SIZE), sz=_mm_n)
-        return List(arr=_arr, len=_mm_n)
+        return List[u64xN](bitcast_vectorize(self._ptr, N=SIMD_LANE_SIZE), _mm_n)
     
     def vectorize_bitcast(self: List[List[u64]]) -> List[List[u64xN]]:
         return [row.vectorize_bitcast() for row in self]
@@ -1887,7 +2083,7 @@ class List:
         assert n == q, "List: shapes missmatch for vstack"
 
         new_arr = self.copy()
-        new_arr.extend(other)
+        new_arr.extend(other.copy())  # rows of their own, as self's are
 
         return new_arr
     
@@ -1912,7 +2108,7 @@ class List:
     
     def _conditional_iop[PREPEND_ARGS: Static[int] = 0](self, iop, *args):
         if len(self) == 0:
-            return T()
+            return default_of(T)
         
         start_idx = 0
         while start_idx < len(self):
@@ -1921,7 +2117,7 @@ class List:
             start_idx += 1
         
         init_val = self[start_idx]
-        result = init_val if isinstance(init_val, ByVal) else init_val.copy()
+        result = init_val.copy() if isinstance(init_val, ndarray) or not isinstance(init_val, ByVal) else init_val
         for i in range(start_idx + 1, len(self)):
             next_item = self[i]
             check = (not next_item.is_empty()) if isinstance(T, ndarray) else bool(next_item)
@@ -1936,252 +2132,297 @@ class List:
 
 @extend
 class ndarray:
+    # Sequre's methods on Codon's ndarray[dtype, ndim]. Sequre-only names, and overloads of other arities or with secure
+    # operands: a method with the signature of one of Codon's would replace it for every caller, Codon's NumPy itself
+    # included. The methods below read an array's elements in C order through Codon's _contiguous(): the buffer itself
+    # when the array is C-contiguous, else a C-ordered copy gathered through its strides (a transposed view, a slice
+    # with a step, a column).
     def __pickle__(self, jar: Jar, pasteurized: bool):
+        # Sequre's protocol (no default for pasteurized: with one, this would replace Codon's __pickle__(jar))
         pickle(self.nbytes, jar, pasteurized)
         if not pasteurized: jar += self.nbytes._pickle_size()
-        _write_raw(jar, self._data.as_byte(), self.nbytes, pasteurized)
+        _write_raw(jar, self._contiguous().as_byte(), self.nbytes, pasteurized)
         if not pasteurized:
             jar += self.nbytes
             pickle_tuple_unpasteurized(self.shape, jar)
         else: native_pickle(self.shape, jar)
-    
-    def __unpickle__(jar: Jar, pasteurized: bool) -> ndarray[S, T]:
+
+    def __unpickle__(jar: Jar, pasteurized: bool) -> ndarray[dtype, ndim]:
         _nbytes = unpickle(jar, pasteurized, int)
         if not pasteurized: jar += _nbytes._pickle_size()
         _data_bytes = Ptr[byte](_nbytes)
         _read_raw(jar, _data_bytes, _nbytes, pasteurized)
-        _data = Ptr[T](_data_bytes)
+        _data = Ptr[dtype](_data_bytes)
         if not pasteurized:
             jar += _nbytes
-            _shape = unpickle_tuple_unpasteurized(jar, S=S)
-        else: _shape = native_unpickle(jar, S)
+            _shape = unpickle_tuple_unpasteurized(jar, S=type((0,) * ndim))
+        else: _shape = native_unpickle(jar, type((0,) * ndim))
 
-        return ndarray[S, T]._new_contig(_shape, _data)
+        return ndarray(_shape, _data)
 
     def _pickle_size(self) -> int:
         return \
             self.nbytes._pickle_size() + \
             self.nbytes + \
-            tuple_pickle_size(S)
-    
+            tuple_pickle_size(type((0,) * ndim))
+
     def abbrv(self) -> str:
         return self.tolist().abbrv()
-    
-    def rand(self, distribution: str, *args) -> ndarray[S, T]:
-        return rand(self.shape, distribution)
 
     @staticmethod
-    def rand(shape: S, distribution: str, mpc, *args) -> ndarray[S, T]:
+    def rand(shape, distribution: str, mpc, *args):
         return rand(shape, distribution)
-    
+
+    def rand(self: ndarray[dtype, ndim], distribution: str, *args):
+        # After the static overload, with self typed: Codon resolves a call against the newest overload of a name, and
+        # since 0.20 an untyped self takes a class-qualified call meant for the static one (M-TOOL-27)
+        return rand(self.shape, distribution)
+
     def savetxt(self, path: str):
         with open(path, "w") as f:
             f.write(str(self.tolist()))
-    
-    def nan_to_num(self, copy: bool = True, nan=0) -> ndarray[S, T]:
+
+    def nan_to_num(self, copy: bool = True, nan=0) -> ndarray[dtype, ndim]:
         new_arr = self.copy() if copy else self
 
-        for i in range(self.size):
-            if math.isnan(new_arr._data[i]):
-                new_arr._data[i] = T(nan)
-        
-        return new_arr
-    
-    def erase_element(self, index: int) -> ndarray[S, T]:
-        assert self.ndim == 1, "not implemented yet: ndarray erase_element for arbitrary dimension"
+        if new_arr.flags.c_contiguous:
+            for i in range(new_arr.size):
+                if math.isnan(new_arr._data[i]):
+                    new_arr._data[i] = dtype(nan)
+        else:
+            # In place on a view: through its strides
+            for idx in ndindex(new_arr.shape):
+                if math.isnan(new_arr[idx]):
+                    new_arr[idx] = dtype(nan)
 
-        new_arr = zeros((len(self) - 1,), dtype=T)
+        return new_arr
+
+    def erase_element(self, index: int) -> ndarray[dtype, ndim]:
+        assert self.ndim == 1, "not implemented yet: ndarray erase_element for arbitrary dimension"
+        if index < 0:
+            index += len(self)  # -1 is the last element, as in a list
+        assert 0 <= index < len(self), f"ndarray: erase_element index {index} out of range for length {len(self)}"
+
+        new_arr = zeros((len(self) - 1,), dtype=dtype)
 
         for i in range(index):
             new_arr[i] = self[i]
-        
+
         for i in range(index + 1, len(self)):
             new_arr[i - 1] = self[i]
-        
+
         return new_arr
-    
+
     def is_empty(self) -> bool:
-        return ndarray._count(self.shape) == 0
-    
-    def local_broadcast[S2](self, target_shape: S2) -> ndarray[S2, T]:
-        if static.len(S2) > static.len(S):
+        # No elements; a 0-dim array counts as empty too (Sequre's callers rely on it)
+        return shape_count(self.shape) == 0
+
+    def local_broadcast[S2](self, target_shape: S2):
+        if static.len(S2) > ndim:
             assert self.ndim == 1 and len(target_shape) == 2, "Broadcasting enabled only for 1-dim to 2-dim ndarrays at the moment"
-        
+
             if self.shape[0] == 1:
-                return zeros(target_shape, dtype=T) + self[0]
-            
+                return zeros(target_shape, dtype=dtype) + self[0]
+
             if self.shape[0] == target_shape[1]:
-                return zeros(target_shape, dtype=T) + self
-            
+                return zeros(target_shape, dtype=dtype) + self
+
             if self.shape[0] == target_shape[0]:
-                return zeros(target_shape, dtype=T) + self.reshape((self.shape[0], 1))
-            
+                return zeros(target_shape, dtype=dtype) + self.reshape((self.shape[0], 1))
+
             raise ValueError(f"ndarray: Cannot broadcast shape {self.shape} into {target_shape}")
-        elif static.len(S) == 1 and self.shape[0] == 1:
+        elif ndim == 1 and self.shape[0] == 1:
             assert target_shape[0] >= self.shape[0], "ndarray: cannot broadcast to a smaller size"
-            return zeros(target_shape, dtype=T) + self[0]
-        elif static.len(S2) == static.len(S):
+            return zeros(target_shape, dtype=dtype) + self[0]
+        elif static.len(S2) == ndim:
             return self
         else:
             compile_error("ndarray: incomatible shapes for broadcast")
 
     def expand_dims(self, axis: int = 0):
-        if static.len(S) == 1:
+        # The same elements (the buffer is shared) with a new axis of length 1 first (axis 0) or last; a view keeps its
+        # strides, and the new axis's stride is never stepped over. np.expand_dims inserts the axis at position axis.
+        if ndim == 1:
             new_shape = (1, self.shape[0]) if axis == 0 else (self.shape[0], 1)
-            return ndarray[Tuple[int, int], T]._new_contig(new_shape, self._data)
-        elif static.len(S) == 2:
+            if self.flags.c_contiguous:
+                return ndarray(new_shape, self._data)
+            s = self.strides[0]
+            new_strides = (s * self.shape[0], s) if axis == 0 else (s, s)
+            return ndarray(new_shape, new_strides, self._data)
+        elif ndim == 2:
             new_shape = (1, *self.shape) if axis == 0 else (*self.shape, 1)
-            return ndarray[Tuple[int, int, int], T]._new_contig(new_shape, self._data)
+            if self.flags.c_contiguous:
+                return ndarray(new_shape, self._data)
+            s0, s1 = self.strides
+            new_strides = (s0 * self.shape[0], s0, s1) if axis == 0 else (s0, s1, s1)
+            return ndarray(new_shape, new_strides, self._data)
         else:
             compile_error("Invalid ndarray shape (not supported yet for expand_dims)")
-    
-    def extend(self, other: ndarray[S, T], axis: int = 0) -> ndarray[S, T]:
+
+    def concat(self, other: ndarray[dtype, ndim], axis: int = 0) -> ndarray[dtype, ndim]:
+        # A new C-contiguous array: self's rows, then other's (either may be a view). Sequre's ndarray.extend, which this
+        # replaces, did it in place, which Codon's ndarray (a value type) cannot; np.concatenate also returns a new array.
         assert axis == 0, "ndarray: Only axis=0 supported for extension at the moment"
         assert self.shape[1:] == other.shape[1:], f"ndarray: Shapes mismatch while extending over 0 axis: {self.shape} vs {other.shape}"
-        
-        new_data = ptr[byte](self.nbytes + other.nbytes)
-        str.memcpy(new_data, self._data.as_byte(), self.nbytes)
-        str.memcpy(new_data + self.nbytes, other._data.as_byte(), other.nbytes)
 
-        first_lane = self.shape[0] + other.shape[0]
-        self._shape = (first_lane, *self.shape[1:])
-        self._data = ptr[T](new_data)
+        new_data = Ptr[dtype](self.size + other.size)
+        str.memcpy(new_data.as_byte(), self._contiguous().as_byte(), self.nbytes)
+        str.memcpy((new_data + self.size).as_byte(), other._contiguous().as_byte(), other.nbytes)
 
-        return self
+        return ndarray((self.shape[0] + other.shape[0], *self.shape[1:]), new_data)
 
-    def resize(self, shape: S) -> ndarray[S, T]:
+    def pad_or_crop(self, shape) -> ndarray[dtype, ndim]:
+        # Zeros of the given shape with the overlapping indices copied from self (self itself when the shape is equal).
+        # NumPy's resize repeats the data in flat order instead.
         if self.shape == shape:
             return self
-        
-        new_array = zeros(shape, dtype=T)
-        
-        if static.len(S) == 1:
+
+        new_array = zeros(shape, dtype=dtype)
+
+        if ndim == 1:
             for i in range(min(self.shape[-1], shape[-1])):
-                new_array._data[i] = self._data[i]
-        elif static.len(S) == 2:
+                new_array._data[i] = self[i]
+        elif ndim == 2:
             new_rows, new_cols = shape
             old_rows, old_cols = self.shape
 
             for i in range(min(old_rows, new_rows)):
                 for j in range(min(old_cols, new_cols)):
-                    new_array[i][j] = self[i][j]
+                    new_array[i, j] = self[i, j]
         else:
             compile_error("ndarray: can resize only 1-dim and 2-dim ndarrays at the moment")
-        
+
         return new_array
-    
-    def pad(self, padding: int, axis: Static[int]) -> ndarray[S, T]:
-        if static.len(S) <= axis:
+
+    def pad(self, padding: int, axis: Literal[int]) -> ndarray[dtype, ndim]:
+        if ndim <= axis:
             compile_error("ndarray: axis does not exist (too large)")
 
+        assert padding >= 0, f"ndarray: cannot pad by {padding}"
         if padding == 0:
             return self.copy()
-        
-        _chunk_size = self.size if axis == 0 else self.strides[axis - 1] // self.itemsize
+
+        # Zeros after the last index along axis. In C order each of the prod(shape[:axis]) outer blocks is contiguous in
+        # both arrays (one block in all along axis 0), so it is one copy per block.
         new_shape = (*self.shape[:axis], self.shape[axis] + padding, *self.shape[axis + 1:])
+        new_arr = zeros(new_shape, dtype=dtype)
+        if self.size == 0:
+            return new_arr
 
-        new_arr = zeros(new_shape, dtype=T)
-        idx = 0
+        outer = 1 if axis == 0 else shape_count(self.shape[:axis])
+        block = self.size // outer
+        new_block = new_arr.size // outer
+        data = self._contiguous()
+        for o in range(outer):
+            str.memcpy((new_arr._data + o * new_block).as_byte(), (data + o * block).as_byte(), block * self.itemsize)
 
-        for e in self.flatten():
-            if idx == 0 or idx % _chunk_size:
-                new_arr._data[idx] = e
-                idx += 1
-            else:
-                idx += self.strides[axis] * padding
-        
         return new_arr
-    
-    def pad_left(self, padding: int) -> ndarray[S, T]:
-        return zeros((padding, *self.shape[1:]), dtype=T).extend(self)
-    
-    def pad_right(self, padding: int) -> ndarray[S, T]:
-        return self.copy().extend(zeros((padding, *self.shape[1:]), dtype=T))
 
-    def pad_with_value(self, val, size: int, axis: int, *args) -> ndarray[S, T]:
+    def pad_left(self, padding: int) -> ndarray[dtype, ndim]:
+        return zeros((padding, *self.shape[1:]), dtype=dtype).concat(self)
+
+    def pad_right(self, padding: int) -> ndarray[dtype, ndim]:
+        return self.concat(zeros((padding, *self.shape[1:]), dtype=dtype))
+
+    def pad_with_value(self, val, size: int, axis: int, *args) -> ndarray[dtype, ndim]:
+        # A copy with size more rows (axis 0) or columns (axis 1), each entry dtype(val)
+        if ndim != 2:
+            compile_error("ndarray: pad_with_value pads 2-dim arrays only")
         assert -1 < axis < 2, "ndarray: pad_with_value axis missmatch"
+        assert size >= 0, f"ndarray: cannot pad by {size}"
 
-        if axis == 0:
-            return self.vstack(ndarray[S, T].ones((size, len(self[0]))))
-        
-        # axis == 1
-        return self.hstack(ndarray[S, T].ones((len(self), size)))
+        rows, cols = self.shape
+        new_rows = rows + size if axis == 0 else rows
+        new_cols = cols if axis == 0 else cols + size
+        new_arr = zeros((new_rows, new_cols), dtype=dtype)
+        value = dtype(val)
+        data = self._contiguous()
 
-    def abs(self) -> ndarray[S, T]:
+        for i in range(new_rows):
+            row = new_arr._data + i * new_cols
+            start = 0
+            if i < rows:
+                str.memcpy(row.as_byte(), (data + i * cols).as_byte(), cols * self.itemsize)
+                start = cols
+            for j in range(start, new_cols):
+                row[j] = value
+
+        return new_arr
+
+    def abs(self) -> ndarray[dtype, ndim]:
         new_array = self.zeros()
-        
+        data = self._contiguous()
+
         for i in range(self.size):
-            new_array._data[i] = abs(self._data[i])
-        
+            new_array._data[i] = abs(data[i])
+
         return new_array
-    
-    def copy(self) -> ndarray[S, T]:
-        new_array = self.zeros()
-        
-        for i in range(self.size):
-            new_array._data[i] = self._data[i]
-        
-        return new_array
-    
-    def replicate(self, new_size: int) -> ndarray[S, T]:
+
+    def replicate(self, new_size: int) -> ndarray[dtype, ndim]:
         return array(self.tolist().replicate(new_size))
-    
+
     # Temp method to match ciphertensor signature. Will be removed after Ciphertensor is switched to use static shape.
-    def replicate(self, mpc, new_size: int) -> ndarray[S, T]:
+    def replicate(self, mpc, new_size: int) -> ndarray[dtype, ndim]:
         return self.replicate(new_size)
-    
+
     def to_list(self) -> List:
-        assert static.len(self.shape) <= 2, "Bitcast to_list is supported only for ndarrays of dimension less than 3 at the moment."
-        if static.len(self.shape) == 0:
-            return List[T]()
-        elif static.len(self.shape) == 1:
-            return List(arr=Array(ptr=self._data, sz=self.shape[0]), len=self.shape[0])
+        # Lists over the array's own buffer, so that writes through either show in both, when it is C-contiguous; over
+        # a copy of a view's elements otherwise (a list cannot step over strides)
+        assert ndim <= 2, "Bitcast to_list is supported only for ndarrays of dimension less than 3 at the moment."
+        data = self._contiguous()
+        if ndim == 0:
+            return List[dtype]()
+        elif ndim == 1:
+            return List[dtype](data, self.shape[0])
         else:
-            return [List(arr=Array(ptr=self._data + i * self.shape[1], sz=self.shape[1]), len=self.shape[1]) for i in range(self.shape[0])]
-    
-    def count(self, elem: T) -> int:
+            return [List[dtype](data + i * self.shape[1], self.shape[1]) for i in range(self.shape[0])]
+
+    def count(self, elem: dtype) -> int:
         counter = 0
-        
+        data = self._contiguous()
+
         for i in range(self.size):
-            if elem == self._data[i]:
+            if elem == data[i]:
                 counter += 1
-        
+
         return counter
-    
-    def cyclic_diag(self, idx: int) -> ndarray[Tuple[int], T]:
+
+    def cyclic_diag(self, idx: int) -> ndarray[dtype, 1]:
         assert self.ndim == 2, "ndarray: Cannot fetch cyclic diagonal of tensor other than matrix"
         m, n = self.shape
         size = max(m, n)
-        diagonal = Ptr[T](alloc(size * sizeof(T)))
+        diagonal = Ptr[dtype](size)
 
         for i in range(size):
-            diagonal[i] = self[(i + idx) % m][i % n]
-        
-        return ndarray[Tuple[int], T]._new_contig((size,), diagonal)
-    
-    def diagonal_contig(self, antidiagonal: bool = False) -> ndarray[S, T]:
+            diagonal[i] = self[(i + idx) % m, i % n]
+
+        return ndarray((size,), diagonal)
+
+    def diagonal_contig(self, antidiagonal: bool = False) -> ndarray[dtype, ndim]:
         return array(self.tolist().diagonal_contig(antidiagonal))
 
     def diagonal_transpose(self, skinny: bool):
         return array(self.tolist().diagonal_transpose(skinny))
 
-    def shift_like_cipher(self, step: int, slots: int, cols: int) -> ndarray[S, T]:
+    def shift_like_cipher(self, step: int, slots: int, cols: int) -> ndarray[dtype, ndim]:
         return array(self.tolist().shift_like_cipher(step, slots, cols))
-    
+
     @staticmethod
-    def diag(shape: S, value: T) -> ndarray[S, T]:
-        if not static.len(S) == 2:
+    def diag(shape, value: dtype) -> ndarray[dtype, ndim]:
+        if not ndim == 2:
             compile_error("ndarray: can compute diag only for 2-dim ndarray")
-        
-        diag_arr = zeros(shape, dtype=T)
+
+        diag_arr = zeros(shape, dtype=dtype)
         for i in range(min(shape)):
-            diag_arr[i][i] = value
+            diag_arr[i, i] = value
         return diag_arr
 
-    def diag(self, value: T) -> ndarray[S, T]:
-        return ndarray[S, T].diag(self.shape, value)
-    
-    def dot_axis(self, other: ndarray[S, T], axis: int, preserve_dim: Static[int] = 1):
+    # self typed: Codon 0.20 lets an untyped self take a class-qualified call meant for the static
+    # overload of this name
+    def diag(self: ndarray[dtype, ndim], value: dtype) -> ndarray[dtype, ndim]:
+        return ndarray[dtype, ndim].diag(self.shape, value)
+
+    def dot_axis(self, other: ndarray[dtype, ndim], axis: int, preserve_dim: Literal[int] = 1):
         assert self.shape == other.shape, "ndarray: shapes missmatch for dot-axis product"
         assert axis < self.ndim, "ndarray: axis does not exist"
 
@@ -2189,85 +2430,79 @@ class ndarray:
 
         if preserve_dim == 0:
             return _dot
-        
+
         if self.is_empty():
             return self
 
-        if static.len(S) == 1: return array([_dot])
+        if ndim == 1: return array([_dot])
         return _dot.expand_dims(axis=axis)
-    
-    def dot_axis(self, axis: int, preserve_dim: Static[int] = 1):
+
+    def dot_axis(self, axis: int, preserve_dim: Literal[int] = 1):
         return self.dot_axis(self, axis, preserve_dim)
-    
-    def sum_axis(self, axis: int) -> ndarray[Tuple[int], T]:
-        if static.len(S) != 2 and static.len(S) != 1:
+
+    def sum_axis(self, axis: int) -> ndarray[dtype, 1]:
+        if ndim != 2 and ndim != 1:
             compile_error("ndarray: only 1-dim and 2-dim ndarrays can be summed")
-        
+
         result = self.sum(axis)
-        if static.len(S) == 2:
+        if ndim == 2:
             return self.sum(axis)
-        
+
         return array([result])
-    
-    def dot(self, other: ndarray, axis: int):
-        return self.dot_axis(other, axis, preserve_dim=0)
-    
-    def dot(self, axis: int):
-        return self.dot_axis(axis, preserve_dim=0)
-    
-    def sqrt(self) -> ndarray[S, float]:
+
+    def sqrt(self) -> ndarray[float, ndim]:
         return self._propagate_call(math.sqrt)
-    
-    def sigmoid(self) -> ndarray[S, float]:
+
+    def sigmoid(self) -> ndarray[float, ndim]:
         return self._propagate_call(lambda x: 1 / (1 + math.exp(-x)))
-    
-    def log(self) -> ndarray[S, float]:
+
+    def log(self) -> ndarray[float, ndim]:
         return self._propagate_call(math.log)
-    
-    def round(self, decimals=0) -> ndarray[S, float]:
-        return self._propagate_call(partial(round, n=decimals))
+
+    def round_half_away(self, decimals: int = 0) -> ndarray[float, ndim]:
+        # Halves away from zero, as Codon 0.19's round(x, n); NumPy's round rounds halves to even and keeps the dtype
+        return self._propagate_call(lambda x: float(x).round_half_away(decimals))
 
     def _propagate_call(self, _call):
         # TODO: Write an IR pass that will call this automatically to enable bar.foo(ndarray) for any byVal-arg foo in bar
         new_arr = self.zeros()
+        data = self._contiguous()
         for i in range(self.size):
-            new_arr._data[i] = _call(self._data[i])
+            new_arr._data[i] = _call(data[i])
         return new_arr
-    
-    def getitemdup(self, i: int, new_size: int) -> ndarray[S, T]:
+
+    def getitemdup(self, i: int, new_size: int) -> ndarray[dtype, ndim]:
         assert self.ndim == 1, "ndarray: getitemdup expects ndarray to be 1-dimensional"
-        return zeros((new_size,), dtype=type(self._data[0])) + self[i]
-    
-    def hstack(self, other: ndarray[S, T]) -> ndarray[S, T]:
+        return zeros((new_size,), dtype=dtype) + self[i]
+
+    def hstack(self, other: ndarray[dtype, ndim]) -> ndarray[dtype, ndim]:
         assert self.ndim == other.ndim == 2, "ndarray: hstack possible only on 2-dimensional arrays at the moment"
 
         m, n = self.shape
         p, q = other.shape
         assert m == p, "ndarray: shapes missmatch for hstack"
 
-        new_arr = zeros((m, n + q), dtype=T)
+        new_arr = zeros((m, n + q), dtype=dtype)
         new_arr[:, :n] = self
         new_arr[:, n:n+q] = other
 
         return new_arr
-    
-    def vstack(self, other: ndarray[S, T]) -> ndarray[S, T]:
+
+    def vstack(self, other: ndarray[dtype, ndim]) -> ndarray[dtype, ndim]:
         assert self.ndim == other.ndim == 2, "ndarray: vstack possible only on 2-dimensional arrays at the moment"
 
         m, n = self.shape
         p, q = other.shape
         assert n == q, "ndarray: shapes missmatch for vstack"
 
-        new_arr = self.copy()
-        new_arr.extend(other)
+        return self.concat(other)
 
-        return new_arr
-    
-    def sign(self, *args) -> ndarray[S, T]:
+    def sign(self, *args) -> ndarray[dtype, ndim]:
         new_arr = self.zeros()
+        data = self._contiguous()
 
         for i in range(self.size):
-            new_arr._data[i] = T(-1) if self._data[i] < 0 else T(1) if self._data[0] > 0 else T(0)
+            new_arr._data[i] = dtype(-1) if data[i] < 0 else dtype(1) if data[i] > 0 else dtype(0)
 
         return new_arr
 
@@ -2276,171 +2511,114 @@ class ndarray:
         x, y = self, self.T
         mask = ((x - y) > 0).astype(float)
         return x * mask - y * (mask - 1)
-    
+
     @staticmethod
-    def enc[S, T](mpc, data: ndarray[S, T]) -> ndarray[S, T]:
+    def enc(mpc, data):
         return data
-    
+
     def encrypt(self):
         return self
-    
+
     def via_mpc(self, foo, *args):
         return foo(self, *args)
-    
+
     def check_valid(self):
         pass
-    
+
     @property
     def actual_shape(self):
         return self.shape
-    
+
     def to_int_t(self, modulus) -> list:
         return self.tolist().to_int_t(modulus)
-    
+
     def reveal(self, *args):
         return self
-    
+
     @property
     def I(self):
-        return self.diag(T(1))
-    
+        return self.diag(dtype(1))
+
     @property
-    def cohort_shape(self) -> S:
+    def cohort_shape(self):
         return self.shape
-    
+
     @property
-    def partition_shape(self) -> S:
+    def partition_shape(self):
         return self.shape
-    
+
     @property
-    def modulus(self) -> T:
-        return T(0)
-    
+    def modulus(self) -> dtype:
+        return dtype(0)
+
     @staticmethod
-    def zeros(shape: S, *args) -> ndarray[S, T]:
-        return zeros(shape, dtype=T)
-    
-    def zeros[S1](self, shape: S1) -> ndarray[S1, T]:
-        return zeros(shape, dtype=T)
-    
-    def zeros(self: ndarray[S, T]) -> ndarray[S, T]:
-        return zeros(self.shape, dtype=T)
-    
+    def zeros(shape, *args) -> ndarray[dtype, ndim]:
+        return zeros(shape, dtype=dtype)
+
+    # self typed: Codon 0.20 lets an untyped self take a class-qualified call meant for the static
+    # overload of this name
+    def zeros[S1](self: ndarray[dtype, ndim], shape: S1):
+        return zeros(shape, dtype=dtype)
+
+    def zeros(self: ndarray[dtype, ndim]) -> ndarray[dtype, ndim]:
+        return zeros(self.shape, dtype=dtype)
+
     @staticmethod
-    def ones(shape: S, *args) -> ndarray[S, T]:
-        return ones(shape, dtype=T)
-    
-    def ones(self: ndarray[S, T], *args) -> ndarray[S, T]:
-        return ones(self.shape, dtype=T)
-    
-    def to_fp(self) -> ndarray[S, float]:
-        return self.astype(float)
-    
+    def ones(shape, *args) -> ndarray[dtype, ndim]:
+        return ones(shape, dtype=dtype)
+
+    def ones(self: ndarray[dtype, ndim], *args) -> ndarray[dtype, ndim]:
+        return ones(self.shape, dtype=dtype)
+
+    def to_fp(self) -> ndarray[float, ndim]:
+        # In C order: Codon's astype keeps a transposed view's order, and callers read the buffer in C order
+        return self.astype(float, order='C')
+
     def to_fp(self, modulus) -> list:
         return self.tolist().to_fp(modulus)
-    
+
     def filter(self, mask):
         return array([e.tolist() for e, m in zip(self, mask) if bool(m)])
-    
-    def maximum(self, axis: int, keepdims: Static[bool] = False):
-        return self.max(axis, keepdims=keepdims)
 
     # Internal
     def _slice_cols(self, start_col: int, end_col: int):
-        if static.len(S) == 2: return self[:, start_col:end_col]
-        elif static.len(S) == 1: return self[start_col:end_col]
+        if ndim == 2: return self[:, start_col:end_col]
+        elif ndim == 1: return self[start_col:end_col]
         else: compile_error("ndarray: _slice_cols works only for 1-dim and 2-dim arrays")
-    
+
     # Internal typechecker hack
     @property
-    def _internal_type(self) -> T:
-        return T()
-    
+    def _internal_type(self) -> dtype:
+        return dtype()
+
     # Matmul cost calculation
     def get_matmul_cost(self, other: ndarray) -> float:
         return self.shape[0] * self.shape[1] * other.shape[1] * SMALL_CYCLES_INSTR_COST_ESTIMATE
-    
-    # Temp bugfixes. The original methods are buggy.
-    def __str__(self) -> str:
-        return self.tolist().__repr__()
-    
-    def __repr__(self) -> str:
-        return self.tolist().__repr__()
-    
-    def transpose(self) -> ndarray[S, T]:
-        return array(self.tolist().transpose(), dtype=T)
-    
-    def __getitem__(self, s: Tuple[slice, slice]) -> ndarray[S, T]:
-        if not static.len(S) == 2:
-            compile_error("ndarray: can only do sliced 2-dim getitem on 2-dim arrays")
-        
-        rs, cs = s
-        r_start, r_stop, _, _ = rs.adjust_indices(self.shape[0])
-        c_start, c_stop, _, _ = cs.adjust_indices(self.shape[1])
-        
-        new_array = zeros((r_stop - r_start, c_stop - c_start), dtype=T)
-        
-        r_idx = 0
-        for i in range(r_start, r_stop):
-            c_idx = 0
-            for j in range(c_start, c_stop):
-                new_array[r_idx][c_idx] = self[i][j]
-                c_idx += 1
-            r_idx += 1
-        
-        return new_array
-    
-    def __setitem__(self, s: Tuple[slice, slice], other: ndarray[S, T]):
-        if not static.len(S) == 2:
-            compile_error("ndarray: can only do sliced 2-dim setitem on 2-dim arrays")
-        
-        rs, cs = s
-        start, stop, _, _ = rs.adjust_indices(self.shape[0])
-        o_idx = 0
-        for i in range(start, stop):
-            self[i][cs] = other[o_idx][:]
-            o_idx += 1
-
-    def __mul__[dtype](self: ndarray[S, dtype], other: ndarray[S, bool]) -> ndarray[S, dtype]:
-        return self * other.astype(dtype)
-    
-    def __matmul__(self, other: ndarray) -> ndarray[S, T]:
-        assert self.shape[1] == other.shape[0] and self.ndim == other.ndim == 2, f"ndarray matmul: Invalid shapes: {self.shape} vs {other.shape}"
-            
-        m, n = self.shape[0], other.shape[1]
-        _data = ptr[T](m * n)
-        _other_t = other.T
-
-        for i in range(m):
-            self_row = self[i]
-            start = i * n
-            for j in range(n):
-                _data[start + j] = (self_row * _other_t[j]).sum(axis=0)
-        
-        return ndarray[S, T]._new_contig((m, n), _data)
 
     # Temporary helpers
-    def slice_local(self, i: int, cp_1_size: int) -> ndarray[S, T]:
+    def slice_local(self, i: int, cp_1_size: int) -> ndarray[dtype, ndim]:
         new_arr = zeros_like(self)
         new_arr[:-1, :cp_1_size-1] = self[1:, 1:cp_1_size]
         new_arr[:-1, cp_1_size:] = self[1:, cp_1_size:]
         return new_arr
-    
-    def rotate_local(self, i: int, cp_1_size: int) -> ndarray[S, T]:
+
+    def rotate_local(self, i: int, cp_1_size: int) -> ndarray[dtype, ndim]:
         assert self.ndim == 2 and self.shape[0] == 1, "Not implemented case"
         assert i <= 0, "Not implemented case"
-        
+
         i_pos = -i
         assert i_pos <= cp_1_size, f"Not implemented case: i_pos {i_pos} > cp_1_size {cp_1_size}"
-        
+
         if i_pos == 0:
             return self.copy()
-        
+
         new_arr = zeros_like(self[0])
 
         if i_pos != cp_1_size:
             new_arr[:i_pos] = self[0][cp_1_size - i_pos:cp_1_size]
             new_arr[i_pos:cp_1_size] = self[0][:cp_1_size - i_pos]
-            
+        else:
+            new_arr[:cp_1_size] = self[0][:cp_1_size]  # a full rotation leaves the first cp_1_size elements in place
+
         new_arr[cp_1_size:] = self[0][cp_1_size:]
         return new_arr.expand_dims()

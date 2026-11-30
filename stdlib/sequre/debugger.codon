@@ -1,0 +1,546 @@
+"""
+The calls the @debug compiler pass inserts (ir/debugger.cpp finds them here by name).
+
+For a statement `v = f(mpc, a, b, table)` of a @debug function, with a and b secure, the pass builds:
+
+    on = entering(mpc)                         # once, where the function starts: do its checks run in this call?
+    ...
+    if on:                                     # the plaintext copies the statement reads:
+        a_copy = stepped(mpc, a, a_copy)       #   step mode: what the secure run holds now, unless the copy is known
+        b_copy = restarted(mpc, b, T)          #   to hold it already; drift mode: as they are. A copy the debugger
+                                               #   lost track of starts again from the secure run.
+    pre = before(mpc, on)                      # where the global PRG stream is
+    v = f(mpc, a, b, (table_copy := snapshot(table, on); table))    # the statement, as written
+    if begin(mpc, pre, on):                    # False at the trusted dealer, and when the checks are off
+        try:
+            plain = f(mpc, a_copy, b_copy, table_copy)       # the same call on the plaintext copies
+        except BaseException as error:
+            v_copy = raised(mpc, "file:line v", v, error)
+        else:
+            v_copy = check(mpc, "file:line v", v, plain)
+        end(mpc)
+
+a_copy, b_copy and v_copy are the plaintext copies of a, b and v (their twins, in the code). A copy has the type its
+plaintext statement gives it, which is what a plaintext run of the function holds there: a float where the secure run
+holds a tensor of one element, a mask of booleans where it holds shares of 0 and 1. (Tuples and lists of secure values
+keep the types of a reveal.) A value that enters the function (an argument, an encryption, a protocol call on raw
+shares) starts its copy from the secure run, in the type of a reveal (entered), and so does one whose statement has no
+plaintext version (source).
+
+The statement itself is never reordered. A public value that the plaintext version must not compute again (a random
+draw, a call with effects) is kept where the statement computes it, and a public object that a callee is given is
+copied there (snapshot), so that the callee's plaintext version changes its own copy.
+
+Between begin() and end() the plaintext version runs alone: it may not use the network (the trusted dealer runs no
+plaintext version), it draws from the global PRG stream what the statement drew, and whatever it and the checks do to
+the statistics and to the streams the dealer shares is undone. The state of the checks is mpc.debugger
+(sequre/mpc/debugger.codon).
+"""
+
+from numpy import ndarray, array, rint
+
+from sequre.types.sharetensor import Sharetensor
+from sequre.types.ciphertensor import Ciphertensor
+from sequre.types.multiparty_partition import MPP
+from sequre.types.multiparty_aggregate import MPA
+from sequre.types.multiparty_union import MPU
+from sequre.types.utils import fp_to_double
+from sequre.mpc.debugger import DebugComparison, DEBUG_DRIFT
+from sequre.mpc.randomness import _no_state
+from sequre.utils.arrays import empty_ndarray, empty_of
+
+
+# The frame of a function and of a statement
+
+def entering(mpc) -> bool:
+    return mpc.debugger.entering()
+
+
+def before(mpc, on: bool):
+    # Where the global PRG stream is before the statement: its twin draws from there what the statement drew, so a
+    # randomized algorithm's twin sees the same public randomness
+    if not on:
+        return _no_state()
+    return mpc.debugger.global_state()
+
+
+def begin(mpc, global_state, on: bool) -> bool:
+    # Whether the statement's twin runs here. From here to end() the protocol state is saved, and until the first
+    # check the network is barred.
+    if not on:
+        return False
+    mpc.debugger.isolate(global_state)
+    return True
+
+
+def end(mpc):
+    mpc.debugger.release()
+
+
+def resume(mpc, global_state):
+    # Inside a plaintext version, where it uses a value the statement computed (a random draw): the global PRG stream
+    # goes on from where the statement was after computing it
+    mpc.debugger.resume(global_state)
+
+
+# Revealing
+
+def _exact_zeros(raw, floats):
+    # floats, with 0.0 where the revealed share raw is zero
+    if isinstance(raw, list[list]):
+        return [[0.0 if raw[i][j] == type(raw[i][j])(0) else floats[i][j] for j in range(len(raw[i]))]
+                for i in range(len(raw))]
+    elif isinstance(raw, list):
+        return [0.0 if raw[i] == type(raw[i])(0) else floats[i] for i in range(len(raw))]
+    else:
+        return 0.0 if raw == type(raw)(0) else floats
+
+
+def _signed(raw, modulus):
+    # Revealed integer shares as numbers: the upper half of the modulus' range holds the negative ones
+    if isinstance(raw, list[list]):
+        return [[_signed(e, modulus) for e in row] for row in raw]
+    elif isinstance(raw, list):
+        return [_signed(e, modulus) for e in raw]
+    else:
+        return -(modulus - raw).to_float() if raw > (modulus >> 1) else raw.to_float()
+
+
+def _reveal_shares(mpc, value):
+    # A Sharetensor's value at the compute parties: the number it stands for. Sharetensor.reveal differs in cases a
+    # check cannot live with: a tensor without elements (a matrix that x[1:, 1:] shrank to nothing), which it does not
+    # take; a public tensor (x.I), whose copies it adds up; a fixed-point zero, which it gives as one unit in the last
+    # place (2^-F), enough to turn a sign test on the plaintext twin the other way; and a negative integer (the -1 of
+    # a sign), which it gives as the modulus minus one.
+    share = value.share
+    if isinstance(share, list[list]):
+        if len(share) == 0 or len(share[0]) == 0:
+            return empty_ndarray(float, 2)
+    elif isinstance(share, list):
+        if len(share) == 0:
+            return empty_ndarray(float, 1)
+    raw = share if value.public else mpc.comms.reveal(share, value.modulus)
+    floats = _exact_zeros(raw, fp_to_double(raw, value.modulus)) if value.fp else _signed(raw, value.modulus)
+    if isinstance(floats, ByVal):
+        return floats
+    else:
+        return array(floats)
+
+
+def reveal(mpc, value):
+    # What the compute parties reveal of a secure value. The value itself is left as it was (the multiparty types'
+    # reveals aggregate or unify in place, so they reveal a copy). A tuple or a list is revealed item by item; an item
+    # that is not secure stays as it is.
+    if isinstance(value, Sharetensor):
+        return _reveal_shares(mpc, value)
+    elif isinstance(value, Ciphertensor):
+        return value.reveal(mpc)
+    elif isinstance(value, MPU):
+        # A partitioned MPU reveals as its partitions do (which party holds how many rows is the same at every
+        # party). Any other is revealed as its MPA: that reveal settles among the compute parties who holds a share,
+        # also when one or all of them hold none (rows sliced away until none is left), a state MPU's own methods
+        # do not take.
+        if value.is_mpp():
+            return value.copy().reveal()
+        return value._mpa.copy().reveal()
+    elif isinstance(value, MPA):
+        return value.copy().reveal()
+    elif isinstance(value, MPP):
+        return value.copy().reveal()
+    elif isinstance(value, Tuple):
+        return tuple(reveal(mpc, item) for item in value)
+    elif isinstance(value, List):
+        return [reveal(mpc, item) for item in value]
+    else:
+        return value
+
+
+def _revealed(mpc, value):
+    # reveal, without the reveals' own warnings
+    mpc.debugger.revealing = True
+    try:
+        return reveal(mpc, value)
+    finally:
+        mpc.debugger.revealing = False
+
+
+# Comparing
+
+def _flat(value) -> ndarray[float, 1]:
+    # The values as floats, in a new array
+    if isinstance(value, ndarray):
+        return value.astype(float).flatten()
+    elif isinstance(value, List):
+        return array(value).astype(float).flatten()
+    else:
+        return array([float(value)])
+
+
+def _dims(value) -> List[int]:
+    if isinstance(value, ndarray):
+        return [int(d) for d in value.shape]
+    elif isinstance(value, List):
+        return [int(d) for d in array(value).shape]
+    else:
+        return List[int]()
+
+
+def _size(value) -> int:
+    size = 1
+    for d in _dims(value):
+        size *= d
+    return size
+
+
+def _same_shape(a: List[int], b: List[int]) -> bool:
+    # Equal shapes; between values of different rank, equal once the dimensions of 1 are dropped (a scalar and a
+    # tensor of one element, a vector and a 1 x n matrix)
+    if len(a) != len(b):
+        a = [d for d in a if d != 1]
+        b = [d for d in b if d != 1]
+    if len(a) != len(b):
+        return False
+    for i in range(len(a)):
+        if a[i] != b[i]:
+            return False
+    return True
+
+
+def _shape(value) -> str:
+    if isinstance(value, ndarray) or isinstance(value, List):
+        return str(_dims(value))
+    else:
+        return "a scalar"
+
+
+def _position(index: int, value) -> str:
+    # The index of the flat position `index` in value
+    if isinstance(value, ndarray):
+        dims = [int(d) for d in value.shape]
+        if len(dims) <= 1:
+            return f"[{index}]"
+        position = [0 for _ in dims]
+        rest = index
+        for d in range(len(dims) - 1, -1, -1):
+            position[d] = rest % dims[d] if dims[d] else 0
+            rest = rest // dims[d] if dims[d] else 0
+        return str(position)
+    return ""
+
+
+def _compare(revealed, plain, tolerance: float, comparison: DebugComparison, member: str):
+    # member: which item of a tuple or a list the two are ("" when they are the whole value)
+    if _size(revealed) == 0 and _size(plain) == 0:
+        return  # nothing on either side (a value whose rows were all sliced away no longer has its other dimensions)
+    if not _same_shape(_dims(revealed), _dims(plain)):
+        comparison.fail(f"{member}shapes differ: secure {_shape(revealed)}, plaintext {_shape(plain)}")
+        return
+    secure_values = _flat(revealed)
+    plain_values = _flat(plain)
+    worst = -1
+    for i in range(len(secure_values)):
+        if comparison.add(secure_values[i], plain_values[i], tolerance):
+            worst = i
+    if worst >= 0:
+        comparison.worst_index = member + _position(worst, revealed)
+
+
+# A twin's next value
+
+def _nearest(x: float) -> int:
+    return int(x + 0.5) if x >= 0.0 else -int(0.5 - x)
+
+
+def _cast[D, N: Static[int]](values: ndarray[float, 1], shape, witness: ndarray[D, N]) -> ndarray[D, N]:
+    # values (a new array) in witness's element type, as an array of the given shape
+    zero = D()
+    if isinstance(zero, bool):
+        return (values != 0.0).reshape(shape)
+    elif isinstance(zero, int):
+        return rint(values).astype(int).reshape(shape)
+    elif isinstance(zero, float):
+        return values.reshape(shape)
+    else:
+        return values.astype(D).reshape(shape)
+
+
+def fit(value, T: type) -> T:
+    # value as a T: the conversion between what a reveal gives and what a plaintext statement gives (another rank: a
+    # row for a vector, a tensor of one element for a scalar; another element type: a mask of booleans). It does not
+    # fail at run time: the trailing dimensions are kept, and the leading ones are merged into one or filled with 1.
+    if isinstance(value, T):
+        return value
+    elif isinstance(T, ndarray):
+        witness = empty_of(T)
+        if static.len(witness.shape) == 0:
+            compile_error("a plaintext value changes to an array without dimensions")
+        rank = static.len(witness.shape)
+        values = _flat(value)
+        source = _dims(value)
+        target = List[int]()
+        if len(source) <= rank:
+            target = [1 for _ in range(rank - len(source))]
+            target.extend(source)  # not `+`: Sequre's list `+` adds element-wise
+        else:
+            lead = 1
+            for d in range(len(source) - rank + 1):
+                lead *= source[d]
+            target = [lead]
+            target.extend(source[len(source) - rank + 1:])
+        return _cast(values, tuple(target[i] for i in static.range(static.len(witness.shape))), witness)
+    elif isinstance(T, bool):
+        values = _flat(value)
+        return len(values) > 0 and values[0] != 0.0
+    elif isinstance(T, int):
+        values = _flat(value)
+        return _nearest(values[0]) if len(values) > 0 else 0
+    elif isinstance(T, float):
+        values = _flat(value)
+        return values[0] if len(values) > 0 else 0.0
+    else:
+        compile_error("a plaintext value changes to a type the debugger does not convert to")
+
+
+def _settle(mpc, secure, plain, comparison: DebugComparison, member: str, natural: Static[bool]):
+    # Reveals secure, compares it with plain, and returns the twin's next value: the reveal (step mode) or plain
+    # (drift mode). natural: in plain's type (a secure value on its own); otherwise in the reveal's (the items of a
+    # tuple or a list).
+    if isinstance(secure, Tuple):
+        if not isinstance(plain, Tuple):
+            compile_error("the secure value is a tuple and its plaintext version is not")
+        if static.len(secure) != static.len(plain):
+            compile_error("the secure value and its plaintext version are tuples of different lengths")
+        return tuple(_settle(mpc, secure[i], plain[i], comparison, f"{member}item {i} ", False)
+                     for i in static.range(static.len(secure)))
+    elif isinstance(secure, List):
+        if not isinstance(plain, List):
+            compile_error("the secure value is a list and its plaintext version is not")
+        if len(secure) != len(plain):
+            comparison.fail(f"{member}lengths differ: secure {len(secure)}, plaintext {len(plain)}")
+            return [_revealed(mpc, item) for item in secure]
+        return [_settle(mpc, secure[i], plain[i], comparison, f"{member}item {i} ", False) for i in range(len(secure))]
+    elif (isinstance(secure, Sharetensor) or isinstance(secure, Ciphertensor) or isinstance(secure, MPP) or
+          isinstance(secure, MPA) or isinstance(secure, MPU)):
+        if isinstance(secure, Sharetensor):
+            if mpc.fp.truncation_scopes > 0:
+                # Inside mpc.delayed_truncation() a fixed-point product stays at twice its scale until the caller
+                # truncates it, and nothing says which values are products: the secure value cannot be read, and the
+                # twin goes on from the plaintext one
+                comparison.skip(f"{member}inside mpc.delayed_truncation() fixed-point values are not at their scale: "
+                                f"the checks go on after the block, once its result is truncated")
+                if natural:
+                    return plain
+                else:
+                    return fit(plain, type(_revealed(mpc, secure)))
+        revealed = _revealed(mpc, secure)
+        tolerance = mpc.debugger.tolerance if isinstance(secure, Sharetensor) else mpc.debugger.he_tolerance
+        if isinstance(secure, Ciphertensor):
+            # A Ciphertensor does not say in its type whether it is a vector or a matrix, and reveals to a matrix: the
+            # plaintext copy of a vector is a 1 x n matrix, which a statement that indexes it reads differently
+            if secure.ndim == 1 and _size(revealed) != _size(plain):
+                comparison.skip(f"{member}its plaintext version has another shape ({_shape(plain)} for {_shape(revealed)}): "
+                                f"a Ciphertensor that holds a vector is followed as a 1 x n matrix")
+                if natural:
+                    return fit(revealed, type(plain))
+                else:
+                    return revealed
+        _compare(revealed, plain, tolerance, comparison, member)
+        if natural:
+            if mpc.debugger.mode == DEBUG_DRIFT:
+                return plain
+            return fit(revealed, type(plain))
+        else:
+            if mpc.debugger.mode == DEBUG_DRIFT:
+                return fit(plain, type(revealed))
+            return revealed
+    else:
+        # A public value beside the secure ones (the n of `return x, n`). A float among them comes from secure
+        # values as a rule (a loss the callee opened), so it is compared as loosely as those.
+        if isinstance(secure, float):
+            _compare(secure, plain, max(mpc.debugger.tolerance, mpc.debugger.he_tolerance), comparison, member)
+        elif isinstance(secure, int) or isinstance(secure, bool):
+            _compare(secure, plain, 0.0, comparison, member)
+        return secure
+
+
+def _settled(mpc, secure, plain, comparison: DebugComparison):
+    if isinstance(secure, Tuple) or isinstance(secure, List):
+        return _settle(mpc, secure, plain, comparison, "", False)
+    else:
+        return _settle(mpc, secure, plain, comparison, "", True)
+
+
+# What the pass calls around a statement
+
+def stepped(mpc, secure, twin):
+    # Before a statement whose plaintext version reads the twin, when the twin may no longer hold what the secure run
+    # holds (something changed secure values since the two were last compared). Step mode: the twin takes what the
+    # secure run holds now, so the statement is checked from the inputs it really has. Drift mode: it stays as it is.
+    debugger = mpc.debugger
+    if debugger.mode == DEBUG_DRIFT or mpc.fp.truncation_scopes > 0:  # (see _settle on delayed truncation)
+        return twin
+    debugger.save()
+    try:
+        return fit(_revealed(mpc, secure), type(twin))
+    finally:
+        debugger.release()
+
+
+def restarted(mpc, secure, T: type) -> T:
+    # A twin the debugger lost track of (a statement it does not follow may have changed the secure value) starts
+    # again from the secure run, in both modes
+    debugger = mpc.debugger
+    debugger.save()
+    try:
+        return fit(_revealed(mpc, secure), T)
+    finally:
+        debugger.release()
+
+
+def oldest(a: int, b: int) -> int:
+    # The state of a twin made of two others (see the twins' states in ir/debugger.cpp)
+    return a if a < b else b
+
+
+def _copied(value):
+    if isinstance(value, ndarray):
+        return value.copy()
+    elif isinstance(value, Tuple):
+        return tuple(_copied(item) for item in value)
+    elif isinstance(value, List):
+        return [_copied(item) for item in value]
+    elif isinstance(value, Dict):
+        return {key: _copied(item) for key, item in value.items()}
+    elif isinstance(value, Set):
+        return {item for item in value}
+    elif (isinstance(value, int) or isinstance(value, float) or isinstance(value, bool) or isinstance(value, str) or
+          isinstance(value, byte)):
+        return value
+    elif hasattr(value, "__deepcopy__"):
+        return value.__deepcopy__()
+    else:
+        compile_error("the debugger cannot copy it (its type has no __deepcopy__)")
+
+
+def snapshot(value, on: bool):
+    # A copy of a public object that a callee is given, taken where the statement hands it over: the callee's
+    # plaintext version gets the object as the secure call found it, and changes its own copy (not the program's)
+    if not on:
+        return value
+    return _copied(value)
+
+
+def check(mpc, site: str, secure, plain):
+    # Between begin() and end(): the secure value against its plaintext version. Returns the twin's next value.
+    debugger = mpc.debugger
+    debugger.twin_done()
+    comparison = DebugComparison()
+    twin = _settled(mpc, secure, plain, comparison)
+    if comparison.skipped:
+        debugger.record_unchecked(site, comparison.skipped)
+    else:
+        debugger.record_check(site, comparison)
+    return twin
+
+
+def raised(mpc, site: str, secure, error):
+    # Between begin() and end(): the plaintext version raised error. The twin starts again from the secure run.
+    debugger = mpc.debugger
+    debugger.twin_done()
+    twin = _revealed(mpc, secure)
+    debugger.record_unchecked(site, f"its plaintext version raised {error.typename}: {error.message}")
+    return twin
+
+
+def source(mpc, site: str, reason: str, secure):
+    # A value the compiler found no plaintext version for (reason says why): its twin starts from the secure run
+    debugger = mpc.debugger
+    debugger.save()
+    try:
+        twin = _revealed(mpc, secure)
+    finally:
+        debugger.release()
+    debugger.record_unchecked(site, reason)
+    return twin
+
+
+def skipped(mpc, site: str, reason: str):
+    # A statement the debugger does not follow (reason says why), with no value of its own to start a twin from
+    mpc.debugger.record_unchecked(site, reason)
+
+
+def entered(mpc, site: str, secure):
+    # A value that enters the debugger's view: an argument, a value no secure value goes into (an encryption, a
+    # protocol call on raw shares), a variable the debugger lost track of. There is nothing to compare it with: its
+    # twin starts from the secure run.
+    debugger = mpc.debugger
+    debugger.save()
+    try:
+        twin = _revealed(mpc, secure)
+    finally:
+        debugger.release()
+    debugger.record_input(site)
+    return twin
+
+
+# The operators' plaintext versions: Codon resolves each operator afresh for the twins' types
+def twin__add__(a, b): return a + b
+def twin__radd__(a, b): return b + a
+def twin__sub__(a, b): return a - b
+def twin__rsub__(a, b): return b - a
+def twin__mul__(a, b): return a * b
+def twin__rmul__(a, b): return b * a
+def twin__matmul__(a, b): return a @ b
+def twin__rmatmul__(a, b): return b @ a
+def twin__truediv__(a, b): return a / b
+def twin__rtruediv__(a, b): return b / a
+def twin__floordiv__(a, b): return a // b
+def twin__rfloordiv__(a, b): return b // a
+def twin__mod__(a, b): return a % b
+def twin__pow__(a, b): return a ** b
+def twin__rpow__(a, b): return b ** a
+def twin__neg__(a): return -a
+def twin__pos__(a): return +a
+def twin__abs__(a): return abs(a)
+def twin__lt__(a, b): return a < b
+def twin__gt__(a, b): return a > b
+def twin__le__(a, b): return a <= b
+def twin__ge__(a, b): return a >= b
+def twin__eq__(a, b): return a == b
+def twin__ne__(a, b): return a != b
+def twin__len__(a): return len(a)
+def twin__getitem__(a, index): return a[index]
+
+
+def twin__setitem__(a, index, value):
+    a[index] = value
+
+
+def twin__iadd__(a, b):
+    a += b
+    return a
+
+
+def twin__isub__(a, b):
+    a -= b
+    return a
+
+
+def twin__imul__(a, b):
+    a *= b
+    return a
+
+
+def twin__itruediv__(a, b):
+    a /= b
+    return a
+
+
+def twin__imatmul__(a, b):
+    a @= b
+    return a
+
+
+def twin__ipow__(a, b):
+    a **= b
+    return a

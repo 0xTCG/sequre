@@ -1,155 +1,158 @@
-# Sequre
+# Sequre with Shechi
 
 ### [Docs](https://0xTCG.github.io/sequre/)  ·  [Papers](#citations)  ·  [Examples](examples/)
 
 ## What is Sequre?
 
-Sequre is a statically compiled, Pythonic framework for building secure computation pipelines — combining secure multiparty computation (MPC), homomorphic encryption (HE), and multiparty homomorphic encryption (MHE) in a single, high-performance system.
+Sequre is a Python-like language and compiler for secure computation. You write an algorithm once, and the parties
+that hold the data run it together without showing one another their inputs. Shechi, Sequre's multiparty homomorphic
+encryption (MHE) layer, takes the same code to large datasets that are spread across those parties.
 
-Write Python-like code; the Sequre compiler handles encrypted arithmetic and inter-party communication automatically. Programs compile to native machine code via [Codon](https://github.com/exaloop/codon) with no runtime interpreter overhead.
+Programs compile to native machine code via [Codon](https://github.com/exaloop/codon), with no interpreter at run
+time.
+
+```python
+from sequre import main, sequre, Sharetensor
+
+
+@sequre
+def average(mpc, salaries):
+    return salaries.sum() / len(salaries)
+
+
+@sequre
+def count_above(mpc, salaries, threshold):
+    return (salaries > threshold).sum()
+
+
+@main
+def run(mpc):
+    salaries = Sharetensor.enc(mpc, [52.0, 61.5, 48.25, 75.0])
+
+    print(f"CP{mpc.pid}:\taverage salary: {average(mpc, salaries).reveal(mpc)}")
+    print(f"CP{mpc.pid}:\tsalaries above 60: {count_above(mpc, salaries, 60.0).reveal(mpc)}")
+
+
+run()
+```
 
 ## Goals
 
-- 🐍 **Pythonic**: Write secure computation protocols in familiar Python syntax — no cryptographic boilerplate
-- 🚀 **Fast**: Compiled to native code; outperforms interpreter-based MPC frameworks by orders of magnitude
-- 🔀 **Unified**: MPC + HE + MHE in one framework — switch between schemes within a single protocol
-- 🧩 **Batteries included**: Built-in linear algebra, statistics, machine learning (linear/logistic regression, PCA, SVM, neural networks), and biomedical pipelines (GWAS, DTI, Metagenomic binning, Kinship estimation)
-- 🔒 **Secure by default**: Mutual TLS between parties, automatic key management, secured PRG streams
+- 🐍 **Pythonic**: write secure computations in familiar Python syntax, with no cryptographic boilerplate
+- 🚀 **Fast**: compiled to native code; outperforms interpreter-based MPC frameworks by orders of magnitude
+- 🔀 **Unified**: secret sharing and multiparty homomorphic encryption in one framework, with automatic switching
+  between them inside a single program
+- 🌐 **Distributed by design**: each party keeps its own data; the same program runs on one machine for development
+  and across machines for real
+- 🧩 **Batteries included**: linear algebra, statistics, machine learning (linear and logistic regression, PCA, SVM,
+  neural networks) and biomedical pipelines (GWAS, DTI, metagenomic binning, kinship estimation)
+- 📈 **Exact nonlinear functions**: exp, sigmoid, tanh, trigonometric and hyperbolic functions, division and softmax
+  by [Decor](https://0xTCG.github.io/sequre/guides/nonlinear-functions/), in a constant number of rounds, with
+  Chebyshev, Fourier and Taylor approximations as alternatives
+- 🔒 **Secure by default**: mutual TLS between parties, automatic key management, cryptographically secure randomness
 
 ## Quick start
 
-**Supported platforms:** Linux (x86_64, aarch64) and macOS (Apple Silicon / arm64).
+**Supported platforms:** Linux (x86_64, aarch64) and macOS 15 or later (Apple Silicon / arm64).
 
-Install Sequre (includes Codon):
+Install Sequre (Codon included):
 
 ```bash
 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/0xTCG/sequre/develop/scripts/install.sh)"
 ```
 
-This installs to `~/.sequre` and adds it to your `PATH`. See [quickstart](https://0xtcg.github.io/sequre/getting-started/quickstart/) for manual install and building from source.
+This installs to `~/.sequre` and offers to add it to your `PATH`. See
+[Installation](https://0xTCG.github.io/sequre/getting-started/installation/) for the options, and
+[Build from source](https://0xTCG.github.io/sequre/developers/build-from-source/) if you need it.
 
-### Run example
+> **Note:** The installer installs the latest release, and this README describes the development version. What is
+> new since the last release, and so needs a build from source until the next one, is listed in the
+> [release notes](https://0xTCG.github.io/sequre/developers/release-notes/).
+
+Run the program above, which is `examples/first_program.codon`:
 
 ```bash
 git clone --depth 1 https://github.com/0xTCG/sequre.git && cd sequre
-sequre examples/addmul.codon --local
+sequre examples/first_program.codon --local --skip-mhe-setup
 ```
 
-> **Note:** The first compilation may take a minute — Sequre programs compile to native code. The launcher shows compilation progress by default.
+`--local` runs all parties on your machine. `sequre` first compiles the program to native code, which takes well
+under a minute. [Your first program](https://0xTCG.github.io/sequre/getting-started/first-program/) explains every
+line.
 
-Or compile to a binary:
+Or compile to a binary and run it:
 
 ```bash
-sequre build examples/addmul.codon -o addmul
-./addmul --local
+sequre build -release examples/first_program.codon -o first_program
+./first_program --local --skip-mhe-setup
 ```
 
-> **Note:** Make sure to delete sockets (`rm sock.*`) if running a **local run** pre-built binary. `sequre` command does this automatically, otherwise, but built binaries do not.
+> **Important:** Sequre compiles in **debug mode by default**, which gives backtraces and slow code. Use `-release`
+> for benchmarks and real runs.
 
-### Release vs debug mode
+## From one machine to several
 
-> **Important:** Sequre compiles in **debug mode by default** (with backtraces). Always use `-release` for production and benchmarks — it is significantly faster.
+The same program runs distributed, with each party on its own machine. Give every party the list of addresses and
+its own ID:
 
 ```bash
-# Debug mode (default) — slow, with full backtraces on failure
-sequre run my_protocol.codon --local
-
-# Release mode — fast, production-ready
-sequre run -release my_protocol.codon --local
-
-# Building a release binary
-sequre build -release my_protocol.codon -o my_protocol
+SEQURE_CP_IPS=192.168.0.1,192.168.0.2,192.168.0.3 ./first_program <party ID> --skip-mhe-setup
 ```
+
+Parties of a distributed run talk over mutual TLS, so each needs a certificate that names it, from a CA all parties
+trust. `scripts/generate_certs.sh` makes certificates for testing; for real data use your own CA. The tutorial
+[Running across machines](https://0xTCG.github.io/sequre/tutorials/running-across-machines/) walks through the
+whole setup, and [Deployment](https://0xTCG.github.io/sequre/deployment/model/) covers production.
 
 ## Examples
 
-The [examples/](examples/) directory contains self-contained programs that demonstrate secure-computation workflows. Each generates its own synthetic data, runs locally, and prints results — no external datasets or configuration files needed. For full production pipelines, see [applications/](applications/).
+The [examples/](examples/) directory has self-contained programs. Each makes its own data, runs locally and prints
+its results. For complete analyses, see [applications/](applications/).
 
-| Example | File | Domain | What it shows |
-|---|---|---|---|
-| Simple expression | `examples/addmul.codon` | Intro | Additions, multiplications, and innerprod examples — local with `--local` flag, online otherwise |
-| Credit scoring | `examples/credit_scoring.codon` | Finance | Secure neural-network classification with `MPU` partitioning |
-| Genetic kinship | `examples/genetic_kinship.codon` | Genomics | Pairwise kinship estimation on MHE-encrypted genotype data |
-| Linear regression | `examples/linear_regression.codon` | Healthcare | Multi-hospital model training with `MPU` and `LinReg` |
-| One algorithm, many types | `examples/one_algorithm_many_types.codon` | End-to-end | Same pairwise `l2` on `ndarray`, `Sharetensor`, and `MPU` |
-| Loading private data | `examples/collective_load.codon` | Deployment | Real-world data loading with `MPU.collective_load` (MHE) and `Sharetensor.collective_load` (MPC) |
-
-> **Note:** The examples above use **synthetic data shared from a trusted dealer** for quick experimentation and testing. In real-world deployments, each party holds its own private data on disk and loads it into the secure computation via `collective_load`. See [`examples/collective_load.codon`](examples/collective_load.codon) for a complete working example and the [Loading Private Data](https://0xTCG.github.io/sequre/tutorials/loading-private-data/) tutorial for the full guide.
-
-Run any example locally:
+| Example | File | What it shows |
+|---|---|---|
+| First program | `examples/first_program.codon` | An average and a count on secret shares |
+| Simple expressions | `examples/addmul.codon` | Sums, products and an inner product on shares |
+| Fixed point | `examples/fixed_point.codon` | A fixed-point product, a comparison, `!=` and a division |
+| One algorithm, many types | `examples/one_algorithm_many_types.codon` | One function on `ndarray`, `Sharetensor` and `MPU` |
+| Linear regression | `examples/linear_regression.codon` | Two hospitals train a model on an `MPU` |
+| Loading private data | `examples/collective_load.codon` | Each party's own files, loaded with `collective_load` |
+| Credit scoring | `examples/credit_scoring.codon` | A neural network trained on an `MPU` |
+| Genetic kinship | `examples/genetic_kinship.codon` | Pairwise kinship on encrypted genotypes |
+| Nonlinear functions | `examples/nonlinear_functions.codon` | sigmoid, sin, log and softmax by Decor and by Chebyshev |
+| Debugging | `examples/debugging.codon` | `@debug` finds the statement where a secure run goes wrong |
 
 ```bash
 sequre examples/addmul.codon --local --skip-mhe-setup
+sequre examples/fixed_point.codon --local --skip-mhe-setup
+sequre -release examples/one_algorithm_many_types.codon --local
+sequre -release examples/linear_regression.codon --local
+sequre -release examples/collective_load.codon --local
 sequre -release examples/credit_scoring.codon --local
 sequre -release examples/genetic_kinship.codon --local
-sequre -release examples/linear_regression.codon --local
-sequre -release examples/one_algorithm_many_types.codon --local
-sequre -release examples/collective_load.codon --local
+sequre -release examples/nonlinear_functions.codon --local
+sequre examples/debugging.codon --local
 ```
 
-### Dispatching a Sequre program (`@main`)
-
-The `@main` decorator is the entry point for every Sequre program. It sets up the MPC/MHE runtime environment and injects an `mpc` context as the first argument. The execution mode is controlled via CLI: pass `--local` to fork all parties on one machine, or omit it to run in distributed (online) mode.
-
-> **Important:** The `@main`-decorated function is the **dispatcher** — it must be called **exactly once** at module level. All secure computation happens inside (or is called from) this function.
-
-```python
-from sequre import sequre, main, Sharetensor as Stensor
-
-@sequre
-def my_protocol(mpc, a, b, c):
-    return a * b + b * c + a * c
-
-@main
-def main_call(mpc, a, b, c):
-    a_enc = Stensor.enc(mpc, a)
-    b_enc = Stensor.enc(mpc, b)
-    c_enc = Stensor.enc(mpc, c)
-    
-    result = my_protocol(mpc, a_enc, b_enc, c_enc)
-    print(f"CP{mpc.pid}:\tresult: {result.reveal(mpc)}")
-
-if __name__ == "__main__":
-    main_call(7, 13, 19)
-```
-
-```bash
-# Local (all parties on one machine — development & testing):
-sequre my_protocol.codon --local
-
-# Distributed (each party is a separate process/machine — production):
-SEQURE_CP_IPS=192.168.0.1,192.168.0.2,192.168.0.3 sequre my_protocol.codon <pid>
-```
-
-The [MPC instance](https://0xtcg.github.io/sequre/api/mpc-instance/) provides access to MPC/MHE essentials (party state, PRG streams, network sockets, and sub-modules for arithmetic, fixed-point, boolean, polynomial, and MHE operations etc.).
-
-> **Note:** When working with many local runs, the socket files (`sock.*`) — needed for local communication — may collide between runs and cause connection issues. Delete stale files with `rm sock.*`.
-
-Distributed mode requires mutual TLS certificates. Sequre handles MHE/MPC key management automatically, but **does not handle TLS certificate creation/maintenance**. For testing, generate test certificates with `scripts/generate_certs.sh`. For production, use a secure CA — see [TLS configuration](https://0xTCG.github.io/sequre/user-guide/running-distributed/#tls-configuration).
-
-Sequre also provides lower-level `@local` and `@online` decorators for hard-coding the execution mode --- see the [documentation](https://0xTCG.github.io/sequre/api/decorators/) --- but `@main` covers both use-cases.
-
-### Writing secure functions
-
-The `@sequre` decorator marks functions that operate on secret-shared or encrypted data. The compiler applies MPC/MHE optimizations automatically:
-
-```python
-from sequre import sequre, Sharetensor as Stensor
-
-@sequre
-def mult3(mpc, a, b, c):
-    return a * b + b * c + a * c
-
-@sequre
-def innerprod(mpc, a, b):
-    return a.dot(mpc, b, axis=0)
-```
+Except for `collective_load.codon`, the examples make up their data in the program: constants, or draws from a
+random stream that all parties share. In a real deployment each party loads data that only it holds; see
+[Loading each party's data](https://0xTCG.github.io/sequre/tutorials/loading-private-data/).
 
 ## Documentation
 
-Please see [0xTCG.github.io/sequre](https://0xTCG.github.io/sequre/) for in-depth documentation, including the [API reference](https://0xTCG.github.io/sequre/api/), [tutorials](https://0xTCG.github.io/sequre/tutorials/), and [network/TLS setup](https://0xTCG.github.io/sequre/user-guide/running-distributed/).
+[0xTCG.github.io/sequre](https://0xTCG.github.io/sequre/) has the
+[tutorials](https://0xTCG.github.io/sequre/tutorials/secure-functions/),
+[guides](https://0xTCG.github.io/sequre/guides/secure-types/),
+[deployment](https://0xTCG.github.io/sequre/deployment/model/) and
+[security](https://0xTCG.github.io/sequre/security/security-model/) pages, and the
+[reference](https://0xTCG.github.io/sequre/api/).
 
 ## Citations
+
+- **Decor** (IEEE S&P 2026):  
+  Smajlović H, Sheng K, Antonopoulos T, Piskac R, Cho H.  
+  [Decor: Delegated Computation on Randomness for Secure Evaluation of Nonlinear Functions.](https://www.computer.org/csdl/proceedings-article/sp/2026/606500d301/2hBEtaZLbXO)  
+  *IEEE Symposium on Security and Privacy*, 2026.
 
 - **Shechi** (USENIX Security 2025):  
   Smajlović H, Froelicher D, Shajii A, Berger B, Cho H, Numanagić I.  

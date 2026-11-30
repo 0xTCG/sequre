@@ -1,206 +1,90 @@
-# Decorators & Attributes
+# Decorators
 
-_Defined in `stdlib/sequre/attributes.codon`, `stdlib/sequre/decorators.codon`, and `stdlib/sequre/runtime.codon`_
+_Defined in `stdlib/sequre/attributes.codon`, `stdlib/sequre/runtime.codon` and `stdlib/sequre/decorators.codon`_
 
-Sequre uses compile-time attributes (processed by the Sequre IR plugin) and runtime decorators to control how functions are transformed, optimized, and executed.
-
----
-
-## Compiler attributes
-
-These decorators are processed by the Sequre compiler plugin during IR transformation passes. They do not exist at runtime — they instruct the compiler to rewrite annotated functions.
-
-### `@sequre`
-
-The primary attribute. Marks a function for Sequre's IR rewriting pipeline. The compiler:
-
-1. **Expressiveness transformations** — rewrites operator overloads (e.g., `a > b` on encrypted types dispatches to secure comparison)
-2. **MPC optimizations** (`@mpc_poly_opt`) — polynomial-evaluation optimizations for MPC operations
-3. **MHE optimizations** (`@mhe_mat_opt`, `@mhe_cipher_opt`, `@mhe_enc_opt`) — HE-specific optimizations
+Four decorators shape a Sequre program: `@main` starts it, `@sequre` marks its secure functions, `@debug` checks
+them, and `@flatten` helps write functions on vectors.
 
 ```python
-from sequre.attributes import sequre
-
-@sequre
-def my_secure_function(mpc, x, y):
-    return x @ y + x * y  # operators are rewritten to secure versions
+from sequre import main, sequre, debug
 ```
 
-!!! note
-    Every function that operates on Sequre types (`Sharetensor`, `Ciphertensor`, `MPU`, etc.) should be annotated with `@sequre`.
+## `@main`
 
-<!-- ### `@mpc_poly_opt`
+Marks the entry point of a program. It creates the party's [`mpc` environment](mpc/index.md), connects the party to
+the others, runs the key setup, calls your function with `mpc` as its first argument, and closes the run.
 
-Enables polynomial optimization for MPC operations. The compiler rewrites sequences of multiplications and additions into more efficient polynomial evaluation forms to minimize the number of Beaver-triple rounds.
+```python
+from sequre import main, sequre, Sharetensor
 
-### `@mhe_mat_opt`
+@main
+def run(mpc, a, b):
+    x, y = Sharetensor.enc(mpc, a), Sharetensor.enc(mpc, b)
+    print(f"CP{mpc.pid}:\t{(x + y).reveal(mpc)}")
 
-Enables matrix-multiplication optimization for MHE. The compiler analyzes matrix operands and selects the best multiplication strategy (row-packed, column-packed, or diagonal-packed).
+run(7, 13)      # mpc is passed for you
+```
 
-### `@mhe_cipher_opt`
+- **Local or distributed** is decided on the command line. With `--local`, or without a party ID, the decorator
+  starts every party on this machine. With a party ID, it runs as that party of a distributed run. See
+  [Program arguments](../getting-started/sequre-command.md#program-arguments).
+- **Call the decorated function exactly once.** A second call raises an error.
+- **Every party runs the function.** In a local run that means once per party, each in a process of its own.
 
-Enables ciphertext-expression optimization. The compiler reorders arithmetic expressions to maximize cheaper ciphertext-plaintext operations over expensive ciphertext-ciphertext operations.
+## `@sequre`
 
-### `@mhe_enc_opt`
+Marks a function that computes on secure values. The compiler rewrites the operators inside it whose result is a
+`Sharetensor` or a `Ciphertensor` (`+`, `*`, `@`, `/`, `>` and the rest) into calls of the protocol that fits the
+operands.
 
-Enables encoding-mode optimization. The compiler performs a brute-force search over possible encoding layouts (row-wise, column-wise, diagonal) for each matrix multiplication and selects the optimal one.
+```python
+@sequre
+def weighted(mpc, x, y):
+    return x @ y + x * y
+```
 
-### `@debug`
+- The function takes `mpc` as its first argument.
+- It runs unchanged on plaintext arrays, `Sharetensor`s and Shechi's types.
+- Use it on every function that applies operators to secure values. Outside a `@sequre` function most operators of
+  a `Sharetensor` (`*` by a share or a float, `@`, `/`, the comparisons) and all of a `Ciphertensor` raise
+  `NotImplementedError`. `MPU`, `MPP` and `MPA` implement their operators themselves.
 
-Enables debug instrumentation. The compiler inserts additional logging, assertions, and timing instrumentation into the annotated function. -->
+Import it from the package (`from sequre import sequre`). Programs that use `MPU`, `MPP` or `MPA` must import from
+the package in any case: their operations need the conversions it brings in.
 
----
+## `@debug`
 
-## Runtime decorators
+Checks a `@sequre` function against its plaintext self, statement by statement. For every statement that computes a
+secure value, the compiler adds the same statement on plaintext copies, and a check that reveals the secure result
+and compares the two.
 
-### `@flatten(idx)`
+```python
+@debug
+@sequre
+def my_secure_function(mpc, x, y):
+    a = x * y        # compared with x_plain * y_plain
+    b = a @ a.T
+    b[0] += y[0]     # updates in place and returned expressions are checked too
+    return b + 1.5
+```
+
+!!! danger
+    The checks reveal the function's secure values to all compute parties. Use `@debug` on test data only;
+    `SEQURE_DEBUG=off` turns the checks off without recompiling.
+
+See the [Debugging](../guides/debugging.md) guide and the [debugger reference](debugger.md).
+
+## `@flatten(idx)`
 
 _Defined in `stdlib/sequre/decorators.codon`_
 
-A runtime decorator that automatically flattens the first `idx` tensor arguments before calling the function, and reshapes the result back to the original shape. Useful for functions that operate on 1-D vectors but should accept matrices transparently.
+Flattens the tensor arguments up to position `idx` (counted from 0, after `mpc`) before it calls the function, and
+reshapes the result to the shape of the argument at `idx`. It lets a function written for vectors accept matrices.
 
 ```python
 from sequre.decorators import flatten
 
 @flatten(1)
-def fp_div(mpc, a, b):
-    # a and b are flattened to 1-D here
-    ...
-    # result is reshaped back to original shape of args[1]
+def my_function(mpc, a, b):
+    ...     # a and b arrive as vectors; the result is reshaped to b's original shape
 ```
-
-### `@local`
-
-_Defined in `stdlib/sequre/runtime.codon`_
-
-A runtime decorator that forks the current process into `N` parties (using `fork()`), each running the decorated function as a separate MPC party with its own MPC instance. Used for local testing where all parties run on a single machine.
-
-!!! warning
-    The decorated function must be called **exactly once** per program. Calling it more than once will raise an error. This applies to `@local`, `@online`, and `@main` alike.
-
-```python
-from sequre.runtime import local
-
-@local
-def my_protocol(mpc):
-    # Each forked process gets its own mpc with a unique pid
-    X = MPU(mpc, local_data, "partition")
-    result = X @ X.T
-    print(f"CP{mpc.pid}: done")
-```
-
-Command-line flags (e.g., `--use-ring`, `--skip-mhe-setup`) are parsed from `sys.argv` and passed as control toggles.
-
-### `@online`
-
-_Defined in `stdlib/sequre/runtime.codon`_
-
-A runtime decorator for distributed (multi-machine) execution. Wraps the `mpc()` lifecycle: parses the party ID from `sys.argv`, creates an MPC instance, calls the decorated function, and cleans up with `mpc.done()`.
-
-!!! warning
-    Must be called **exactly once** per program (same as `@local` and `@main`).
-
-```python
-from sequre.runtime import online
-
-@online
-def my_protocol(mpc):
-    X = MPU(mpc, local_data, "partition")
-    result = X @ X.T
-    print(f"CP{mpc.pid}: done")
-
-my_protocol()  # party ID is parsed from sys.argv
-```
-
-Run on each machine:
-```bash
-SEQURE_CP_IPS=192.168.0.1,192.168.0.2,192.168.0.3 sequre my_protocol.codon <pid>
-```
-
-### `@main`
-
-_Defined in `stdlib/sequre/runtime.codon`_
-
-A runtime decorator that lets the user control the execution mode via CLI. If `--local` is present in `sys.argv`, it runs the function via `@local` (forking parties on a single machine). Otherwise, it runs via `@online` (distributed execution).
-
-!!! warning
-    Must be called **exactly once** per program (same as `@local` and `@online`).
-
-```python
-from sequre.runtime import main
-
-@main
-def my_protocol(mpc):
-    X = MPU(mpc, local_data, "partition")
-    result = X @ X.T
-    print(f"CP{mpc.pid}: done")
-
-my_protocol()
-```
-
-```bash
-# Local:
-sequre my_protocol.codon --local
-
-# Online (on each machine):
-SEQURE_CP_IPS=192.168.0.1,192.168.0.2,192.168.0.3 sequre my_protocol.codon <pid>
-```
-
----
-
-## Runtime initialization
-
-_Defined in `stdlib/sequre/runtime.codon`_
-
-These functions set up the MPC environment for distributed (non-local) execution:
-
-| Function | Description |
-|---|---|
-| `mpc()` | Parse command-line args, create an MPC instance for the current party, run MHE setup. Returns the initialized environment. |
-
-### Typical distributed entry point
-
-```python
-from sequre.runtime import mpc as init_mpc
-
-mpc = init_mpc()
-# mpc.pid is set from sys.argv
-# mpc.mhe is initialized with default_setup()
-```
-
-### Typical local entry point
-
-```python
-from sequre.runtime import local
-
-@local
-def main(mpc):
-    ...  # protocol logic
-
-main()  # forks N parties automatically --- no need to pass mpc instance
-```
-
-### Typical CLI-controlled entry point
-
-```python
-from sequre.runtime import main
-
-@main
-def my_protocol(mpc):
-    ...  # protocol logic
-
-my_protocol()  # --local → forks locally; otherwise → online
-```
-
----
-
-## Compiler IR passes
-
-The Sequre compiler plugin processes `@sequre`-annotated functions through these IR passes (in order):
-
-| Pass | Description |
-|---|---|
-| **ExpressivenessTransformations** | Rewrites standard operators on secure types to their secure equivalents |
-| **MPCOptimizations** | Optimizes polynomial evaluations and MPC-specific patterns |
-| **MHEOptimizations** | Optimizes HE expression ordering, encoding modes, and matrix strategies |
-<!-- | **Debugger** | Inserts debug instrumentation when `@debug` is active | -->

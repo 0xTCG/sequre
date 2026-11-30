@@ -2,7 +2,15 @@
 
 _Defined in `stdlib/sequre/stdlib/`_
 
-Sequre provides a standard library of secure functions that operate on `Sharetensor`, `Ciphertensor`, and multiparty types (`MPU`, `MPP`, `MPA`). These functions are building blocks for secure applications.
+Sequre's standard library of secure functions. They work on `Sharetensor`, on Shechi's types and, for checking, on
+plaintext arrays.
+
+---
+
+## Nonlinear functions
+
+`sequre.stdlib.nonlinear` (exp, sigmoid, tanh, sin, log, softmax and more) and the Decor package have a page of their
+own: [Nonlinear functions](nonlinear.md).
 
 ---
 
@@ -19,7 +27,7 @@ _Defined in `stdlib/sequre/stdlib/builtin.codon`_
 | `maximum` | `maximum(mpc, x, y)` | Secure element-wise maximum of two tensors |
 | `minimum` | `minimum(mpc, x, y)` | Secure element-wise minimum of two tensors |
 | `clip` | `clip(mpc, x, low, high)` | Clamp values to `[low, high]` range |
-| `argmax` | `argmax(mpc, x)` | Returns `(index, value)` of the maximum element |
+| `argmax` | `argmax(mpc, x)` | The index and value of the largest element. Broken at present: do not use it |
 | `cov_max` | `cov_max(mpc, x)` | Covariance maximum: `maximum(x, x.T)` |
 
 ### Matrix operations
@@ -56,6 +64,10 @@ shifted = clip(mpc, dot_product, -50.0, 10.0)
 result = chebyshev_sigmoid(mpc, shifted, (-50.0, 10.0))
 ```
 
+!!! note
+    The `chebyshev_*` functions remain for compatibility; they evaluate the same interpolant as
+    `nonlinear.approx` and the nonlinear functions' `"chebyshev"` method.
+
 ---
 
 ## Chebyshev interpolation engine
@@ -69,7 +81,7 @@ The low-level Chebyshev machinery used by the built-in approximation functions a
 | `chebyshev_nodes` | `chebyshev_nodes(n, interval)` | Compute `n` Chebyshev nodes on the given interval |
 | `chebyshev_coeffs` | `chebyshev_coeffs(op, nodes, interval)` | Compute Chebyshev polynomial coefficients for function `op` |
 | `chebyshev_evaluate` | `chebyshev_evaluate(mpc, x, coeffs, interval)` | Evaluate a Chebyshev polynomial on encrypted data |
-| `via_chebyshev` | `via_chebyshev(mpc, x, op, interval, degree)` | End-to-end: compute nodes → coefficients → evaluate |
+| `via_chebyshev` | `via_chebyshev(mpc, x, op, interval, degree, evaluation="clenshaw")` | End-to-end: compute nodes → coefficients → evaluate. `evaluation`: `"clenshaw"` (2 degree + 2 rounds), `"decor"` (the monomial form through Decor's polynomial decomposition: constant rounds, but its admissibility check limits the degree, to about 12 for sigmoid on (−8, 8) at F = 32) or `"naive"` (secure powers: refused when the estimated error exceeds `DECOR_TOLERANCE`, beyond degree 24 for sigmoid on (−8, 8) at F = 32). Both refuse an interval whose scaling to [−1, 1] alone errs beyond the tolerance (very wide intervals: the error grows with $\max(\lvert a \rvert, \lvert b \rvert) \, 2^{-F}$) |
 
 ```python
 from sequre.stdlib.chebyshev import via_chebyshev
@@ -109,14 +121,17 @@ Q = orthonormalize(mpc, sketch_matrix)
 
 _Defined in `stdlib/sequre/stdlib/fp.codon`_
 
-Secure fixed-point division and square root using iterative Newton-Raphson methods with normalizer-based scaling.
+Secure fixed-point division, inverse and square root by Goldschmidt and Newton iterations with normalizer-based
+scaling, on either modulus: on the ring the normalizer comes from bitwise sharing (`mpc.bitwise.normalizer`), on the
+field from the field protocol.
 
 | Function | Signature | Description |
 |---|---|---|
 | `fp_div` | `fp_div(mpc, a, b)` | Secure fixed-point division $a / b$ |
+| `fp_mul_inv` | `fp_mul_inv(mpc, b)` | Secure fixed-point inverse $1 / b$ |
 | `fp_sqrt` | `fp_sqrt(mpc, a)` | Secure fixed-point square root. Returns `(sqrt, 1/sqrt)` |
 
-Both functions use the `@flatten` decorator to transparently handle matrix inputs by flattening to 1-D, computing, and reshaping.
+The three functions use the `@flatten` decorator to transparently handle matrix inputs by flattening to 1-D, computing, and reshaping. They refuse to run inside `mpc.delayed_truncation()`.
 
 !!! warning
     These are iterative methods whose convergence depends on the fixed-point precision settings (`MPC_NBIT_K`, `MPC_NBIT_F`).
