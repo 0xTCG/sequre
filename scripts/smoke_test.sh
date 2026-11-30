@@ -13,7 +13,10 @@
 #   build           `sequre build examples/addmul.codon`: the launcher runs the codon and the plugin of its own install
 #                   (it finds itself), naming the plugin as Codon spells it (its plugins directory canonical), and on
 #                   x86-64 Linux the shim comes before libcodonrt in the binary's NEEDED list
-#   one-load        the compiler runs each of Sequre's passes once in a program that imports the package, through the
+#   build-numpy     a NumPy program (a matrix product, a matrix-vector product and a dot product: BLAS calls), built
+#                   with `sequre build` and run in a clean environment, prints the right values: the binary links the
+#                   library Codon's NumPy calls (on macOS the Accelerate framework, which the launcher adds)
+#   one-load       the compiler runs each of Sequre's passes once in a program that imports the package, through the
 #                   launcher and through the install's codon with --plugin=sequre (Codon loads a plugin again for each
 #                   new spelling of its path); counted in the passes' timer lines (CODON_DEBUG=t)
 #   other-plugin    the launcher warns of a Sequre plugin other than the one it passes where codon looks for one at
@@ -205,6 +208,35 @@ elif [ "$PLATFORM" = "linux-x86_64" ] && command -v readelf > /dev/null 2>&1; th
   esac
 else
   ok build
+fi
+
+# build-numpy
+D=$WORK/build-numpy
+mkdir -p "$D"
+cat > "$D/blas.codon" << 'EOF'
+import numpy as np
+
+a = np.arange(6, dtype=float).reshape(2, 3)
+b = np.arange(6, dtype=float).reshape(3, 2)
+c = a @ b                                                         # a matrix product (gemm)
+v = a @ np.ones(3)                                                # a matrix-vector product (gemv)
+d = np.dot(np.arange(3, dtype=float), np.arange(3, dtype=float))  # a dot product (dot)
+print(f"build-numpy: {int(c[0, 0])} {int(c[0, 1])} {int(c[1, 0])} {int(c[1, 1])} {int(v[0])} {int(v[1])} {int(d)}")
+EOF
+(cd "$D" && run_timeout "$TIMEOUT" env CODON_DEBUG=0 "$SEQURE" build "$D/blas.codon" -o "$D/blas" > build.txt 2>&1 < /dev/null)
+rc=$?
+if [ $rc -ne 0 ] || [ ! -x "$D/blas" ]; then
+  tail -10 "$D/build.txt" | sed 's/^/      /'
+  fail build-numpy "the program did not build (exit status $rc)"
+else
+  (cd "$D" && run_timeout "$TIMEOUT" env -i HOME="$HOME" PATH=/usr/bin:/bin "$D/blas" > log.txt 2>&1 < /dev/null)
+  rc=$?
+  if [ $rc -ne 0 ] || ! grep -q -x 'build-numpy: 10 13 28 40 3 12 5' "$D/log.txt"; then
+    tail -10 "$D/log.txt" | sed 's/^/      /'
+    fail build-numpy "exit status $rc; expected the line 'build-numpy: 10 13 28 40 3 12 5'"
+  else
+    ok build-numpy "the binary links NumPy's BLAS and computes in a clean environment"
+  fi
 fi
 
 # one-load

@@ -518,6 +518,58 @@ static int maybe_link_align_shim(char **args, int k, const char *shim, const cha
   return 3;
 }
 
+#ifdef __APPLE__
+/* `sequre build` on macOS: link the Accelerate framework. Codon's NumPy calls Accelerate's BLAS and LAPACK on macOS
+ * (the cblas_*$NEWLAPACK$ILP64 symbols of numpy/linalg/blas.codon). libcodonrt links the framework, so `sequre run`
+ * finds them in the process, but codon's link command for a binary (-lcodonrt -lomp -lpthread -lz -lm -lc) does not
+ * name it, and ld64 does not resolve a binary's symbols through the dependencies of the libraries it links: a program
+ * that reaches NumPy's linear algebra fails to link (Codon v0.20.8). The framework ships with every macOS and
+ * libcodonrt loads it anyway, so the flag costs a program without BLAS calls nothing. codon takes --linker-flags once:
+ * a user's own (--linker-flags=X or --linker-flags X, one dash or two) gets the framework appended, unless it names
+ * Accelerate already; without one the launcher passes its own. Returns the number of arguments added to args[k..];
+ * for a user's flags, sets *replace_at to the index in argv of the argument to replace and *replacement to the
+ * merged argument (the caller frees it). Drop this once Codon links the framework itself. */
+#define ACCELERATE_FLAGS "-framework Accelerate"
+static int link_accelerate(char **args, int k, int argc, char **argv, int arg_start, int *replace_at,
+                           char **replacement) {
+  for (int i = arg_start; i < argc; i++) {
+    const char *a = argv[i];
+    int at;
+    const char *value;
+    if (!strcmp(a, "--linker-flags") || !strcmp(a, "-linker-flags")) {
+      if (i + 1 >= argc) {
+        return 0; /* the value is missing: codon refuses the command line */
+      }
+      at = i + 1;
+      value = argv[at];
+    } else if (has_prefix(a, "--linker-flags=") || has_prefix(a, "-linker-flags=")) {
+      at = i;
+      value = strchr(a, '=') + 1;
+    } else {
+      if (a[0] == '-' && takes_value(a)) {
+        i++; /* the value of -o, -l, ...: not an option */
+      }
+      continue;
+    }
+    if (strstr(value, "Accelerate")) {
+      return 0;
+    }
+    /* The value ends the argument in both spellings, so the framework goes at the end of it */
+    size_t n = strlen(argv[at]) + sizeof(" " ACCELERATE_FLAGS);
+    char *merged = malloc(n);
+    if (!merged) {
+      return 0;
+    }
+    snprintf(merged, n, "%s%s" ACCELERATE_FLAGS, argv[at], *value ? " " : "");
+    *replace_at = at;
+    *replacement = merged;
+    return 0;
+  }
+  args[k] = "--linker-flags=" ACCELERATE_FLAGS;
+  return 1;
+}
+#endif
+
 /* In "run" mode we execvp() straight into codon, which never returns. In "build" mode we need codon to finish and
  * report its exit code so we can conditionally post-process the produced binary (maybe_fix_libomp below) — execvp
  * can't do that since it replaces this process, hence fork+wait. */
@@ -875,8 +927,9 @@ static void print_help(const char *codon) {
   printf("  distributed otherwise.\n");
   printf("\n");
   printf("Built binaries run without the launcher. On x86-64 Linux, `sequre build` links Sequre's alignment shim\n");
-  printf("into the binary. A binary that uses Python interop needs CODON_PYTHON set (the launcher detects it for\n");
-  printf("`sequre run`). Other machines need the same Sequre install at the same path.\n");
+  printf("into the binary, and on macOS the Accelerate framework (Codon's NumPy calls its BLAS and LAPACK). A binary\n");
+  printf("that uses Python interop needs CODON_PYTHON set (the launcher detects it for `sequre run`). Other machines\n");
+  printf("need the same Sequre install at the same path.\n");
   printf("\n");
   printf("Environment variables:\n");
   printf("  CODON_BIN              Path to the codon executable\n");
@@ -982,8 +1035,9 @@ int main(int argc, char **argv) {
 
   size_t pn = strlen(plugin_path) + sizeof("--plugin=");
   char *plugin_arg = malloc(pn);
-  /* codon <mode> --disable-opt=... [-numerics=c] --plugin=<path> [-l :<shim> [--linker-flags=...]] <user args> NULL */
-  char **args = calloc((size_t)argc + 9, sizeof(char *));
+  /* codon <mode> --disable-opt=... [-numerics=c] --plugin=<path> [-l :<shim> [--linker-flags=...]]
+   *   [--linker-flags=-framework Accelerate] <user args> NULL */
+  char **args = calloc((size_t)argc + 10, sizeof(char *));
   if (!plugin_arg || !args) {
     fprintf(stderr, "Out of memory.\n");
     return 1;
@@ -1028,8 +1082,13 @@ int main(int argc, char **argv) {
   args[k++] = plugin_arg;
 
   char *owned[2] = {NULL, NULL};
+  int replace_at = -1;      /* the user argument link_accelerate() replaces, if any */
+  char *replacement = NULL; /* and what it puts there */
   if (!strcmp(mode, "build")) {
     k += maybe_link_align_shim(args, k, shim, codon, argc, argv, arg_start, owned);
+#ifdef __APPLE__
+    k += link_accelerate(args, k, argc, argv, arg_start, &replace_at, &replacement);
+#endif
   } else {
     /* Codon consumes compiler flags only BEFORE the input file in run mode; a -release or -debug placed after
      * <file.codon> is a PROGRAM argument and silently ignored (the program then runs unoptimized -- a 4-14x perf trap
@@ -1054,7 +1113,7 @@ int main(int argc, char **argv) {
 
   for (int i = arg_start; i < argc; i++) {
     if (!moved[i]) {
-      args[k++] = argv[i];
+      args[k++] = i == replace_at ? replacement : argv[i];
     }
   }
   args[k] = NULL;
@@ -1074,6 +1133,7 @@ int main(int argc, char **argv) {
     }
 #endif
     free(out);
+    free(replacement);
     free(owned[0]);
     free(owned[1]);
     free(plugin_arg);
