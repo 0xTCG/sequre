@@ -43,7 +43,8 @@ bool transformSingleOrderedMatmul( Value *instruction, std::set<Value *> &visite
     auto *mpcType       = mpcValue->getType();
     auto *argsType      = getTupleType(matmulArgs, M);
     auto *reorderMethod = getOrRealizeSequreOptimizationHelper(M, "matmul_reordering", {mpcType, argsType}, {});
-    assert(reorderMethod);
+    if ( !reorderMethod )
+      compilationErrorAt(matmulInstruction->getSrcInfo(), "@mhe_cipher_opt needs matmul_reordering of optimization.ir, which the program does not load (take the attribute from the package: from sequre import mhe_cipher_opt) or whose types do not fit (see above)");
 
     auto *reorderCall = util::call(reorderMethod, {mpcValue, util::makeTuple(matmulArgs, M)});
     assert(reorderCall);

@@ -3,6 +3,12 @@
 #include "codon/cir/util/cloning.h"
 #include "codon/cir/util/irtools.h"
 #include "codon/cir/util/matching.h"
+#include "codon/cir/transform/lowering/async_for.h"
+#include "codon/cir/transform/lowering/await.h"
+#include "codon/cir/transform/lowering/imperative.h"
+#include "codon/cir/transform/lowering/pipeline.h"
+#include "codon/cir/transform/lowering/return.h"
+#include "codon/cir/transform/lowering/throw.h"
 
 
 namespace sequre {
@@ -44,8 +50,9 @@ void ExpressivenessTransformations::enableSecurity( CallInstr *v ) {
     return;
 
   auto *M        = v->getModule();
-  auto *mpc      = M->Nr<VarValue>(pf->arg_front());
-  assert( isMPC(mpc) && "ERROR: The first argument of sequre function should be the MPC instance" );
+  auto *mpc      = pf->arg_begin() == pf->arg_end() ? nullptr : M->Nr<VarValue>(pf->arg_front());
+  if ( !mpc || !isMPC(mpc) )
+    compilationErrorAt(pf->getSrcInfo(), pf->getUnmangledName() + ": the first argument of a @sequre function must be the MPC instance (sequre.mpc.env.MPCEnv)");
   
   auto typedArgs = getTypedArgs(v);
   auto args      = typedArgs.first;
@@ -91,6 +98,11 @@ void ExpressivenessTransformations::enableSecurity( CallInstr *v ) {
                            : isGetItem ? "secure_getitem"
                            : isSetItem ? "secure_setitem"
                                        : "invalid_operation";
+  if ( looking ) {
+    if ( !rewrites ) rewrites = pf;
+    return;
+  }
+
   if ( isSqrtInv ) {
     args.back() = cast<CallInstr>(args.back())->back();
     types.back() = args.back()->getType();
@@ -119,7 +131,7 @@ void ExpressivenessTransformations::enableSecurity( CallInstr *v ) {
       M, "bet_enc_matmul",
       {mpc->getType(), firstArg->getType(), secondArg->getType(),
        tree->getType(), firstArgId->getType(), secondArgId->getType()}, {});
-    assert(betMatmulHelper);
+    if ( !betMatmulHelper ) missingOptimizationHelper(pf, "mhe_enc_opt", "bet_enc_matmul");
 
     auto *betMatmulCall = util::call(
       betMatmulHelper,
@@ -142,5 +154,39 @@ void ExpressivenessTransformations::enableSecurity( CallInstr *v ) {
 }
 
 void ExpressivenessTransformations::handle( CallInstr *v ) { enableSecurity(v); }
+
+void ExpressivenessTransformations::run( Module *M ) {
+  // The rewrites call methods of sequre.types.internal, which the package sequre loads but a program that takes
+  // Sequre's attribute from sequre.attributes may not (M-IR-15: the compiler segfaulted). It is loaded before the
+  // rewrites, outside the walk over the module, and only where some call needs it.
+  if ( !getSequreInternalType(M) ) loadSequreInternal(M);
+  OperatorPass::run(M);
+}
+
+void ExpressivenessTransformations::loadSequreInternal( Module *M ) {
+  looking = true;
+  rewrites = nullptr;
+  OperatorPass::run(M);
+  looking = false;
+  if ( !rewrites ) return;
+
+  auto failure = importOnDemand(M, "sequre.types.internal");
+  if ( !failure.empty() )
+    compilationErrorAt(rewrites->getSrcInfo(),
+                       rewrites->getUnmangledName() + ": Sequre rewrites the secure operators of @sequre functions into calls of sequre.types.internal, which this program does not load, and importing it failed:" + failure);
+  if ( !getSequreInternalType(M) )
+    compilationErrorAt(rewrites->getSrcInfo(),
+                       rewrites->getUnmangledName() + ": Sequre rewrites the secure operators of @sequre functions into calls of sequre.types.internal, which this program does not load and the compiler could not import: take the attribute from the package (from sequre import sequre)");
+
+  // Codon's lowering passes ran before this one (ir/sequre.cpp), and the code the import brought in needs them as the
+  // package's does (a bare `raise`, a function that may end without a return); the debugger runs them again for the
+  // same reason (ir/debugger.cpp). They leave what is lowered already as it is.
+  codon::ir::transform::lowering::PipelineLowering().run(M);
+  codon::ir::transform::lowering::ImperativeForFlowLowering().run(M);
+  codon::ir::transform::lowering::MissingReturnLowering().run(M);
+  codon::ir::transform::lowering::ThrowLowering().run(M);
+  codon::ir::transform::lowering::AsyncForLowering().run(M);
+  codon::ir::transform::lowering::AwaitLowering().run(M);
+}
 
 } // namespace sequre

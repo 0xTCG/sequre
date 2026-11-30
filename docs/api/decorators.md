@@ -29,6 +29,8 @@ def my_secure_function(mpc, x, y):
 !!! note
     Every function that operates on Sequre types (`Sharetensor`, `Ciphertensor`, `MPU`, etc.) should be annotated with `@sequre`.
 
+The attribute can come from `sequre.attributes`, as above, or from the package (`from sequre import sequre`). A program that never imports the package works too: the compiler loads the module its rewrites call (`sequre.types.internal`) where the program has not. The multiparty types (`MPP`, `MPA`, `MPU`) need the package, though (`from sequre import ...`): their operations do not compile without the conversions it brings in.
+
 <!-- ### `@mpc_poly_opt`
 
 Enables polynomial optimization for MPC operations. The compiler rewrites sequences of multiplications and additions into more efficient polynomial evaluation forms to minimize the number of Beaver-triple rounds.
