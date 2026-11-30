@@ -18,6 +18,10 @@
 #                   examples/fixed_point.codon, built once and run with 3 parties on the default modulus (the ring)
 #                   and with --use-field: a fixed-point product (a truncation), a comparison, != and a division give
 #                   the expected values at every compute party, and each party says which modulus it ran on
+#   debug           scripts/smoke_debug.codon, a function under @debug run with 3 parties: the compiler pass finds
+#                   its stdlib module, the checks pass where the function is right, report the planted bug at its
+#                   statement, and a statement without a plaintext version is reported as unchecked (the compiler
+#                   recovers from the failed type check and resolves the statements after it)
 #   arithmetic      scripts/smoke_arithmetic.codon, built with -release and run in one process: known answers
 #                   (literals, the same on every platform) for the limb division at several widths and shapes, its rare
 #                   branches included, the operators on integers wider than 128 bits, the MPC field's product at 128,
@@ -220,6 +224,29 @@ for modulus in ring field; do
     ok "$check" "product, comparison, != and division right at every compute party, on the $modulus"
   fi
 done
+
+# debug
+D=$WORK/debug
+mkdir -p "$D"
+(cd "$D" && run_timeout "$TIMEOUT" env CODON_DEBUG=0 "$SEQURE" build "$REPO/scripts/smoke_debug.codon" -o "$D/debug" \
+  > build.txt 2>&1 < /dev/null)
+rc=$?
+if [ $rc -ne 0 ] || [ ! -x "$D/debug" ]; then
+  tail -10 "$D/build.txt" | sed 's/^/      /'
+  fail debug "the check did not build (exit status $rc)"
+else
+  (cd "$D" && run_timeout "$TIMEOUT" env -u SEQURE_DEBUG -u SEQURE_DEBUG_STRICT -u SEQURE_DEBUG_VERBOSE \
+    -u SEQURE_DEBUG_TOLERANCE -u SEQURE_DEBUG_HE_TOLERANCE SEQURE_CP_COUNT=3 "$D/debug" --local --skip-mhe-setup \
+    > log.txt 2>&1 < /dev/null)
+  rc=$?
+  if [ $rc -ne 0 ] || [ "$(grep -c 'debug: ok 5 checks, 1 mismatch, 1 unchecked' "$D/log.txt")" -ne 2 ]; then
+    grep -E 'debug: |\[debug\]' "$D/log.txt" | head -20 | sed 's/^/      /'
+    [ -s "$D/log.txt" ] && ! grep -q 'debug: ' "$D/log.txt" && tail -10 "$D/log.txt" | sed 's/^/      /'
+    fail debug "exit status $rc; the @debug checks did not report what the check plants"
+  else
+    ok debug "the @debug checks pass, find the planted bug and report the statement without a plaintext version"
+  fi
+fi
 
 # arithmetic
 D=$WORK/arithmetic

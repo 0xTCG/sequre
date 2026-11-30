@@ -101,6 +101,7 @@ There is no need to write separate implementations for each type. The `@sequre` 
 
 ## Next steps
 
+- [Debugging with `@debug`](../user-guide/debugging.md) — When the secure output does not match the plaintext one: find the statement where the two runs part ways.
 - [Transitioning to MHE](transition-mhe.md) — When and why to use Shechi's encrypted types instead of Sharetensor.
 - [Dropping Down the Stack](dropping-down-the-stack.md) — What happens below `@sequre` and `via_mpc`.
 - [Distributed Tensors (MPU)](../user-guide/distributed-tensors.md) — Detailed reference for MPU/MPP/MPA.

@@ -47,6 +47,18 @@ See [TLS configuration](../user-guide/running-distributed.md#tls-configuration).
 | `SEQURE_ALIGN_SHIM` | `<prefix>/lib/sequre_align64.so` | x86-64 Linux: the alignment shim the launcher preloads for `sequre run` and links into the binaries of `sequre build` (see [Segmentation fault in MHE code](../user-guide/troubleshooting.md#segmentation-fault-in-mhe-code-x86-64)). A built binary loads a file of the same name in codon's `lib` directory instead, if there is one (the launcher warns). |
 | `SEQURE_NO_ALIGN_SHIM` | _(unset)_ | `1`: the launcher neither preloads nor links the alignment shim |
 
+### Debugging
+
+Read at start by programs that have a [`@debug`](../user-guide/debugging.md) function; other programs ignore them.
+
+| Variable | Default | Description |
+|---|---|---|
+| `SEQURE_DEBUG` | `step` | The mode of the `@debug` checks: `step` (each statement is checked on its own, from what the secure run holds), `drift` (the plaintext copies are never corrected, so the error accumulates) or `off` (no check runs, nothing is revealed); `on`, `yes`, `true` and `1` stand for `step`, `no`, `false` and `0` for `off`. Every party must run the checks in the same mode, or none: the parties compare the mode at start. |
+| `SEQURE_DEBUG_TOLERANCE` | `2^-(F/2)` (`1.5e-5` at `F = 32`) | Tolerance of the checks on secret-shared values: a value agrees when `|secure - plaintext| <= tolerance * (1 + |plaintext|)`. A finite number that is not negative |
+| `SEQURE_DEBUG_HE_TOLERANCE` | `1e-3` | The same for encrypted values (`Ciphertensor`, `MPP`, `MPA`, `MPU`) |
+| `SEQURE_DEBUG_VERBOSE` | _(unset)_ | `1`: print every check (by default a statement prints its first passing check and its first mismatches) |
+| `SEQURE_DEBUG_STRICT` | _(unset)_ | `1`: stop the run at the first mismatch, with an `AssertionError`. It is raised at the compute parties only (the trusted dealer runs no check), so it is not an error to catch and carry on from |
+
 ## Compile-time constants
 
 _Defined in `stdlib/sequre/settings.codon` and `stdlib/sequre/constants.codon`_

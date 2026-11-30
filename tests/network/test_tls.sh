@@ -30,6 +30,12 @@
 #   g-odd-0, g-odd-1, g-odd-2
 #                     that party with no flag (the ring), the others with --use-field: every party stops at start with a
 #                     message that names both moduli, and none gets to the end; g-odd-1-mhe the same with the MHE setup
+#   h-debug           TLS_CHECK_DEBUG=1: a @debug function's checks reveal over the network; the run completes, and every
+#                     compute party reports the checks
+#   h-debug-odd       the same with SEQURE_DEBUG=off at CP1 alone: every party stops at start with a message that names
+#                     the @debug checks
+#   h-debug-mode      the same with SEQURE_DEBUG=drift at CP2 alone (the others in step mode, the default): every party
+#                     stops at start with a message that names both modes
 #
 # Needs bash, openssl, and the parties' ports free on 127.0.0.1: 9001-9006 (COMMUNICATION_PORT + 1 to + 6). The program
 # runs MHE code, which needs Sequre's alignment shim on x86-64: `sequre build` links it into the binary; for a binary
@@ -40,7 +46,8 @@ set -uo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ALL_SCENARIOS=(a-san-3 a-san-4 a-cn-3 a-cn-4 b-server b-client c-other-ca d-names d-wrong-names d-no-pid e-no-tls
-               f-dead-peer g-modulus-default g-modulus-field g-modulus-old-flag g-odd-0 g-odd-1 g-odd-2 g-odd-1-mhe)
+               f-dead-peer g-modulus-default g-modulus-field g-modulus-old-flag g-odd-0 g-odd-1 g-odd-2 g-odd-1-mhe
+               h-debug h-debug-odd h-debug-mode)
 PORTS=(9001 9002 9003 9004 9005 9006)
 PASS_LIMIT=180    # seconds a run that should complete may take
 REJECT_LIMIT=60   # seconds a run that should stop may take
@@ -145,6 +152,9 @@ env_d_wrong_names() { export SEQURE_CERT_DIR="$CERTS/custom"; }
 env_d_no_pid() { export SEQURE_PARTY_CERT_NAME=party; }
 env_e_no_tls() { export SEQURE_USE_TLS=0; }
 env_f_dead_peer() { export TLS_CHECK_DEAD_PEER=1; }
+env_h_debug() { export TLS_CHECK_DEBUG=1; }
+env_h_debug_odd() { export TLS_CHECK_DEBUG=1; [[ $1 != 1 ]] || export SEQURE_DEBUG=off; }
+env_h_debug_mode() { export TLS_CHECK_DEBUG=1; [[ $1 != 2 ]] || export SEQURE_DEBUG=drift; }
 
 # run_parties_flags SCENARIO N LIMIT FLAG_FN [ARGS...]: run_parties with per-party arguments: FLAG_FN <pid> prints the
 # party's modulus flag (or nothing)
@@ -351,6 +361,28 @@ run_scenario() {
                 expect_failure "$s" $p "the parties' MPC settings differ" "on the ring 2^" "on the field 2^" \
                     "start every party with the same modulus flag"
             done ;;
+        h-debug)
+            run_parties "$s" 3 $PASS_LIMIT env_h_debug --skip-mhe-setup
+            expect_complete "$s" 3
+            for p in 1 2; do
+                log_has "$s" $p "ok @debug checks over the network" || PROBLEMS+=("CP$p printed no @debug ok line")
+                log_has "$s" $p "[debug] summary (step mode): 2 statements checked" \
+                    || PROBLEMS+=("CP$p printed no summary of the checks")
+            done
+            ! log_has "$s" 0 "[debug]" || PROBLEMS+=("CP0 reported checks, and it runs none") ;;
+        h-debug-odd)
+            run_parties "$s" 3 $REJECT_LIMIT env_h_debug_odd --skip-mhe-setup
+            expect_stopped "$s" 3
+            for p in 0 1 2; do
+                expect_failure "$s" $p "the parties' MPC settings differ" "the @debug checks are" "SEQURE_DEBUG"
+            done ;;
+        h-debug-mode)
+            run_parties "$s" 3 $REJECT_LIMIT env_h_debug_mode --skip-mhe-setup
+            expect_stopped "$s" 3
+            for p in 0 1 2; do
+                expect_failure "$s" $p "the parties' MPC settings differ" "the @debug checks are" "in step mode" \
+                    "in drift mode"
+            done ;;
     esac
 }
 
@@ -362,6 +394,7 @@ evidence() {
         d-no-pid) log_line "$1" 0 "must contain" ;;
         f-dead-peer) log_line "$1" 0 "TLS connection broken" ;;
         g-odd-*) log_line "$1" 0 "settings differ" | cut -c1-200 ;;
+        h-debug-odd | h-debug-mode) log_line "$1" 0 "settings differ" | cut -c1-200 ;;
     esac
 }
 

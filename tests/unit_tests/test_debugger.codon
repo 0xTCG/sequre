@@ -1,0 +1,1362 @@
+from numpy import ndarray, array, zeros
+
+from sequre import sequre, debug
+from sequre.constants import mpc_uint
+from sequre.constants import MPC_NBIT_F
+from sequre.mpc.debugger import instrumented, DebugComparison, DEBUG_STEP, DEBUG_DRIFT, DEBUG_OFF
+from sequre.stdlib.lin_alg import qr_fact_square
+from sequre.types.internal import Internal as sq
+from sequre.types.sharetensor import Sharetensor
+from sequre.types.ciphertensor import Ciphertensor
+from sequre.types.multiparty_partition import MPP
+from sequre.types.multiparty_aggregate import MPA
+from sequre.types.multiparty_union import MPU
+from sequre.lattiseq.ckks import Ciphertext
+from sequre.utils.arrays import rand
+from sequre.utils.testing import assert_eq, assert_eq_approx
+
+
+# The functions under @debug. The tests below run each one and read what the checks found from mpc.debugger: at the
+# compute parties, since the trusted dealer (CP0) holds no values and runs no check.
+
+@debug
+@sequre
+def debug_basics(mpc, x, y):
+    a = x * y
+    b = a @ a.T
+    b[0] += y[0]
+    c = b + 1.5
+    return c - a
+
+
+@sequre
+def wrong_on_shares(mpc, x):
+    # A planted bug: the secure branch is off by a quarter
+    if isinstance(x, ndarray):
+        return x * 3.0
+    return x * 3.0 + 0.25
+
+
+@debug
+@sequre
+def debug_planted_bug(mpc, x):
+    a = x + 1.0
+    wrong = wrong_on_shares(mpc, a)
+    after = wrong - 1.0
+    last = after * 2.0
+    return last
+
+
+@debug
+@sequre
+def debug_bug_at_the_end(mpc, x):
+    a = x + 1.0
+    return wrong_on_shares(mpc, a)
+
+
+@sequre
+def secure_only(mpc, x):
+    if isinstance(x, ndarray):
+        compile_error("secure_only has no plaintext version")
+    return x + x
+
+
+@sequre
+def secure_only_inside(mpc, x):
+    y = x * 2.0
+    z = y + 1.0              # realized for the plaintext types ...
+    return secure_only(mpc, z)   # ... before this one fails to
+
+
+class NoPlaintextBranch(Exception):
+    # Named so that the report line of the test below does not read as a failure to tools that scan the log for
+    # "...Error"
+    def __init__(self, message: str = ""):
+        super().__init__(message)
+
+
+@sequre
+def raises_in_the_clear(mpc, x):
+    if isinstance(x, ndarray):
+        raise NoPlaintextBranch("not this time")
+    return x + 1.0
+
+
+@debug
+@sequre
+def debug_without_twins(mpc, x):
+    a = secure_only_inside(mpc, x)
+    b = a + 1.0
+    c = secure_only(mpc, b)
+    d = c * 2.0
+    e = raises_in_the_clear(mpc, d)
+    f = e - 1.0
+    return f
+
+
+@sequre
+def scaled(mpc, x, k: int = 3, scale: float = 2.0):
+    return x * scale + k
+
+
+@debug
+@sequre
+def debug_calls(mpc, x):
+    row = x[0].expand_dims()            # a method's default argument
+    copy = x.copy()                     # a method whose plaintext version has other defaults
+    positive = (x > 0).astype(float)    # a type argument
+    u = scaled(mpc, x)                  # a function's default arguments
+    v = scaled(mpc, x, scale=3.0)       # a keyword argument
+    total = x.sum(axis=0)
+    return row
+
+
+@debug
+@sequre
+def debug_library(mpc, a):
+    q, r = qr_fact_square(mpc, a)
+    back = q.T @ r
+    norm = sq.dot(mpc, back[0], axis=0)
+    return back
+
+
+EPS: float = 2.0 ** -28.0
+
+
+@debug
+@sequre
+def debug_inner(mpc, x):
+    xdot = sq.dot(mpc, x, axis=0)
+    shift = sq.sqrt(mpc, xdot + EPS) * ((x[0] > 0).astype(float) * 2 - 1)
+    v = x.copy()
+    v[0] += shift
+    return v / sq.sqrt(mpc, (xdot + x[0] * shift) * 2 + EPS)
+
+
+@debug
+@sequre
+def debug_outer(mpc, a):
+    q = a.zeros() + a.I
+    for i in range(2):
+        v = debug_inner(mpc, a[i]).expand_dims()
+        p = a.I - (v.T @ v) * 2
+        q = p if i == 0 else (p @ q)
+    return q
+
+
+@sequre
+def pair(mpc, x):
+    return x + 1.0, x * 2.0
+
+
+@debug
+@sequre
+def debug_containers(mpc, x, n: int):
+    p, q = pair(mpc, x)
+    parts = [x, p, q]
+    acc = x.zeros()
+    for part in parts:
+        acc = acc + part
+    for i in range(n):
+        acc += parts[i] * float(i + 1)
+    parts.append(acc)
+    parts[1][0] = parts[1][0] + 1.0
+    parts[2] += acc
+    chosen = acc if n > 1 else p
+    both = (chosen, parts[1])
+    return both[0] + both[1] + parts[2]
+
+
+TICKS = [0]
+KEPT = List[Sharetensor[List[List[mpc_uint]]]]()
+
+
+def tick() -> float:
+    TICKS[0] += 1
+    return float(TICKS[0])
+
+
+@sequre
+def bump(mpc, x):
+    x[0] = x[0] + 1.0
+
+
+class Holder[T]:
+    value: T
+
+    def __init__(self, value: T):
+        self.value = value
+
+
+@sequre
+def unwrap(mpc, h):
+    return h.value + 1.0
+
+
+@debug
+@sequre
+def debug_surroundings(mpc, x, raw):
+    a = x * tick()                             # a public call with an effect: it runs once
+    bump(mpc, a)                               # a call that changes its argument
+    b = a + Sharetensor.enc(mpc, raw)          # a secure value made inside the statement
+    held = Holder(b)                           # a class that holds a secure value: no plaintext twin
+    c = unwrap(mpc, held)
+    halves = [c[i] * 0.5 for i in range(2)]    # a comprehension
+    d = halves[0] + halves[1]
+    e = KEPT[0] + c                            # a global
+    f = (g := e + 1.0) * 2.0                   # an assignment inside an expression
+    h = g + f
+    i = 0
+    while i < 2:
+        h = h * 0.5
+        i += 1
+    if i > 5:
+        return x
+    return h
+
+
+@sequre
+def public_randomness(mpc, x):
+    with mpc.randomness.global_stream():
+        r = rand((2,), "uniform")
+    return x * float(r[0]) + float(r[1])
+
+
+@sequre
+def plain_randomized(mpc, x):
+    y = public_randomness(mpc, x)
+    return y + 1.0
+
+
+@debug
+@sequre
+def debug_randomized(mpc, x):
+    y = public_randomness(mpc, x)
+    return y + 1.0
+
+
+@sequre
+def plain_arithmetic(mpc, x, y):
+    a = x * y
+    b = a @ a.T
+    return b + 1.5
+
+
+@debug
+@sequre
+def debug_arithmetic(mpc, x, y):
+    a = x * y
+    b = a @ a.T
+    return b + 1.5
+
+
+@debug
+@sequre
+def debug_encrypted(mpc, a, b):
+    s = a + b
+    p = s * a
+    m = p @ b.T
+    return m - s @ s.T
+
+
+@debug
+@sequre
+def debug_plaintext_types(mpc, x):
+    # The twins hold what a plaintext run holds: a float for the dot product (an encrypted tensor of one element in
+    # the secure run), so that it fits the element it is added to
+    xdot = sq.dot(mpc, x, axis=0)
+    v = x.copy()
+    v[0] += xdot
+    return v * 2.0
+
+
+@debug
+@sequre
+def debug_zeros(mpc, x):
+    # A sign test on an exact zero: the secure value is 0, not the 2^-F that Sharetensor.reveal gives for it, and the
+    # sign is -1, not the modulus minus one
+    z = x.zeros()
+    sign = (z[0] > 0).astype(float) * 2 - 1
+    return (x[0] + 1.0) * sign
+
+
+@debug
+@sequre
+def debug_shrinking(mpc, x):
+    # The rest of a matrix, down to nothing: an empty secure value is not revealed
+    rest = x
+    for _ in range(len(x)):
+        rest = rest[1:, 1:]
+    return x + 1.0
+
+
+@debug
+@sequre
+def debug_aliases(mpc, x):
+    # Secure values share storage: a row is the matrix's own row, and another name is the same tensor
+    a = x * 2.0
+    row = a[0]
+    row[1] = row[1] * 2.0
+    b = a
+    b[1] = b[1] + 1.0
+    return a + 0.0
+
+
+@debug
+@sequre
+def debug_scalar_updates(mpc, x):
+    # A dot product is one element in the secure run and a number in a plaintext run: updates in place of both
+    d = sq.dot(mpc, x[0], axis=0)
+    e = sq.dot(mpc, x[1], axis=0)
+    d += e
+    acc = x[0][0] * 0.0
+    for i in range(3):
+        acc += x[i][i]
+    return d + acc
+
+
+class Schedule:
+    # A public object that a callee changes, and that says how to copy it
+    t: int
+
+    def __init__(self):
+        self.t = 0
+
+    def __deepcopy__(self) -> Schedule:
+        other = Schedule()
+        other.t = self.t
+        return other
+
+
+class Counter:
+    # ... and one that does not
+    t: int
+
+    def __init__(self):
+        self.t = 0
+
+
+@sequre
+def step_with(mpc, w, schedule):
+    schedule.t += 1
+    return w * (1.0 / float(schedule.t))
+
+
+@debug
+@sequre
+def debug_public_objects(mpc, w, schedule, counter):
+    w = step_with(mpc, w, schedule)
+    w = step_with(mpc, w, counter)
+    return w + 1.0
+
+
+ORDER = List[str]()
+
+
+def scale_now() -> float:
+    ORDER.append("scale")
+    return 2.0
+
+
+@sequre
+def marked(mpc, x):
+    ORDER.append("step")
+    return x + 1.0
+
+
+@debug
+@sequre
+def debug_order(mpc, x):
+    return marked(mpc, x) * scale_now()
+
+
+@debug
+@sequre
+def debug_switching(mpc, x):
+    a = x * 2.0
+    mpc.debugger.set_mode(DEBUG_OFF)
+    b = a + 1.0
+    mpc.debugger.set_mode(DEBUG_STEP)
+    c = b + 1.0
+    return c
+
+
+@debug
+@sequre
+def debug_switched_on_inside(mpc, x):
+    a = x * 2.0
+    mpc.debugger.set_mode(DEBUG_STEP)
+    b = a + 1.0
+    return b
+
+
+@sequre
+def through_the_network(mpc, x):
+    # In the clear it still shares its input and opens it again: a plaintext version that needs the other parties
+    if isinstance(x, ndarray):
+        return Sharetensor.enc(mpc, x).reveal(mpc)
+    return x + 0.0
+
+
+@debug
+@sequre
+def debug_communicating(mpc, x):
+    y = through_the_network(mpc, x)
+    return y + 1.0
+
+
+@sequre
+def as_row(mpc, x):
+    row = x[0].expand_dims()
+    if isinstance(x, ndarray):
+        return row.T   # a column in the clear, a row on shares: as many values, another shape
+    return row
+
+
+@debug
+@sequre
+def debug_shapes(mpc, x):
+    r = as_row(mpc, x)
+    s = r * 2.0
+    t = s @ s.T
+    return t + 1.0
+
+
+@debug
+@sequre
+def debug_public_tensor(mpc, a):
+    # The identity is a public tensor: every party holds it whole
+    eye = a.I
+    return eye - a * 2.0
+
+
+@debug
+@sequre
+def debug_integers(mpc, n):
+    m = n - 5    # below zero for some elements
+    k = m * 2
+    return k
+
+
+@sequre
+def with_loss(mpc, x):
+    y = x * x
+    loss = sq.dot(mpc, x[0], axis=0).reveal(mpc)
+    return y, loss
+
+
+@debug
+@sequre
+def debug_beside(mpc, x):
+    # A public number beside the secure value, opened by the callee: it agrees up to the secure run's precision
+    y, loss = with_loss(mpc, x)
+    z = y + 1.0
+    return z
+
+
+@sequre
+def pair_with_a_bug(mpc, x):
+    if isinstance(x, ndarray):
+        return x + 1.0, x * 2.0
+    return x + 1.0, x * 2.0 + 0.25
+
+
+@debug
+@sequre
+def debug_tuples(mpc, x):
+    p, q = pair_with_a_bug(mpc, x)
+    return p + q
+
+
+@debug
+@sequre
+def debug_parallel(mpc, x):
+    rows = [x[0] * 1.0, x[1] * 1.0, x[2] * 1.0]
+    other = [x[2] * 3.0, x[1] * 3.0, x[0] * 3.0]
+    @par
+    for i in range(3):
+        rows[i] = other[i]
+    return rows[0] + rows[1] + rows[2]
+
+
+@debug
+@sequre
+def debug_flows(mpc, x, flag: bool):
+    a = x * 2.0
+    b = a + 1.0
+    try:
+        k = 1
+    except ValueError:
+        k = 2
+    else:
+        a[0] = a[0] * 3.0                         # the else block of a try
+        b = b * 2.0
+    if flag and (d := a * 2.0).shape[0] > 100:    # d is not assigned when flag is False
+        b = b + 1.0
+    xs = [a[0] * 1.0, a[1] * 1.0]
+    ys = [b[0] * 1.0, b[1] * 1.0]
+    acc = a[0] * 0.0
+    for p, q in zip(xs, ys):                      # a loop variable from an iterator
+        acc = acc + p * q
+    for row in a:
+        acc = acc + row
+    return acc
+
+
+@sequre
+def scaled_by(mpc, x, weights):
+    # Changes the public array it is given, then uses it
+    weights[0] += 1.0
+    return x * float(weights[0])
+
+
+@sequre
+def looked_up(mpc, x, table):
+    return x * table["scale"]
+
+
+def public_draw(mpc) -> float:
+    with mpc.randomness.global_stream():
+        r = rand((1,), "uniform")
+    return float(r[0])
+
+
+@debug
+@sequre
+def debug_handed_over(mpc, x, weights, table):
+    a = scaled_by(mpc, x, weights)                          # a public array that the callee changes
+    b = public_randomness(mpc, a) * public_draw(mpc)        # a draw inside a callee, then a public draw
+    c = public_randomness(mpc, b * public_draw(mpc))        # a public draw, then a draw inside a callee
+    xs = [c * 1.0]
+    for i in range(2):
+        xs.append(xs[i] * 2.0)                              # a computed value appended to a list
+    xs[0] = xs[1] + xs[2]                                   # ... and stored in it
+    e = looked_up(mpc, xs[0], table)                        # a public dictionary
+    return e + 1.0
+
+
+@debug
+@sequre
+def debug_emptying(mpc, x, step: int):
+    # The rows after the first ones, down to none
+    rest = x
+    for _ in range(int(x.shape[0]) // step):
+        rest = rest[step:]
+    return x + x
+
+
+@debug
+@sequre
+def debug_cipher_vector(mpc, a, b):
+    # A Ciphertensor reveals to a matrix whatever it holds: a vector's plaintext copy is a 1 x n matrix, which an
+    # index reads differently
+    s = a + b
+    e = s[1:3]
+    return s * a
+
+
+@debug
+@sequre
+def debug_cipher_rows(mpc, a):
+    # A row of a Ciphertensor matrix: a vector in the plaintext run
+    row = a[0]
+    doubled = row * 2.0
+    return doubled + 1.0
+
+
+@debug
+@sequre
+def debug_beside_mpa(mpc, a, x):
+    y = x * 2.0
+    return y
+
+
+@debug
+@sequre
+def debug_retyped(mpc, x, smooth: bool):
+    # A mask of booleans in the plaintext run, then numbers: a variable that two statements give values of two types
+    m = x > 0.5
+    if smooth:
+        m = m * 0.5 + 0.25
+    return m * 2.0
+
+
+@debug
+@sequre
+def debug_draws(mpc, x, noise_scale: float):
+    # Secret random draws: values that enter, also inside a larger statement
+    w = x.rand("uniform", mpc)
+    y = x * w
+    noisy = y + y.rand("normal", mpc) * noise_scale
+    return noisy + 1.0
+
+
+@debug
+@sequre
+def debug_delayed(mpc, x, y):
+    with mpc.delayed_truncation():
+        a = x * y      # products stay at twice their scale: not compared
+        b = a + a
+    b.itrunc(mpc)      # truncated once after the block
+    c = b + 1.0
+    return c * 2.0
+
+
+@sequre
+def bump_with_a_bug(mpc, a):
+    # A planted bug: on shares the row gets a quarter too much
+    if isinstance(a, ndarray):
+        a[0] = a[0] + 1.0
+    else:
+        a[0] = a[0] + 1.25
+
+
+@debug
+@sequre
+def debug_in_blocks(mpc, x, flag: bool):
+    # Variables first assigned in a branch and in a loop, then changed in place, by a callee and through a list
+    if flag:
+        w = x * 1.0
+    else:
+        w = x * 2.0
+    w[0] = w[0] + 1.0
+    bump_with_a_bug(mpc, w)
+    w += x
+    for i in range(1):
+        rows = [x[0] * 1.0]
+    rows.append(x[1] * 1.0)
+    rows[0] = rows[1]
+    y = w + rows[0]
+    return y
+
+
+@debug
+@sequre
+def debug_with_call(mpc, x):
+    with mpc.randomness.global_stream():
+        v = x + 1.0
+        bump(mpc, v)      # a call on a variable first assigned in the block
+    return v * 2.0
+
+
+@debug
+@sequre
+def debug_unassigned(mpc, x, with_bias: bool):
+    # bias is not assigned when with_bias is False: the conditional expression does not read it then
+    if with_bias:
+        bias = x[0] * 0.5
+    y = x * 2.0
+    out = (y + bias) if with_bias else y
+    return out
+
+
+class Scaler:
+    # A public object with state that is called like a function (a layer, a schedule), and says how to copy it
+    calls: int
+
+    def __init__(self):
+        self.calls = 0
+
+    def __deepcopy__(self) -> Scaler:
+        other = Scaler()
+        other.calls = self.calls
+        return other
+
+    def __call__(self, mpc, x):
+        self.calls += 1
+        return scaled(mpc, x, 0, float(self.calls))
+
+
+@debug
+@sequre
+def debug_callable(mpc, x, scaler):
+    a = scaler(mpc, x)
+    b = scaler(mpc, a)
+    return b
+
+
+@debug
+@sequre
+def local_sum(mpc, a, b):
+    c = a + b
+    return c
+
+
+@sequre
+def sums_in_parallel(mpc, x):
+    rows = [x[0] * 1.0, x[1] * 1.0, x[2] * 1.0]
+    out = [x[0] * 0.0, x[1] * 0.0, x[2] * 0.0]
+    @par(num_threads=3)
+    for i in range(3):
+        out[i] = local_sum(mpc, rows[i], rows[i])
+    return out[0] + out[1] + out[2]
+
+
+def ticking(mpc, a, n: int):
+    # Changes a in place before every round
+    for i in range(n):
+        bump(mpc, a)
+        yield i
+
+
+@debug
+@sequre
+def debug_held_generator(mpc, x):
+    a = x * 1.0
+    acc = a * 0.0
+    rounds = ticking(mpc, a, 2)
+    for i in rounds:
+        acc = acc + a
+    return acc
+
+
+class ChangedThenRaised(Exception):
+    def __init__(self, message: str = ""):
+        super().__init__(message)
+
+
+@sequre
+def scale_then_raise(mpc, a):
+    a[0] = a[0] * 2.0
+    raise ChangedThenRaised("after the change")
+
+
+@debug
+@sequre
+def debug_finally(mpc, x):
+    a = x * 1.0
+    b = a + 0.0
+    try:
+        try:
+            scale_then_raise(mpc, a)
+        finally:
+            b = a + 0.0       # reached by the exception, after a changed in place
+    except ChangedThenRaised:
+        pass
+    c = a + 0.0
+    return b + c
+
+
+@debug
+@sequre
+def debug_finally_after_else(mpc, x):
+    a = x * 1.0
+    b = a + 0.0
+    try:
+        try:
+            c = a + 1.0
+        except ChangedThenRaised:
+            pass
+        else:
+            scale_then_raise(mpc, a)
+        finally:
+            b = a + 0.0       # reached by the exception from the else block
+    except ChangedThenRaised:
+        pass
+    return b + a
+
+
+@sequre
+def guarded(mpc, x, k: int):
+    # Raises again what it caught (a bare raise): its plaintext version is realized by @debug alone
+    try:
+        if k < 0:
+            raise NoPlaintextBranch("k is negative")
+        y = x * float(k)
+    except NoPlaintextBranch:
+        raise
+    return y
+
+
+@debug
+@sequre
+def debug_reraising_callee(mpc, x):
+    y = guarded(mpc, x, 2)
+    return y + 1.0
+
+
+class Model:
+    # A class that holds a secure value; its type's name does not say so
+    w: Sharetensor[List[List[mpc_uint]]]
+
+    def __init__(self, w: Sharetensor[List[List[mpc_uint]]]):
+        self.w = w
+
+
+@sequre
+def halve_first_row(mpc, model):
+    model.w[0] = model.w[0] * 0.5
+
+
+@debug
+@sequre
+def debug_object_field(mpc, x):
+    c = x * 1.0
+    model = Model(c)
+    d = c + 0.0
+    halve_first_row(mpc, model)   # changes c through the object (unchecked: no variable of this function is changed)
+    z = c + 0.0
+    w = model.w                   # a value read from an object enters
+    v = w + 0.0
+    return z + v
+
+
+@sequre
+def with_barrier(mpc, x):
+    mpc.comms.sync_parties()
+    return x + 1.0
+
+
+@debug
+@sequre
+def debug_barrier(mpc, x):
+    y = with_barrier(mpc, x)
+    return y * 2.0
+
+
+@debug
+@sequre
+def debug_with_block(mpc, x):
+    with mpc.randomness.global_stream():
+        a = wrong_on_shares(mpc, x)
+    b = a + 1.0
+    return b
+
+
+def _mark(mpc):
+    # What the checks counted so far
+    d = mpc.debugger
+    return [d.checks, d.mismatches, d.unchecked, d.inputs]
+
+
+def _since(mpc, mark: List[int]) -> List[int]:
+    d = mpc.debugger
+    return [d.checks - mark[0], d.mismatches - mark[1], d.unchecked - mark[2], d.inputs - mark[3]]
+
+
+def _expect(mpc, name: str, mark: List[int], expected: List[int]):
+    # [checks, mismatches, unchecked, inputs] since mark, at a compute party; the trusted dealer runs none
+    assert_eq(f'CP{mpc.pid}:\tDebugger: {name}', _since(mpc, mark), expected if mpc.pid else [0, 0, 0, 0])
+
+
+def _verdicts(mpc, text: str) -> List[int]:
+    # [ok, mismatches, unchecked] over the statements whose label contains text
+    ok, off, unchecked = 0, 0, 0
+    for site in mpc.debugger.find(text):
+        ok += site.ok
+        off += site.mismatches
+        unchecked += site.unchecked
+    return [ok, off, unchecked]
+
+
+def _note(mpc, text: str) -> str:
+    # The first mismatch among the statements whose label contains text
+    for site in mpc.debugger.find(text):
+        if site.note:
+            return site.note
+    return ""
+
+
+def _reason(mpc, text: str) -> str:
+    # Why the first unchecked statement whose label contains text was not checked
+    for site in mpc.debugger.find(text):
+        if site.reason:
+            return site.reason
+    return ""
+
+
+def test_debugger_sharetensor(mpc, modulus):
+    alg_struct = "ring" if modulus.popcnt() == 1 else "field"
+    print(f'CP{mpc.pid}:\tTesting the @debug pass on Sharetensors on {alg_struct} ... \n')
+
+    with mpc.randomness.global_stream():
+        raw_x = rand((4, 4), "uniform")
+        raw_y = rand((4, 4), "uniform")
+    x = Sharetensor.enc(mpc, raw_x)
+    y = Sharetensor.enc(mpc, raw_y)
+    debugger = mpc.debugger
+    cp = mpc.pid != 0
+    assert_eq(f'CP{mpc.pid}:\tDebugger: the checks are on, in step mode', (debugger.enabled(), debugger.mode), (True, DEBUG_STEP))
+
+    # Every statement checked: arithmetic, a product, an update in place, a returned expression
+    mark = _mark(mpc)
+    result = debug_basics(mpc, x, y)
+    _expect(mpc, 'every statement of a function is checked', mark, [5, 0, 0, 2])
+    assert_eq(f'CP{mpc.pid}:\tDebugger: no saved protocol state is open after a function under @debug', debugger.pending(), 0)
+    if cp:
+        a = raw_x * raw_y
+        b = a @ a.T
+        b[0] += raw_y[0]
+        assert_eq_approx(f'CP{mpc.pid}:\tDebugger: the function computes what it computed before', result.reveal(mpc), b + 1.5 - a, error=1e-6)
+        assert_eq(f'CP{mpc.pid}:\tDebugger: an update in place is its own check', _verdicts(mpc, "debug_basics: b[...] ="), [1, 0, 0])
+        assert_eq(f'CP{mpc.pid}:\tDebugger: a returned expression is checked', _verdicts(mpc, "debug_basics: return"), [1, 0, 0])
+        assert_eq(f'CP{mpc.pid}:\tDebugger: the errors are those of fixed point', debugger.find("debug_basics: b")[0].max_error < 1e-6, True)
+
+    # A planted bug, step mode: reported at its statement and nowhere else
+    mark = _mark(mpc)
+    debug_planted_bug(mpc, x)
+    _expect(mpc, 'step mode counts one mismatch for one bug', mark, [4, 1, 0, 1])
+    if cp:
+        assert_eq(f'CP{mpc.pid}:\tDebugger: step mode names the wrong statement', _verdicts(mpc, "debug_planted_bug: wrong"), [0, 1, 0])
+        assert_eq(f'CP{mpc.pid}:\tDebugger: step mode clears the statements after it', (_verdicts(mpc, "debug_planted_bug: after"), _verdicts(mpc, "debug_planted_bug: last")), ([1, 0, 0], [1, 0, 0]))
+        assert_eq(f'CP{mpc.pid}:\tDebugger: the mismatch is the planted quarter', abs(debugger.find("debug_planted_bug: wrong")[0].max_error - 0.25) < 1e-6, True)
+        assert_eq(f'CP{mpc.pid}:\tDebugger: the report names the worst value', "secure" in _note(mpc, "debug_planted_bug: wrong") and "plaintext" in _note(mpc, "debug_planted_bug: wrong"), True)
+
+    # The same bug, drift mode: every statement after it is off too
+    debugger.set_mode(DEBUG_DRIFT)
+    mark = _mark(mpc)
+    debug_planted_bug(mpc, x)
+    debugger.set_mode(DEBUG_STEP)
+    _expect(mpc, 'drift mode carries the bug to the end', mark, [4, 3, 0, 1])
+
+    # Off: no check runs
+    debugger.set_mode(DEBUG_OFF)
+    mark = _mark(mpc)
+    off_result = debug_basics(mpc, x, y)
+    debugger.set_mode(DEBUG_STEP)
+    _expect(mpc, 'no check runs when the mode is off', mark, [0, 0, 0, 0])
+    if cp:
+        assert_eq_approx(f'CP{mpc.pid}:\tDebugger: the function computes the same with the checks off', off_result.reveal(mpc), result.reveal(mpc), error=1e-6)
+
+    # Strict: the first mismatch raises (at the function's last statement here, so that the parties stay in step)
+    debugger.strict = True
+    stopped = False
+    try:
+        debug_bug_at_the_end(mpc, x)
+    except AssertionError:
+        stopped = True
+    debugger.strict = False
+    assert_eq(f'CP{mpc.pid}:\tDebugger: strict mode raises at a mismatch', stopped, cp)
+    assert_eq(f'CP{mpc.pid}:\tDebugger: ... and leaves no saved protocol state open', debugger.pending(), 0)
+
+    # Statements without a plaintext version: reported, with the reason, and the statements after them still checked
+    mark = _mark(mpc)
+    debug_without_twins(mpc, x)
+    _expect(mpc, 'statements without a plaintext version are counted apart', mark, [3, 0, 3, 1])
+    if cp:
+        assert_eq(f'CP{mpc.pid}:\tDebugger: a plaintext version that does not compile is reported', "secure_only has no plaintext version" in _reason(mpc, "debug_without_twins: a"), True)
+        assert_eq(f'CP{mpc.pid}:\tDebugger: ... also when it fails inside a callee', "secure_only_inside()" in _reason(mpc, "debug_without_twins: a"), True)
+        assert_eq(f'CP{mpc.pid}:\tDebugger: a plaintext version that raises is reported', "NoPlaintextBranch: not this time" in _reason(mpc, "debug_without_twins: e"), True)
+        assert_eq(f'CP{mpc.pid}:\tDebugger: the statements in between are checked', (_verdicts(mpc, "debug_without_twins: b"), _verdicts(mpc, "debug_without_twins: d"), _verdicts(mpc, "debug_without_twins: f")), ([1, 0, 0], [1, 0, 0], [1, 0, 0]))
+
+    # Calls: defaults, keywords and type arguments resolve for the plaintext types as they would in the source
+    mark = _mark(mpc)
+    debug_calls(mpc, x)
+    _expect(mpc, 'methods and functions with defaults, keywords and type arguments', mark, [6, 0, 0, 1])
+
+    # A library function is one step; functions under @debug nest
+    mark = _mark(mpc)
+    debug_library(mpc, x)
+    _expect(mpc, 'a call into the library is one step', mark, [3, 0, 0, 1])
+    mark = _mark(mpc)
+    debug_outer(mpc, x)
+    _expect(mpc, 'a @debug function called by another', mark, [17, 0, 0, 3])
+
+    # Tuples, lists, loops over lists, updates through a list
+    mark = _mark(mpc)
+    debug_containers(mpc, x, 2)
+    _expect(mpc, 'tuples and lists of secure values', mark, [10, 0, 0, 1])
+    if cp:
+        assert_eq(f'CP{mpc.pid}:\tDebugger: an unpacked tuple is named by its variables', _verdicts(mpc, "debug_containers: p, q"), [1, 0, 0])
+        assert_eq(f'CP{mpc.pid}:\tDebugger: a statement in a loop is one line of the report', debugger.find("debug_containers: acc +=")[0].visits, 2)
+
+    # What surrounds the secure statements: effects, values from outside, values with no twin
+    KEPT.append(x)
+    TICKS[0] = 0
+    mark = _mark(mpc)
+    debug_surroundings(mpc, x, raw_x)
+    _expect(mpc, 'effects, globals and values without a twin', mark, [9, 0, 2, 3])
+    assert_eq(f'CP{mpc.pid}:\tDebugger: a public call with an effect runs once', TICKS[0], 1)
+    if cp:
+        assert_eq(f'CP{mpc.pid}:\tDebugger: a call that changes its argument is checked', _verdicts(mpc, "debug_surroundings: a (after bump())"), [1, 0, 0])
+        assert_eq(f'CP{mpc.pid}:\tDebugger: a value of a class with secure fields is not followed', "keeps no plaintext copy" in _reason(mpc, "debug_surroundings: c"), True)
+        assert_eq(f'CP{mpc.pid}:\tDebugger: a comprehension is not followed', "comprehension" in _reason(mpc, "debug_surroundings: halves"), True)
+
+    # Public randomness inside a callee: its plaintext version draws the same values, and the streams end where a
+    # run without checks leaves them, at every party
+    mpc.randomness.reset_global_seed()
+    plain_result = plain_randomized(mpc, x)
+    plain_digest = mpc.randomness.stream_digest(-1)
+    mpc.randomness.reset_global_seed()
+    mark = _mark(mpc)
+    debug_result = debug_randomized(mpc, x)
+    debug_digest = mpc.randomness.stream_digest(-1)
+    _expect(mpc, 'a callee that draws public randomness is checked', mark, [2, 0, 0, 1])
+    assert_eq(f'CP{mpc.pid}:\tDebugger: the checks leave the global stream where the run left it', debug_digest, plain_digest)
+    if cp:
+        assert_eq_approx(f'CP{mpc.pid}:\tDebugger: the function computes the same with public randomness', debug_result.reveal(mpc), plain_result.reveal(mpc), error=1e-6)
+
+    # The checks leave no trace in the statistics
+    before = mpc.stats.copy()
+    plain_arithmetic(mpc, x, y)
+    plain_sent = mpc.stats.bytes_sent - before.bytes_sent
+    plain_rounds = mpc.stats.rounds - before.rounds
+    before = mpc.stats.copy()
+    debug_arithmetic(mpc, x, y)
+    assert_eq(f'CP{mpc.pid}:\tDebugger: the statistics count the function, not its checks', (mpc.stats.bytes_sent - before.bytes_sent, mpc.stats.rounds - before.rounds), (plain_sent, plain_rounds))
+
+    # A sign test on a secure zero, and a matrix that shrinks to nothing
+    mark = _mark(mpc)
+    debug_zeros(mpc, x)
+    _expect(mpc, 'a zero is compared as a zero', mark, [3, 0, 0, 1])
+    mark = _mark(mpc)
+    debug_shrinking(mpc, x)
+    _expect(mpc, 'a secure value without elements is checked', mark, [5, 0, 0, 1])
+
+    # Secure values that share storage: an update through a row or through another name reaches the tensor, and the
+    # plaintext copies follow (in step mode they are read again from the secure run)
+    mark = _mark(mpc)
+    aliased = debug_aliases(mpc, x)
+    _expect(mpc, 'updates through a row and through another name', mark, [5, 0, 0, 1])
+    if cp:
+        expected = raw_x * 2.0
+        expected[0][1] *= 2.0
+        expected[1] += 1.0
+        assert_eq_approx(f'CP{mpc.pid}:\tDebugger: the aliased updates reach the tensor', aliased.reveal(mpc), expected, error=1e-6)
+
+    # Updates in place of a value that is a number in the plaintext run
+    mark = _mark(mpc)
+    debug_scalar_updates(mpc, x)
+    _expect(mpc, 'updates in place of a one-element tensor', mark, [8, 0, 0, 1])
+    if cp:
+        assert_eq(f'CP{mpc.pid}:\tDebugger: x += y on a one-element tensor is checked as written', _verdicts(mpc, "debug_scalar_updates: acc +="), [3, 0, 0])
+
+    # A public object that a callee changes: its plaintext version gets a copy, so the object changes once; an
+    # object that cannot be copied leaves the statement unchecked
+    schedule, counter = Schedule(), Counter()
+    mark = _mark(mpc)
+    debug_public_objects(mpc, x, schedule, counter)
+    _expect(mpc, 'public objects given to a callee', mark, [2, 0, 1, 1])
+    assert_eq(f'CP{mpc.pid}:\tDebugger: a callee changes a public object once, at every party', (schedule.t, counter.t), (1, 1))
+    if cp:
+        assert_eq(f'CP{mpc.pid}:\tDebugger: an object that cannot be copied is named in the report', "__deepcopy__" in _reason(mpc, "debug_public_objects: w"), True)
+
+    # A public array that a callee changes is changed once; public draws in a statement and inside its callees are the
+    # same for the plaintext version; a value computed where it is put into a list is checked there
+    weights = array([1.0, 2.0])
+    mark = _mark(mpc)
+    debug_handed_over(mpc, x, weights, {"scale": 0.5})
+    _expect(mpc, 'public arrays, draws and list items in a statement', mark, [9, 0, 0, 1])
+    assert_eq(f'CP{mpc.pid}:\tDebugger: a callee changes a public array once, at every party', float(weights[0]), 2.0)
+    if cp:
+        assert_eq(f'CP{mpc.pid}:\tDebugger: a value appended to a list is checked where it is computed', _verdicts(mpc, "debug_handed_over: xs.append()"), [2, 0, 0])
+
+    # The statement is evaluated in the order it is written, with the checks on
+    mark = _mark(mpc)
+    debug_order(mpc, x)
+    _expect(mpc, 'a public call after a secure one in a statement', mark, [1, 0, 0, 1])
+    assert_eq(f'CP{mpc.pid}:\tDebugger: the order of evaluation is the statement\'s', (ORDER[0], ORDER[1]), ("step", "scale"))
+    # (The callee's plaintext version changes the global list once more, at the compute parties only: the documented
+    # limit on callees that change public state they are not given)
+    assert_eq(f'CP{mpc.pid}:\tDebugger: a callee that changes a global changes it again at the compute parties', ORDER, ["step", "scale", "step"] if mpc.pid else ["step", "scale"])
+
+    # The mode is read where a function starts: switching it inside takes effect at the next call
+    mark = _mark(mpc)
+    debug_switching(mpc, x)
+    _expect(mpc, 'a function entered with the checks on keeps them', mark, [3, 0, 0, 1])
+    debugger.set_mode(DEBUG_OFF)
+    mark = _mark(mpc)
+    debug_switched_on_inside(mpc, x)
+    _expect(mpc, 'a function entered with the checks off runs without them', mark, [0, 0, 0, 0])
+    assert_eq(f'CP{mpc.pid}:\tDebugger: the switch inside the function is kept', debugger.mode, DEBUG_STEP)
+
+    # A plaintext version that uses the network is stopped (the trusted dealer runs none, so it would wait forever)
+    mark = _mark(mpc)
+    debug_communicating(mpc, x)
+    _expect(mpc, 'a plaintext version that uses the network', mark, [1, 0, 1, 1])
+    if cp:
+        assert_eq(f'CP{mpc.pid}:\tDebugger: ... is reported as such', "PlaintextVersionCommunicates" in _reason(mpc, "debug_communicating: y"), True)
+    assert_eq(f'CP{mpc.pid}:\tDebugger: ... and leaves no saved protocol state open', debugger.pending(), 0)
+
+    # As many values in another shape: a mismatch, at its statement and nowhere else
+    mark = _mark(mpc)
+    debug_shapes(mpc, x)
+    _expect(mpc, 'a row where the plaintext run has a column', mark, [4, 1, 0, 1])
+    if cp:
+        assert_eq(f'CP{mpc.pid}:\tDebugger: the shapes are in the report', "shapes differ" in _note(mpc, "debug_shapes: r"), True)
+
+    # A public tensor, integers below zero, a public number beside a secure value, a tuple's wrong member
+    mark = _mark(mpc)
+    debug_public_tensor(mpc, x)
+    _expect(mpc, 'a public tensor is compared as each party holds it', mark, [2, 0, 0, 1])
+    mark = _mark(mpc)
+    debug_integers(mpc, Sharetensor.enc(mpc, [1, 2, 3, 9]))
+    _expect(mpc, 'integer shares below zero are compared as numbers', mark, [2, 0, 0, 1])
+    mark = _mark(mpc)
+    debug_beside(mpc, x)
+    _expect(mpc, 'a public number beside a secure value', mark, [2, 0, 0, 1])
+    mark = _mark(mpc)
+    debug_tuples(mpc, x)
+    _expect(mpc, 'a tuple with one wrong member', mark, [2, 1, 0, 1])
+    if cp:
+        assert_eq(f'CP{mpc.pid}:\tDebugger: the report names the member', "item 1" in _note(mpc, "debug_tuples: p, q"), True)
+
+    # A loop that runs in parallel is not followed, and what it changed is read again afterwards
+    mark = _mark(mpc)
+    moved = debug_parallel(mpc, x)
+    _expect(mpc, 'a parallel loop', mark, [3, 0, 1, 1])
+    if cp:
+        assert_eq_approx(f'CP{mpc.pid}:\tDebugger: the function computes the same around a parallel loop', moved.reveal(mpc), (raw_x[0] + raw_x[1] + raw_x[2]) * 3.0, error=1e-6)
+
+    # The else block of a try, an assignment that a condition skips, loop variables from iterators
+    mark = _mark(mpc)
+    debug_flows(mpc, x, False)
+    _expect(mpc, 'try/else, a skipped assignment, iterators', mark, [13, 0, 0, 7])
+
+    # A variable that two statements give plaintext values of different types: its copy has the type of a reveal
+    mark = _mark(mpc)
+    debug_retyped(mpc, x, True)
+    _expect(mpc, 'a variable retyped in a branch', mark, [3, 0, 0, 1])
+
+    # Secret random draws enter, also as a part of a larger statement
+    mark = _mark(mpc)
+    debug_draws(mpc, x, 0.1)
+    _expect(mpc, 'secret random draws', mark, [3, 0, 0, 3])
+    if cp:
+        assert_eq(f'CP{mpc.pid}:\tDebugger: a draw is an input', debugger.find("debug_draws: w")[0].inputs, 1)
+        assert_eq(f'CP{mpc.pid}:\tDebugger: ... also inside a statement', debugger.find("debug_draws: rand() (a value made in this statement)")[0].inputs, 1)
+
+    # Inside mpc.delayed_truncation() products are not at their scale: not compared; after the block, once truncated,
+    # they are again
+    mark = _mark(mpc)
+    delayed = debug_delayed(mpc, x, y)
+    _expect(mpc, 'a block under delayed truncation and the statements after it', mark, [2, 0, 3, 2])
+    if cp:
+        assert_eq(f'CP{mpc.pid}:\tDebugger: ... reported with the reason', "delayed_truncation" in _reason(mpc, "debug_delayed: a"), True)
+        assert_eq_approx(f'CP{mpc.pid}:\tDebugger: the function computes the same around delayed truncation', delayed.reveal(mpc), (raw_x * raw_y * 2.0 + 1.0) * 2.0, error=1e-6)
+
+    # Variables first assigned in a block: every statement that changes them is followed, and the planted bug is found
+    mark = _mark(mpc)
+    debug_in_blocks(mpc, x, False)
+    _expect(mpc, 'variables first assigned in a branch and a loop', mark, [7, 1, 0, 1])
+    if cp:
+        assert_eq(f'CP{mpc.pid}:\tDebugger: the bug in a callee that changes a variable first assigned in a branch', _verdicts(mpc, "debug_in_blocks: w (after bump_with_a_bug())"), [0, 1, 0])
+
+    # A call on a variable first assigned in a with block, in the block (in a release build constant propagation
+    # replaces Codon's check that the variable holds a value)
+    mark = _mark(mpc)
+    debug_with_call(mpc, x)
+    _expect(mpc, 'a call on a variable first assigned in a with block', mark, [3, 0, 0, 1])
+
+    # A conditional expression that reads a variable not assigned on the path it does not take
+    mark = _mark(mpc)
+    unassigned = debug_unassigned(mpc, x, False)
+    _expect(mpc, 'a variable not assigned on the path taken', mark, [2, 0, 0, 1])
+    if cp:
+        assert_eq_approx(f'CP{mpc.pid}:\tDebugger: ... the function computes the same', unassigned.reveal(mpc), raw_x * 2.0, error=1e-6)
+
+    # A public object called like a function: its plaintext version calls a copy, so the object counts each call once
+    scaler = Scaler()
+    mark = _mark(mpc)
+    called = debug_callable(mpc, x, scaler)
+    _expect(mpc, 'a public callable object', mark, [2, 0, 0, 1])
+    assert_eq(f'CP{mpc.pid}:\tDebugger: a callable object counts each call once, at every party', scaler.calls, 2)
+    if cp:
+        assert_eq_approx(f'CP{mpc.pid}:\tDebugger: ... the function computes the same', called.reveal(mpc), raw_x * 2.0, error=1e-6)
+
+    # A function under @debug called from a loop that runs in parallel runs without its checks
+    mark = _mark(mpc)
+    parallel_sum = sums_in_parallel(mpc, x)
+    _expect(mpc, 'a function under @debug called from a parallel loop', mark, [0, 0, 0, 0])
+    if cp:
+        assert_eq_approx(f'CP{mpc.pid}:\tDebugger: ... computes what it computed before', parallel_sum.reveal(mpc), (raw_x[0] + raw_x[1] + raw_x[2]) * 2.0, error=1e-6)
+
+    # A generator held in a variable changes a secure value between the rounds of the loop over it
+    mark = _mark(mpc)
+    debug_held_generator(mpc, x)
+    _expect(mpc, 'a loop over a generator held in a variable', mark, [4, 0, 0, 1])
+
+    # A finally block reached by an exception, after the statement that raised changed a secure value in place: in the
+    # try body, and in the else block after it
+    mark = _mark(mpc)
+    debug_finally(mpc, x)
+    _expect(mpc, 'a finally block reached by an exception', mark, [5, 0, 0, 1])
+    mark = _mark(mpc)
+    debug_finally_after_else(mpc, x)
+    _expect(mpc, 'a finally block reached by an exception from the else block', mark, [5, 0, 0, 1])
+
+    # A callee with a bare raise whose plaintext version @debug alone realizes
+    mark = _mark(mpc)
+    debug_reraising_callee(mpc, x)
+    _expect(mpc, 'a callee that raises again what it caught', mark, [2, 0, 0, 1])
+
+    # An object of a class of the program's own with a secure field: a callee changes the field, a value read from it
+    # enters
+    mark = _mark(mpc)
+    debug_object_field(mpc, x)
+    _expect(mpc, 'an object with a secure field', mark, [5, 0, 1, 2])
+    if cp:
+        assert_eq(f'CP{mpc.pid}:\tDebugger: a field read from an object is an input', debugger.find("debug_object_field: w")[0].inputs, 1)
+        assert_eq(f'CP{mpc.pid}:\tDebugger: a call that changes a field of an object is reported as unchecked', "it changes model" in _reason(mpc, "debug_object_field: halve_first_row()"), True)
+
+    # A callee with a barrier: its plaintext version may not use it, and the parties stay in step
+    barriers = mpc.comms.sync_count
+    mark = _mark(mpc)
+    debug_barrier(mpc, x)
+    _expect(mpc, 'a callee with a barrier', mark, [1, 0, 1, 1])
+    assert_eq(f'CP{mpc.pid}:\tDebugger: ... counts its barrier once, at every party', mpc.comms.sync_count - barriers, 1)
+    mpc.comms.sync_parties()
+    assert_eq(f'CP{mpc.pid}:\tDebugger: ... and a barrier after the function passes', mpc.comms.sync_count - barriers, 2)
+    if cp:
+        assert_eq(f'CP{mpc.pid}:\tDebugger: ... reported as a plaintext version that communicates', "PlaintextVersionCommunicates" in _reason(mpc, "debug_barrier: y"), True)
+
+    # Drift mode across a with block: the copies go on after the block (they do not start again from the secure run)
+    debugger.set_mode(DEBUG_DRIFT)
+    mark = _mark(mpc)
+    debug_with_block(mpc, x)
+    debugger.set_mode(DEBUG_STEP)
+    _expect(mpc, 'drift mode carries a bug out of a with block', mark, [2, 2, 0, 1])
+
+    # The records
+    if cp:
+        assert_eq(f'CP{mpc.pid}:\tDebugger: a statement is found by its label', len(debugger.find("debug_basics: a")) > 0, True)
+    debugger.report()
+
+
+def test_debugger_mhe(mpc):
+    print(f'CP{mpc.pid}:\tTesting the @debug pass on encrypted types ... \n')
+    cp = mpc.pid != 0
+    rows_per_party, cols = 2, 4
+    rows = (mpc.comms.number_of_parties - 1) * rows_per_party
+    with mpc.randomness.global_stream():
+        raw_a = rand((rows, cols), "uniform")
+        raw_b = rand((rows, cols), "uniform")
+    expected = ((raw_a + raw_b) * raw_a) @ raw_b.T - (raw_a + raw_b) @ (raw_a + raw_b).T
+
+    # Ciphertensors
+    mark = _mark(mpc)
+    result = debug_encrypted(mpc, Ciphertensor[Ciphertext].enc(mpc, raw_a), Ciphertensor[Ciphertext].enc(mpc, raw_b))
+    _expect(mpc, 'Ciphertensor statements are checked', mark, [4, 0, 0, 2])
+    if cp:
+        assert_eq_approx(f'CP{mpc.pid}:\tDebugger: the Ciphertensor function computes what it computed before', result.reveal(mpc), expected, error=1e-3)
+
+    # MPUs over each party's partition
+    start = max(mpc.pid - 1, 0) * rows_per_party
+    local_a = raw_a[start:start + rows_per_party] if cp else raw_a[:rows_per_party] * 0.0
+    local_b = raw_b[start:start + rows_per_party] if cp else raw_b[:rows_per_party] * 0.0
+    mark = _mark(mpc)
+    result_mpu = debug_encrypted(mpc, MPU(mpc, local_a, "partition"), MPU(mpc, local_b, "partition"))
+    _expect(mpc, 'MPU statements are checked', mark, [4, 0, 0, 2])
+    if cp:
+        assert_eq_approx(f'CP{mpc.pid}:\tDebugger: the MPU function computes what it computed before', result_mpu.reveal(mpc), expected, error=1e-3)
+
+    # A scalar of an encrypted vector, a float in the plaintext run. The vector is split evenly over the compute
+    # parties, as a column (the layout whose elements an MPU can address).
+    raw_vector = raw_a.flatten()
+    part = len(raw_vector) // (mpc.comms.number_of_parties - 1)
+    local_vector = raw_vector[(mpc.pid - 1) * part:mpc.pid * part] if cp else raw_vector[:part] * 0.0
+    vector = MPU[Tuple[int], float](mpc, Ciphertensor[Ciphertext].enc(mpc, local_vector).T, "partition").T
+    mark = _mark(mpc)
+    debug_plaintext_types(mpc, vector)
+    _expect(mpc, 'a plaintext copy has the type of the plaintext run', mark, [4, 0, 0, 1])
+
+    # MPPs and MPAs on their own
+    share_a = raw_a / float(mpc.comms.number_of_parties - 1) if cp else raw_a * 0.0
+    share_b = raw_b / float(mpc.comms.number_of_parties - 1) if cp else raw_b * 0.0
+    mark = _mark(mpc)
+    result_mpp = debug_encrypted(mpc, MPP(mpc, local_a), MPP(mpc, local_b))
+    _expect(mpc, 'MPP statements are checked', mark, [4, 0, 0, 2])
+    mark = _mark(mpc)
+    result_mpa = debug_encrypted(mpc, MPA(mpc, share_a), MPA(mpc, share_b))
+    _expect(mpc, 'MPA statements are checked', mark, [4, 0, 0, 2])
+    if cp:
+        assert_eq_approx(f'CP{mpc.pid}:\tDebugger: the MPP function computes what it computed before', result_mpp.reveal(), expected, error=1e-3)
+        assert_eq_approx(f'CP{mpc.pid}:\tDebugger: the MPA function computes what it computed before', result_mpa.reveal(), expected, error=1e-3)
+
+    # An additive MPU whose rows are sliced away until none is left
+    mark = _mark(mpc)
+    debug_emptying(mpc, MPU(mpc, share_a, "additive"), rows // 2)
+    _expect(mpc, 'an encrypted value without elements', mark, [3, 0, 0, 1])
+
+    # A Ciphertensor that holds a vector: a statement that indexes it is not compared
+    mark = _mark(mpc)
+    debug_cipher_vector(mpc, Ciphertensor[Ciphertext].enc(mpc, raw_a[0]), Ciphertensor[Ciphertext].enc(mpc, raw_b[0]))
+    _expect(mpc, 'a Ciphertensor vector', mark, [2, 0, 1, 2])
+    if cp:
+        assert_eq(f'CP{mpc.pid}:\tDebugger: ... is reported with the reason', "1 x n" in _reason(mpc, "debug_cipher_vector: e"), True)
+
+    # A row of a Ciphertensor matrix, a vector in the plaintext run
+    mark = _mark(mpc)
+    rows_result = debug_cipher_rows(mpc, Ciphertensor[Ciphertext].enc(mpc, raw_a))
+    _expect(mpc, 'a row of a Ciphertensor matrix', mark, [3, 0, 0, 1])
+    if cp:
+        assert_eq_approx(f'CP{mpc.pid}:\tDebugger: ... the function computes the same', rows_result.reveal(mpc)[0], raw_a[0] * 2.0 + 1.0, error=1e-3)
+
+    # The planted bug on an MPU: one mismatch in step mode, every statement after it in drift mode
+    mark = _mark(mpc)
+    debug_planted_bug(mpc, MPU(mpc, local_a, "partition"))
+    _expect(mpc, 'step mode finds the bug on an MPU', mark, [4, 1, 0, 1])
+    mpc.debugger.set_mode(DEBUG_DRIFT)
+    mark = _mark(mpc)
+    debug_planted_bug(mpc, MPU(mpc, local_a, "partition"))
+    mpc.debugger.set_mode(DEBUG_STEP)
+    _expect(mpc, 'drift mode carries the bug on an MPU to the end', mark, [4, 3, 0, 1])
+
+    # An MPA that the last compute party holds no share of, given to a function under @debug
+    cps = mpc.comms.number_of_parties - 1
+    lacking = MPA(mpc, share_a) if 0 < mpc.pid < cps else MPA[Tuple[int, int], float](mpc) if cp else MPA(mpc, zeros((rows, cols)))
+    mark = _mark(mpc)
+    debug_beside_mpa(mpc, lacking, Sharetensor.enc(mpc, raw_a))
+    _expect(mpc, 'an MPA that a compute party holds no share of', mark, [1, 0, 0, 2])
+    revealed = lacking.reveal()
+    if cp:
+        assert_eq_approx(f'CP{mpc.pid}:\tDebugger: ... and the MPA still reveals', revealed, share_a * float(cps - 1), error=1e-6)
+
+
+def test_debugger_records(mpc):
+    # A comparison counts what is out of tolerance, and a difference that is not a number is out of it
+    comparison = DebugComparison()
+    comparison.add(1.0, 1.0 + 1e-9, 1e-6)
+    comparison.add(2.0, 2.5, 1e-6)
+    comparison.add(float("nan"), 0.0, 1e-6)
+    comparison.add(float("inf"), 0.0, 1e-6)
+    assert_eq(f'CP{mpc.pid}:\tDebugger: a comparison counts the values out of tolerance', (comparison.values, comparison.off, comparison.ok()), (4, 3, False))
+    assert_eq(f'CP{mpc.pid}:\tDebugger: ... and keeps the largest difference', comparison.max_error, float("inf"))
+    exact = DebugComparison()
+    exact.add(3.0, 3.0, 0.0)
+    exact.add(3.0, 3.0 + 1e-12, 0.0)
+    assert_eq(f'CP{mpc.pid}:\tDebugger: a tolerance of zero takes equal values only', (exact.off, exact.ok()), (1, False))
+
+    # reset() forgets the records and keeps the switches
+    debugger = mpc.debugger
+    mode = debugger.mode
+    debugger.reset()
+    assert_eq(f'CP{mpc.pid}:\tDebugger: reset forgets the records', (debugger.checks, debugger.mismatches, debugger.unchecked, debugger.inputs, len(debugger.sites)), (0, 0, 0, 0, 0))
+    assert_eq(f'CP{mpc.pid}:\tDebugger: ... and keeps the mode', debugger.mode, mode)
+
+    # The names of the modes (also those of SEQURE_DEBUG), and a name that is none
+    modes = List[str]()
+    for name in ["step", "Drift", "OFF", "on", "1", "true", "yes", "off", "0", "false", "no"]:
+        debugger.set_mode(name)
+        modes.append(debugger.mode)
+    assert_eq(f'CP{mpc.pid}:\tDebugger: set_mode takes the modes and their other names', modes, [DEBUG_STEP, DEBUG_DRIFT, DEBUG_OFF, DEBUG_STEP, DEBUG_STEP, DEBUG_STEP, DEBUG_STEP, DEBUG_OFF, DEBUG_OFF, DEBUG_OFF, DEBUG_OFF])
+    refused = False
+    try:
+        debugger.set_mode("sometimes")
+    except ValueError:
+        refused = True
+    assert_eq(f'CP{mpc.pid}:\tDebugger: ... and refuses any other, keeping the mode', (refused, debugger.mode), (True, DEBUG_OFF))
+    debugger.set_mode(mode)
+
+
+def test_debugger(mpc, modulus):
+    assert_eq(f'CP{mpc.pid}:\tDebugger: the compiler pass instrumented this program (else: rebuild the plugin from ir/)', instrumented(), True)
+
+    # The tests set the switches themselves: the caller's environment may hold other values (SEQURE_DEBUG=drift)
+    debugger = mpc.debugger
+    switches = (debugger.mode, debugger.tolerance, debugger.he_tolerance, debugger.verbose, debugger.strict)
+    debugger.set_mode(DEBUG_STEP)
+    debugger.tolerance = 2.0 ** -float(MPC_NBIT_F // 2)
+    debugger.he_tolerance = 1e-3
+    debugger.verbose = False
+    debugger.strict = False
+
+    records = _mark(mpc)
+    test_debugger_sharetensor(mpc, modulus)
+    test_debugger_mhe(mpc)
+    if mpc.pid:
+        assert_eq(f'CP{mpc.pid}:\tDebugger: the tests found the bugs they planted and no other', mpc.debugger.mismatches - records[1], 14)
+    test_debugger_records(mpc)
+
+    debugger.mode, debugger.tolerance, debugger.he_tolerance, debugger.verbose, debugger.strict = switches
+    print(f'CP{mpc.pid}:\tDebugger tests passed.\n')

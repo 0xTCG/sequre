@@ -76,6 +76,7 @@ The [examples/](examples/) directory contains self-contained programs that demon
 | One algorithm, many types | `examples/one_algorithm_many_types.codon` | End-to-end | Same pairwise `l2` on `ndarray`, `Sharetensor`, and `MPU` |
 | Loading private data | `examples/collective_load.codon` | Deployment | Real-world data loading with `MPU.collective_load` (MHE) and `Sharetensor.collective_load` (MPC) |
 | Nonlinear functions | `examples/nonlinear_functions.codon` | Intro | sigmoid, sin, log and softmax by Decor and by Chebyshev interpolation on `ndarray`, `Sharetensor` and `MPU` |
+| Debugging | `examples/debugging.codon` | Intro | `@debug` finds the statement where a secure run and its plaintext run part ways (a planted bug, on `Sharetensor` and `MPU`) |
 
 > **Note:** The examples above use **synthetic data shared from a trusted dealer** for quick experimentation and testing. In real-world deployments, each party holds its own private data on disk and loads it into the secure computation via `collective_load`. See [`examples/collective_load.codon`](examples/collective_load.codon) for a complete working example and the [Loading Private Data](https://0xTCG.github.io/sequre/tutorials/loading-private-data/) tutorial for the full guide.
 
@@ -90,6 +91,7 @@ sequre -release examples/linear_regression.codon --local
 sequre -release examples/one_algorithm_many_types.codon --local
 sequre -release examples/collective_load.codon --local
 sequre -release examples/nonlinear_functions.codon --local
+sequre examples/debugging.codon --local
 ```
 
 ### Dispatching a Sequre program (`@main`)
