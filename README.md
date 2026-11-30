@@ -65,10 +65,6 @@ This installs to `~/.sequre` and offers to add it to your `PATH`. See
 [Installation](https://0xTCG.github.io/sequre/getting-started/installation/) for the options, and
 [Build from source](https://0xTCG.github.io/sequre/developers/build-from-source/) if you need it.
 
-> **Note:** The installer installs the latest release, and this README describes the development version. What is
-> new since the last release, and so needs a build from source until the next one, is listed in the
-> [release notes](https://0xTCG.github.io/sequre/developers/release-notes/).
-
 Run the program above, which is `examples/first_program.codon`:
 
 ```bash
