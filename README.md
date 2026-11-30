@@ -150,7 +150,8 @@ random stream that all parties share. In a real deployment each party loads data
 ## Citations
 
 - **Decor** (IEEE S&P 2026):  
-  Smajlović H, et al.  
+  Smajlović H, Sheng K, Antonopoulos T, Piskac R, Cho H.  
+  [Decor: Delegated Computation on Randomness for Secure Evaluation of Nonlinear Functions.](https://www.computer.org/csdl/proceedings-article/sp/2026/606500d301/2hBEtaZLbXO)  
   *IEEE Symposium on Security and Privacy*, 2026.
 
 - **Shechi** (USENIX Security 2025):  

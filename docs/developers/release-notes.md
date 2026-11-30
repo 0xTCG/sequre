@@ -2,10 +2,9 @@
 
 What changed in each release, newest first. Small fixes are not listed.
 
-## Unreleased
+## 0.1.7
 
-These changes follow 0.1.6 and ship with the next release. Until then the installer installs 0.1.6; to use them,
-[build from source](build-from-source.md).
+Released 2026-11-30.
 
 ### New
 
@@ -33,6 +32,16 @@ These changes follow 0.1.6 and ship with the next release. Until then the instal
 - **Single-key CKKS bootstrapping** in Lattiseq (`bootstrapping.codon`).
 - **New examples:** `first_program`, `fixed_point`, `nonlinear_functions`, `debugging`.
 - **Restructured documentation**, with a guided path from a first program to a distributed run.
+
+### Security fixes
+
+- **Shares and masks cover the whole modulus.** They were drawn from a range one bit short of it.
+- **Private random streams stay private.** After a protocol ran inside the shared stream, a party's private stream
+  could become a copy of it, which made the dealer's later masks computable by the compute parties.
+- **Collective decryption adds noise to every share**, so that a share no longer gives away its party's key share
+  (`SEQURE_SIGMA_SMUDGE`).
+- **A failed TLS handshake or send stops the run** instead of counting as success.
+- **Lattiseq no longer produces a public key for an all-zero secret.**
 
 ### Upgrading from 0.1.6
 
