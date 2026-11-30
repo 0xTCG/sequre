@@ -2,7 +2,7 @@
 
 _Defined in `stdlib/sequre/types/sharetensor.codon`_
 
-`Sharetensor[TP]` is the fundamental secure data type in Sequre's additive secret sharing layer. It represents a value (scalar, vector, or matrix) that has been split into additive shares distributed across computing parties.
+`Sharetensor[TP]` is the fundamental secure data type in Sequre's additive secret sharing layer. It represents a value (scalar, vector, or matrix) that has been split into additive shares, one per compute party.
 
 ## Type parameter
 
@@ -28,7 +28,7 @@ _Defined in `stdlib/sequre/types/sharetensor.codon`_
 
 ### `Sharetensor.enc(mpc, value, ...)`
 
-Secret-share a plaintext value. The trusted dealer (party 0) distributes shares to all parties. Overloads accept an optional `source_pid` and `modulus`.
+Secret-share a plaintext value. Without a source, the trusted dealer's copy of the value is shared. With `source_pid` and `modulus`, that party's value is shared, and the other parties' arguments only give its shape.
 
 ```python
 from sequre import Sharetensor as Stensor
@@ -41,8 +41,8 @@ v = Stensor.enc(mpc, [1, 2, 3]) # Share a vector
 
 | Method | Description |
 |---|---|
-| `Sharetensor.enc(mpc, data)` | Secret-share plaintext data from the dealer |
-| `Sharetensor.enc(mpc, data, source_pid, modulus)` | Secret-share from a specific party under a given modulus |
+| `Sharetensor.enc(mpc, data)` | Secret-share the dealer's `data` |
+| `Sharetensor.enc(mpc, data, source_pid, modulus)` | Secret-share party `source_pid`'s `data` under a given modulus |
 | `Sharetensor.zeros(size, modulus)` | Zero-filled vector |
 | `Sharetensor.zeros(rows, cols, modulus)` | Zero-filled matrix |
 | `Sharetensor.zeros(shape, modulus)` | Zero-filled tensor from a shape tuple |

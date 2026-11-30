@@ -2,62 +2,15 @@
 
 _Defined in `stdlib/sequre/stdlib/`_
 
-Sequre provides a standard library of secure functions that operate on `Sharetensor`, `Ciphertensor`, and multiparty types (`MPU`, `MPP`, `MPA`). These functions are building blocks for secure applications.
+Sequre's standard library of secure functions. They work on `Sharetensor`, on Shechi's types and, for checking, on
+plaintext arrays.
 
 ---
 
 ## Nonlinear functions
 
-_Defined in `stdlib/sequre/stdlib/nonlinear.codon`_
-
-One API for nonlinear functions over plaintext and every secure type. The guide
-[Nonlinear Functions](../user-guide/nonlinear-functions.md) explains the methods, intervals, precision and cost.
-
-| Function | Signature | Default method |
-|---|---|---|
-| `exp`, `sinh`, `cosh` | `f(mpc, x, method="decor", interval=(0, 0), degree=0, clip=False, tolerance=DECOR_TOLERANCE)` | Decor on its default interval |
-| `sigmoid`, `tanh` | the same, `method="auto"` | on Decor's default interval: Decor on ring shares, a Chebyshev interpolant within Decor's error bound (at least $2^{-44}$) on field shares |
-| `sin`, `cos`, `tan`, `cot` | the same | Decor, any input (radians) |
-| `inv` | the same | Decor's division (any sign; $2^{-(F-12)} \le \lvert x \rvert \le 2^{K-F-2}$) |
-| `log`, `erf` | the same, `method="chebyshev"` | Chebyshev, degree 20 |
-| `softmax` | `softmax(mpc, x, method="decor", shift="max", width=16.0, offset=0.0, degree=0)` | each row; Decor's exp |
-| `polynomial` | `polynomial(mpc, x, coeffs, interval, method="decor", clip=False, tolerance=DECOR_TOLERANCE)` | Decor's polynomial decomposition |
-| `approx` | `approx(mpc, x, op, interval, method="chebyshev", degree=0, clip=False)` | Chebyshev (or `"fourier"`) for any plaintext `op` |
-| `default_interval` | `default_interval(func, method="decor")` | the interval used for `interval=(0, 0)` (Taylor has none) |
-| `auto_degree` | `auto_degree(func, interval=(0, 0), tolerance=DECOR_TOLERANCE)` | the Chebyshev degree `"auto"` uses on field shares: the smallest whose truncation (coefficients within double-precision noise count as zero) stays within half of max(Decor's bound, `NONLINEAR_AUTO_FLOOR` $= 2^{-44}$); 35 for sigmoid and 39 for tanh on their default intervals at F = 32, 99 and 107 at F = 64 |
-
-`method` is one of `"decor"`, `"auto"` (sigmoid and tanh), `"chebyshev"`, `"fourier"` and `"taylor"` (a compile-time
-string). Each function checks its parameters at every party before any communication and raises `ValueError` when they
-are not admissible. The checks bound the encodings, not the distance from f: Taylor is accurate only near the
-interval's centre (it takes no default interval) and Fourier rings at the ends of a non-periodic target, so give them
-an interval that suits the target (see the guide's method table).
-
-```python
-from sequre.stdlib.nonlinear import sigmoid, log
-
-p = sigmoid(mpc, scores, clip=True)          # auto, (-10, 10) at F = 32, inputs clipped to it
-l = log(mpc, x)                              # Chebyshev, degree 20 on (0.5, 8): an interpolant is poor near 0
-```
-
-### Decor package
-
-_Defined in `stdlib/sequre/decor/`_
-
-The protocols behind the `"decor"` method, for direct use on fixed-point `Sharetensor`s:
-
-| Function | Description |
-|---|---|
-| `via_decor(mpc, x, func, interval=(0, 0), coeffs=[], clip=False, tolerance=DECOR_TOLERANCE)` | exp, sinh, cosh, sigmoid, tanh or a polynomial (`coeffs`, constant first) on an interval; sin, cos, tan, cot for any input |
-| `via_decor_trig(mpc, x, func)` | sin, cos, tan or cot (radians, any input) |
-| `via_decor_sincos(mpc, x, scale=1.0)`, `via_decor_sinhcosh(mpc, x, interval, tolerance=DECOR_TOLERANCE)` | both functions from one opening (`scale` multiplies the argument inside the protocol) |
-| `decor_div(mpc, x, y, niter=DECOR_DIV_DEFAULT_NITER, sign_check=True)`, `decor_mul_inv(mpc, b, niter=DECOR_DIV_DEFAULT_NITER, sign_check=True)` | Decor's division on the ring (the sign test, the ring normalizer, Goldschmidt iterations, 4 at F = 32 and 5 at F = 64; `sign_check=False` for divisors known to be positive); the field's division on the field. Admissible divisors: $2^{-(F-12)} \le \lvert b \rvert \le 2^{K-F-2}$ |
-| `decor_gt(mpc, x, y)`, `ring_gt(mpc, x, y, bits)` | $[x > y]$ from the sign of $x - y$ over the ring's low `bits` bits: valid while $\lvert x - y \rvert < 2^{\text{bits} - 1}$ raw units (`bits` = K + 1 covers any two fixed-point values). `decor_gt` uses F + 1 bits: only for $\lvert x - y \rvert < 1$ (Decor's internal select); beyond, it is wrong. On the field both are the field comparison (`bits` ignored) |
-| `via_fourier(mpc, x, op, interval, degree, node_count=1000)` | the degree-`degree` Fourier series of a plaintext `op` through Decor's trigonometric decomposition |
-| `via_taylor(mpc, x, func, interval, degree, evaluation="decor", tolerance=DECOR_TOLERANCE)` | the Taylor polynomial around the interval's centre, by Decor's polynomial decomposition (`"naive"`: secure powers, refused before any round when the powers leave the fixed-point range or the estimated error exceeds `tolerance`; it grows like $2^{-F} r^{\text{degree}}$ for half-widths $r > 1$) |
-| `decor_error_bound(func, interval=(0, 0), coeffs=[])`, `trig_error_bound(x)` | the worst-case error the admissibility check uses |
-| `modulo_float(mpc, x, period)` | `x` reduced modulo a public period share by share, up to a multiple of the period below $n_{cp}$ periods: for periodic functions of that period only (ring shares) |
-
-The protocols refuse to run inside `mpc.delayed_truncation()`.
+`sequre.stdlib.nonlinear` (exp, sigmoid, tanh, sin, log, softmax and more) and the Decor package have a page of their
+own: [Nonlinear functions](nonlinear.md).
 
 ---
 
@@ -74,7 +27,7 @@ _Defined in `stdlib/sequre/stdlib/builtin.codon`_
 | `maximum` | `maximum(mpc, x, y)` | Secure element-wise maximum of two tensors |
 | `minimum` | `minimum(mpc, x, y)` | Secure element-wise minimum of two tensors |
 | `clip` | `clip(mpc, x, low, high)` | Clamp values to `[low, high]` range |
-| `argmax` | `argmax(mpc, x)` | Returns `(index, value)` of the maximum element |
+| `argmax` | `argmax(mpc, x)` | The index and value of the largest element. Broken at present: do not use it |
 | `cov_max` | `cov_max(mpc, x)` | Covariance maximum: `maximum(x, x.T)` |
 
 ### Matrix operations
