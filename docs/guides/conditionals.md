@@ -62,20 +62,19 @@ See the [standard library reference](../api/stdlib.md).
 ## Things to keep in mind
 
 **Masks are integers.** A comparison on shares returns integer shares of 1 and 0. Multiplying a fixed-point value by
-a mask works as it is. Adding a mask to a fixed-point value does not: convert the mask first.
+a mask works as it is.
 
 ```python
 @sequre
 def clip_at_one(mpc, x):
     above = x > 1.0
-    return x * (1 - above) + above.to_fp()     # without .to_fp(), the sum fails
+    return x * (1 - above) + above.to_fp()
 ```
 
 `.astype(float)` in the library code above is for plaintext inputs, where a comparison gives booleans. On shares it
 does nothing, and it keeps one function working on every type.
 
-`sign` returns integer shares too, of +1 and -1. An integer share is revealed as an unsigned number, so convert
-before you reveal: `sign(mpc, x).to_fp().reveal(mpc)`.
+`sign` returns integer shares too, of +1 and -1.
 
 **Both sides always run.** A plaintext `if` skips the branch it does not take. Here both are computed, so an
 expensive branch costs its full price whatever the condition.

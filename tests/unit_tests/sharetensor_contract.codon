@@ -1,0 +1,181 @@
+"""The Sharetensor contract as a test (stdlib/sequre/types/sharetensor.codon, the comment above the class): one call
+checks a tensor against its expected plaintext value and flags, at every party."""
+
+import math
+
+from numpy import ndarray
+
+from sequre.constants import mpc_uint, MPC_NBIT_F
+from sequre.types.sharetensor import Sharetensor
+from sequre.utils.testing import assert_eq
+
+
+def _flat_floats(x) -> List[float]:
+    # The values of an ndarray, a (nested) list or a number, as floats in row order
+    out = List[float]()
+    if isinstance(x, ndarray):
+        for v in x.flatten():
+            out.append(float(v))
+    elif isinstance(x, list):
+        for e in x:
+            out.extend(_flat_floats(e))
+    else:
+        out.append(float(x))
+    return out
+
+
+def _flat_raw(x) -> List[mpc_uint]:
+    # The entries of a share (a scalar, a list or a matrix) in row order
+    out = List[mpc_uint]()
+    if isinstance(x, list):
+        for e in x:
+            out.extend(_flat_raw(e))
+    else:
+        out.append(x)
+    return out
+
+
+def _decoded(raw: mpc_uint, modulus: mpc_uint, fp: bool) -> float:
+    # A revealed entry as a number: above modulus / 2 negative (fixed point, and integers on every modulus but the bit
+    # protocols' small ones, below 2^8, which hold counts); fixed point divided by 2^F. Written apart from
+    # Sharetensor.reveal and fp_to_double, which the tests check.
+    negative = (fp or modulus.bitlen() > 8) and raw > (modulus >> mpc_uint(1))
+    magnitude = (modulus - raw) if negative else raw
+    value = magnitude.to_float()
+    if fp:
+        value = value / (2.0 ** float(MPC_NBIT_F))
+    return -value if negative else value
+
+
+def _shape_of(x) -> List[int]:
+    if isinstance(x, list[list]):
+        return [len(x), len(x[0]) if len(x) else 0]
+    elif isinstance(x, list):
+        return [len(x)]
+    else:
+        return List[int]()
+
+
+def _roots_held(st) -> bool:
+    # Whether st holds cached roots (Sharetensor._has_roots, written apart so that the check runs on older trees too)
+    if isinstance(st.share, ByVal):
+        return False
+    else:
+        return len(st.sqrt) > 0 and len(st.sqrt_inv) > 0
+
+
+def _within(values: List[float], expected: List[float], error: float, rel_error: float) -> bool:
+    if len(values) != len(expected):
+        return False
+    for i in range(len(values)):
+        if not (abs(values[i] - expected[i]) <= error + rel_error * abs(expected[i])):
+            return False
+    return True
+
+
+def contract_failures(mpc, st, expected, public: bool, fp: bool, error: float = 1e-6, rel_error: float = 0.0,
+                      roots_error: float = 1e-3) -> List[str]:
+    """
+    What of the Sharetensor contract st breaks, against its expected plaintext value and flags (empty: nothing). Call it
+    at every party, CP0 included, at the same point: it communicates.
+    - value: the compute parties' shares sum to expected (a public tensor: every compute party holds expected);
+    - flags: fp and public as expected, and fp, public, diagonal, whether partitions and roots are held, and the shape
+      the same at every party; diagonal only with zeros off the diagonal;
+    - partitions: none on a public tensor; held, x_r the same at every compute party, x_r (at CP1) + r revealing the
+      shares' value exactly, CP0's r the sum of the compute parties';
+    - roots: none on a public tensor or a scalar; held, their squares and products giving the value and 1;
+    - the parties in step (a barrier that checks the global stream).
+    """
+    failures = List[str]()
+    modulus = st.modulus
+    cp = mpc.pid != 0
+
+    # flags, and what is held, alike at every party
+    facts = [int(st.fp), int(st.public), int(st.diagonal), int(st.is_partitioned()), int(_roots_held(st))]
+    facts.extend(_shape_of(st.share))
+    every = mpc.comms.collect(facts, include_trusted_dealer=True)
+    for other in every:
+        if other != facts:
+            failures.append(f"flags or holdings differ between parties: {every}")
+            break
+    if st.fp != fp:
+        failures.append(f"fp is {st.fp}, expected {fp}")
+    if st.public != public:
+        failures.append(f"public is {st.public}, expected {public}")
+
+    # the value (CP0's share is never read as it: a public tensor's value is held by every compute party)
+    want = _flat_floats(expected)
+    if st.public:
+        shares = mpc.comms.collect([v % modulus for v in _flat_raw(st.share)])
+        for other in shares:
+            if other != shares[0]:
+                failures.append("a public tensor's share differs between compute parties")
+                break
+        raw = _flat_raw(st.share)
+    else:
+        raw = _flat_raw(mpc.comms.reveal(st.share, modulus)) if cp else _flat_raw(st.share)
+    if cp:
+        got = [_decoded(v % modulus, modulus, st.fp) for v in raw]
+        if not _within(got, want, error, rel_error):
+            failures.append(f"value {got} differs from {want} (tolerance {error} + {rel_error} * |expected|)")
+
+    # diagonal: zeros off the diagonal
+    if isinstance(st.share, list[list]):
+        if st.diagonal and cp:
+            full = st.share if st.public else (mpc.comms.reveal(st.share, modulus) if cp else st.share)
+            for i in range(len(full)):
+                for j in range(len(full[i])):
+                    if i != j and full[i][j] % modulus != mpc_uint(0):
+                        failures.append(f"flagged diagonal with a nonzero entry at ({i}, {j})")
+                        break
+    elif st.diagonal:
+        failures.append("a scalar or vector flagged diagonal")
+
+    # Beaver partitions
+    if st.is_partitioned():
+        if st.public:
+            failures.append("a public tensor holds Beaver partitions")
+        if _shape_of(st.x_r) != _shape_of(st.share) or _shape_of(st.r) != _shape_of(st.share):
+            failures.append(f"partitions of shape {_shape_of(st.x_r)}, {_shape_of(st.r)} beside shares of {_shape_of(st.share)}")
+        else:
+            x_rs = mpc.comms.collect(_flat_raw(st.x_r), include_trusted_dealer=True)
+            for p in range(2, len(x_rs)):
+                if x_rs[p] != x_rs[1]:
+                    failures.append("x_r differs between compute parties")
+                    break
+            rs = mpc.comms.collect(_flat_raw(st.r), include_trusted_dealer=True)
+            r_sum = [mpc_uint(0) for _ in range(len(rs[0]))]
+            for p in range(1, len(rs)):
+                r_sum = [r_sum[i].add_mod(rs[p][i], modulus) for i in range(len(r_sum))]
+            if [v % modulus for v in rs[0]] != r_sum:
+                failures.append("CP0's r is not the sum of the compute parties' r")
+            if cp:
+                from_partitions = (st.x_r if mpc.pid == 1 else st.x_r.zeros()).add_mod(st.r, modulus)
+                if mpc.comms.reveal(from_partitions, modulus) != mpc.comms.reveal(st.share, modulus):
+                    failures.append("the partitions do not reveal the shares' value")
+
+    # cached roots
+    if _roots_held(st):
+        if st.public:
+            failures.append("a public tensor caches roots")
+        if _shape_of(st.sqrt) != _shape_of(st.share) or _shape_of(st.sqrt_inv) != _shape_of(st.share):
+            failures.append("cached roots of another shape than the shares")
+        elif cp:
+            roots = [_decoded(v, modulus, True) for v in _flat_raw(mpc.comms.reveal(st.sqrt, modulus))]
+            inverses = [_decoded(v, modulus, True) for v in _flat_raw(mpc.comms.reveal(st.sqrt_inv, modulus))]
+            squares = [v * v for v in roots]
+            products = [roots[i] * inverses[i] for i in range(len(roots))]
+            if not _within(squares, want, roots_error, roots_error):
+                failures.append(f"cached sqrt squares to {squares}, not the value {want}")
+            if not _within(products, [1.0 for _ in products], roots_error, 0.0):
+                failures.append(f"cached sqrt times sqrt_inv is {products}, not 1")
+
+    mpc.comms.sync_parties()
+    return failures
+
+
+def check_contract(mpc, name: str, st, expected, public: bool = False, fp: bool = True, error: float = 1e-6,
+                   rel_error: float = 0.0, roots_error: float = 1e-3):
+    """contract_failures as one check named name, at every party (CP0 checks what it holds)"""
+    failures = contract_failures(mpc, st, expected, public, fp, error, rel_error, roots_error)
+    assert_eq(f"CP{mpc.pid}:\t{name}: the Sharetensor contract holds{'' if not failures else ' (' + '; '.join(failures) + ')'}", len(failures), 0)

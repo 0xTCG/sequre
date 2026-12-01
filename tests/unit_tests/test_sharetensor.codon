@@ -1,3 +1,5 @@
+import math
+import os
 import prg
 
 from numpy import array, ones, zeros
@@ -6,7 +8,8 @@ from numpy import ndarray
 
 from sequre.utils.testing import assert_eq_approx, assert_distributed_eq_approx, assert_eq
 from sequre.constants import *
-from sequre.types.utils import double_to_fp
+from sequre.types.utils import double_to_fp, fp_to_double
+from sequre.stdlib.builtin import argmax
 from sequre.utils.utils import zeros_vec
 from sequre.mpc.env import MPCEnv
 from sequre.stdlib.lin_alg import *
@@ -14,8 +17,11 @@ from sequre.stdlib.fp import *
 from sequre.stdlib.protocols import bit_add as bit_add_protocol, bit_decomposition as bit_decomposition_protocol
 from sequre.types.sharetensor import Sharetensor
 from sequre.types.internal import InternalMPC
+from sequre.types.internal import Internal as sq
 from sequre.decor import decor_div
 from sequre.attributes import sequre
+
+from sharetensor_contract import check_contract, contract_failures
 
 
 def test_bitwise_operations[TP](mpc, modulus: TP):
@@ -910,6 +916,1192 @@ def test_rand[TP](mpc, modulus: TP):
         assert_eq(f"CP{mpc.pid}:\tSharetensor.rand normal: mean {mean:.4f}, sd {sd:.4f}", abs(mean) < 0.0625 and 0.9 < sd < 1.1, True)
 
 
+# The operand kinds of the contract matrix: (public, fixed point, partitioned). A public operand is never partitioned.
+_KINDS = [(False, True, False), (False, True, True), (False, False, False), (False, False, True),
+          (True, True, False), (True, False, False)]
+
+
+def _kind_name(kind) -> str:
+    public, fp, partitioned = kind
+    name = ("public" if public else "secret") + (" fp" if fp else " int")
+    return name + " partitioned" if partitioned else name
+
+
+def _finish_operand(mpc, st, kind):
+    public, fp, partitioned = kind
+    if public:
+        st.publish(mpc)
+    elif partitioned:
+        st.get_partitions(mpc, force=False)
+    return st
+
+
+def _vec_operand[TP](mpc, fp_values: List[float], int_values: List[int], kind, modulus: TP):
+    # (the tensor, its plaintext) for kind: fixed-point shares of fp_values or integer shares of int_values
+    public, fp, partitioned = kind
+    if fp:
+        st = Sharetensor.enc(mpc, fp_values, 0, modulus)
+        plain = fp_values.copy()
+    else:
+        st = Sharetensor.enc(mpc, int_values, 0, modulus)
+        plain = [float(v) for v in int_values]
+    return _finish_operand(mpc, st, kind), plain
+
+
+def _mat_operand[TP](mpc, fp_values: List[List[float]], int_values: List[List[int]], kind, modulus: TP):
+    public, fp, partitioned = kind
+    if fp:
+        st = Sharetensor.enc(mpc, fp_values, 0, modulus)
+        plain = [v for row in fp_values for v in row]
+    else:
+        st = Sharetensor.enc(mpc, int_values, 0, modulus)
+        plain = [float(v) for row in int_values for v in row]
+    return _finish_operand(mpc, st, kind), plain
+
+
+def _scalar_operand[TP](mpc, fp_values: List[float], int_values: List[int], kind, modulus: TP):
+    # the first element of the vector operand (getitem keeps its partitions)
+    st, plain = _vec_operand(mpc, fp_values, int_values, kind, modulus)
+    return st[0], [plain[0]]
+
+
+@sequre
+def _st_pow(mpc, a, p: int):
+    return a ** p
+
+
+@sequre
+def _st_div_sqrt(mpc, a, b):
+    return a / sq.sqrt(mpc, b)
+
+
+def _plain_elementwise(op: str, a: List[float], b: List[float]) -> List[float]:
+    out = List[float](len(a))
+    for i in range(len(a)):
+        x = a[i]
+        y = b[i] if len(b) == len(a) else b[0]
+        if op == "+":
+            out.append(x + y)
+        elif op == "-":
+            out.append(x - y)
+        elif op == "*":
+            out.append(x * y)
+        elif op == "/":
+            out.append(x / y)
+        elif op == ">":
+            out.append(1.0 if x > y else 0.0)
+        elif op == "<":
+            out.append(1.0 if x < y else 0.0)
+        elif op == "==":
+            out.append(1.0 if x == y else 0.0)
+        else:
+            out.append(1.0 if x != y else 0.0)
+    return out
+
+
+def _secure_elementwise(mpc, op: str, a, b):
+    if op == "+":
+        return _st_add(mpc, a, b)
+    elif op == "-":
+        return _st_sub(mpc, a, b)
+    elif op == "*":
+        return _st_mul(mpc, a, b)
+    elif op == "/":
+        return _st_div(mpc, a, b)
+    elif op == ">":
+        return _st_gt(mpc, a, b)
+    elif op == "<":
+        return _st_lt(mpc, a, b)
+    elif op == "==":
+        return _st_eq(mpc, a, b)
+    else:
+        return _st_ne(mpc, a, b)
+
+
+def _result_flags(op: str, a_kind, b_kind):
+    # (public, fp) of a op b: sums and products of two public operands stay public; a quotient and a comparison are
+    # secret; a comparison is integer, a quotient fixed point, the rest fixed point when either operand is
+    a_public, a_fp, _ = a_kind
+    b_public, b_fp, _ = b_kind
+    if op == "+" or op == "-" or op == "*":
+        return a_public and b_public, a_fp or b_fp
+    if op == "/":
+        return False, True
+    return False, False
+
+
+def _tolerance(op: str) -> Tuple[float, float]:
+    if op == "/":
+        return 1e-5, 1e-5
+    return 1e-6, 1e-6
+
+
+# Operands of the element-wise matrix: fixed-point and integer values that agree at some positions (ties for the
+# comparisons, across fixed point and integers too), no zero divisor
+_A_FP = [2.0, -3.0, 0.5, 7.0]
+_A_INT = [2, -3, 5, 7]
+_B_FP = [4.0, -3.0, -1.5, 7.0]
+_B_INT = [4, -3, -6, 7]
+_A2_FP = [[2.0, -3.0, 0.5], [7.0, 1.25, -0.75]]
+_A2_INT = [[2, -3, 5], [7, 1, -1]]
+_B2_FP = [[4.0, -3.0, -1.5], [7.0, 0.5, 2.0]]
+_B2_INT = [[4, -3, -6], [7, 2, 2]]
+
+
+def test_contract_elementwise[TP](mpc, modulus: TP):
+    """Every element-wise operation of InternalMPC (+, -, *, /, >, <, ==, !=) on every pair of operand kinds (secret or
+    public, fixed point or integer, partitioned or not), on vectors, scalars and matrices: the result keeps the
+    Sharetensor contract (the value, the flags, partitions and roots, the parties in step). Public operands count once
+    (M-MPC-01), mixed fixed point meets in fixed point (M-MPC-20)."""
+    alg_struct = "ring" if modulus.popcnt() == 1 else "field"
+    for op in ["+", "-", "*", "/", ">", "<", "==", "!="]:
+        for a_kind in _KINDS:
+            for b_kind in _KINDS:
+                public, fp = _result_flags(op, a_kind, b_kind)
+                error, rel = _tolerance(op)
+                label = f"{_kind_name(a_kind)} {op} {_kind_name(b_kind)}"
+                a, a_plain = _vec_operand(mpc, _A_FP, _A_INT, a_kind, modulus)
+                b, b_plain = _vec_operand(mpc, _B_FP, _B_INT, b_kind, modulus)
+                check_contract(mpc, f"vector {label} on {alg_struct}", _secure_elementwise(mpc, op, a, b),
+                               _plain_elementwise(op, a_plain, b_plain), public=public, fp=fp, error=error, rel_error=rel)
+                if op == "+" or op == "-" or op == "*" or op == ">" or op == "/":
+                    sa, sa_plain = _scalar_operand(mpc, _A_FP, _A_INT, a_kind, modulus)
+                    sb, sb_plain = _scalar_operand(mpc, _B_FP, _B_INT, b_kind, modulus)
+                    check_contract(mpc, f"scalar {label} on {alg_struct}", _secure_elementwise(mpc, op, sa, sb),
+                                   _plain_elementwise(op, sa_plain, sb_plain), public=public, fp=fp, error=error, rel_error=rel)
+                if op == "+" or op == "-" or op == "*" or op == "!=":
+                    ma, ma_plain = _mat_operand(mpc, _A2_FP, _A2_INT, a_kind, modulus)
+                    mb, mb_plain = _mat_operand(mpc, _B2_FP, _B2_INT, b_kind, modulus)
+                    check_contract(mpc, f"matrix {label} on {alg_struct}", _secure_elementwise(mpc, op, ma, mb),
+                                   _plain_elementwise(op, ma_plain, mb_plain), public=public, fp=fp, error=error, rel_error=rel)
+
+
+def test_contract_broadcast[TP](mpc, modulus: TP):
+    """matrix +- vector and vector +- scalar (InternalMPC's broadcast branches) on every pair of operand kinds: the
+    flags follow the same-shape rules (M-MPC-01: a public operand counted N - 1 times and the sum came back public;
+    M-MPC-20: mixed fixed point added the raw values at their own scales)."""
+    alg_struct = "ring" if modulus.popcnt() == 1 else "field"
+    for op in ["+", "-"]:
+        for a_kind in _KINDS:
+            for b_kind in _KINDS:
+                public, fp = _result_flags(op, a_kind, b_kind)
+                label = f"{_kind_name(a_kind)} {op} {_kind_name(b_kind)}"
+                ma, ma_plain = _mat_operand(mpc, _A2_FP, _A2_INT, a_kind, modulus)
+                vb, vb_plain = _vec_operand(mpc, _B_FP[:3], _B_INT[:3], b_kind, modulus)
+                want = [_plain_elementwise(op, [ma_plain[i]], [vb_plain[i % 3]])[0] for i in range(6)]
+                check_contract(mpc, f"matrix {label} vector on {alg_struct}", _st_add(mpc, ma, vb) if op == "+" else _st_sub(mpc, ma, vb), want,
+                               public=public, fp=fp)
+                va, va_plain = _vec_operand(mpc, _A_FP, _A_INT, a_kind, modulus)
+                sb, sb_plain = _scalar_operand(mpc, _B_FP, _B_INT, b_kind, modulus)
+                check_contract(mpc, f"vector {label} scalar on {alg_struct}", _st_add(mpc, va, sb) if op == "+" else _st_sub(mpc, va, sb),
+                               _plain_elementwise(op, va_plain, sb_plain), public=public, fp=fp)
+
+
+@sequre
+def _st_add_c(mpc, a, c):
+    return a + c
+
+
+@sequre
+def _st_radd_c(mpc, a, c):
+    return c + a
+
+
+@sequre
+def _st_sub_c(mpc, a, c):
+    return a - c
+
+
+@sequre
+def _st_rsub_c(mpc, a, c):
+    return c - a
+
+
+@sequre
+def _st_mul_c(mpc, a, c):
+    return a * c
+
+
+@sequre
+def _st_div_c(mpc, a, c):
+    return a / c
+
+
+@sequre
+def _st_rdiv_c(mpc, a, c):
+    return c / a
+
+
+@sequre
+def _st_gt_c(mpc, a, c):
+    return a > c
+
+
+@sequre
+def _st_lt_c(mpc, a, c):
+    return a < c
+
+
+@sequre
+def _st_eq_c(mpc, a, c):
+    return a == c
+
+
+@sequre
+def _st_ne_c(mpc, a, c):
+    return a != c
+
+
+def _contract_constant[TP, C](mpc, modulus: TP, c: C, alg_struct: str):
+    # every operation of a Sharetensor with the public constant c, in both orders, for every operand kind
+    cf = float(c)
+    for kind in _KINDS:
+        public, fp, _ = kind
+        name = _kind_name(kind)
+        x, plain = _vec_operand(mpc, _A_FP, _A_INT, kind, modulus)
+        sum_fp = fp or isinstance(c, float)
+        check_contract(mpc, f"{name} + {c} on {alg_struct}", _st_add_c(mpc, x, c), [v + cf for v in plain], public=public, fp=sum_fp)
+        check_contract(mpc, f"{c} + {name} on {alg_struct}", _st_radd_c(mpc, x, c), [v + cf for v in plain], public=public, fp=sum_fp)
+        check_contract(mpc, f"{name} - {c} on {alg_struct}", _st_sub_c(mpc, x, c), [v - cf for v in plain], public=public, fp=sum_fp)
+        check_contract(mpc, f"{c} - {name} on {alg_struct}", _st_rsub_c(mpc, x, c), [cf - v for v in plain], public=public, fp=sum_fp)
+        check_contract(mpc, f"{name} * {c} on {alg_struct}", _st_mul_c(mpc, x, c), [v * cf for v in plain], public=public, fp=sum_fp)
+        if cf != 0.0:
+            check_contract(mpc, f"{name} / {c} on {alg_struct}", _st_div_c(mpc, x, c), [v / cf for v in plain], public=public, fp=True, error=1e-6, rel_error=1e-6)
+        check_contract(mpc, f"{c} / {name} on {alg_struct}", _st_rdiv_c(mpc, x, c), [cf / v for v in plain], public=False, fp=True, error=1e-5, rel_error=1e-5)
+        check_contract(mpc, f"{name} > {c} on {alg_struct}", _st_gt_c(mpc, x, c), [1.0 if v > cf else 0.0 for v in plain], public=False, fp=False)
+        check_contract(mpc, f"{name} < {c} on {alg_struct}", _st_lt_c(mpc, x, c), [1.0 if v < cf else 0.0 for v in plain], public=False, fp=False)
+        check_contract(mpc, f"{name} == {c} on {alg_struct}", _st_eq_c(mpc, x, c), [1.0 if v == cf else 0.0 for v in plain], public=False, fp=False)
+        check_contract(mpc, f"{name} != {c} on {alg_struct}", _st_ne_c(mpc, x, c), [1.0 if v != cf else 0.0 for v in plain], public=False, fp=False)
+
+
+def test_contract_constants[TP](mpc, modulus: TP):
+    """A Sharetensor and a public constant, positive, negative and zero, int and float, in both orders, for every
+    operand kind (M-MPC-09: a float added to integer shares kept them integer; M-MPC-10: a negative int was encoded as
+    2^N - |c|, not reduced mod the modulus)."""
+    alg_struct = "ring" if modulus.popcnt() == 1 else "field"
+    _contract_constant(mpc, modulus, 3, alg_struct)
+    _contract_constant(mpc, modulus, -3, alg_struct)
+    _contract_constant(mpc, modulus, 0, alg_struct)
+    _contract_constant(mpc, modulus, 7, alg_struct)  # equal to some operands
+    _contract_constant(mpc, modulus, 0.5, alg_struct)
+    _contract_constant(mpc, modulus, -0.5, alg_struct)
+    _contract_constant(mpc, modulus, 0.0, alg_struct)
+
+
+_C2_FP = [[1.0, -0.5], [0.25, 2.0], [-1.5, 0.75]]
+_C2_INT = [[1, -2], [3, 2], [-1, 4]]
+
+
+def _plain_matmul(a: List[float], b: List[float], n: int, k: int, m: int) -> List[float]:
+    # (n x k) @ (k x m), row-major flat lists
+    out = List[float](n * m)
+    for i in range(n):
+        for j in range(m):
+            s = 0.0
+            for t in range(k):
+                s += a[i * k + t] * b[t * m + j]
+            out.append(s)
+    return out
+
+
+def test_contract_products[TP](mpc, modulus: TP):
+    """@ and dot on every pair of operand kinds: a public factor multiplies locally and counts once (M-MPC-01: x.I @ x
+    revealed 2 x); two public factors give a public product."""
+    alg_struct = "ring" if modulus.popcnt() == 1 else "field"
+    for a_kind in _KINDS:
+        for b_kind in _KINDS:
+            public, fp = _result_flags("*", a_kind, b_kind)
+            label = f"{_kind_name(a_kind)} @ {_kind_name(b_kind)}"
+            ma, ma_plain = _mat_operand(mpc, _A2_FP, _A2_INT, a_kind, modulus)
+            mc, mc_plain = _mat_operand(mpc, _C2_FP, _C2_INT, b_kind, modulus)
+            check_contract(mpc, f"{label} on {alg_struct}", _st_matmul(mpc, ma, mc), _plain_matmul(ma_plain, mc_plain, 2, 3, 2),
+                           public=public, fp=fp, error=1e-5)
+            va, va_plain = _vec_operand(mpc, _A_FP, _A_INT, a_kind, modulus)
+            vb, vb_plain = _vec_operand(mpc, _B_FP, _B_INT, b_kind, modulus)
+            check_contract(mpc, f"dot of vectors {_kind_name(a_kind)}, {_kind_name(b_kind)} on {alg_struct}",
+                           sq.dot(mpc, va, vb, 0), [sum([va_plain[i] * vb_plain[i] for i in range(4)])], public=public, fp=fp, error=1e-5)
+            mb, mb_plain = _mat_operand(mpc, _B2_FP, _B2_INT, b_kind, modulus)
+            check_contract(mpc, f"dot of matrices along 0 {_kind_name(a_kind)}, {_kind_name(b_kind)} on {alg_struct}",
+                           sq.dot(mpc, ma, mb, 0), [sum([ma_plain[r * 3 + j] * mb_plain[r * 3 + j] for r in range(2)]) for j in range(3)],
+                           public=public, fp=fp, error=1e-5)
+            check_contract(mpc, f"dot of matrices along 1 {_kind_name(a_kind)}, {_kind_name(b_kind)} on {alg_struct}",
+                           sq.dot(mpc, ma, mb, 1), [sum([ma_plain[i * 3 + j] * mb_plain[i * 3 + j] for j in range(3)]) for i in range(2)],
+                           public=public, fp=fp, error=1e-5)
+
+
+def test_contract_powers[TP](mpc, modulus: TP):
+    """x ** p for p = 0 to 3 on every operand kind, scalar, vector and matrix (M-MPC-14: ** 1 on integer shares revealed
+    garbage, ** 0 raised IndexError, ** 0 on fixed point returned x); ** 0 is public ones in x's scale; a negative
+    exponent raises at every party."""
+    alg_struct = "ring" if modulus.popcnt() == 1 else "field"
+    for kind in _KINDS:
+        public, fp, _ = kind
+        name = _kind_name(kind)
+        for p in range(4):
+            x, plain = _vec_operand(mpc, _A_FP, _A_INT, kind, modulus)
+            want = [v ** float(p) for v in plain]
+            check_contract(mpc, f"vector {name} ** {p} on {alg_struct}", _st_pow(mpc, x, p), want,
+                           public=public or p == 0, fp=fp, error=1e-5, rel_error=1e-6)
+            s, s_plain = _scalar_operand(mpc, _A_FP, _A_INT, kind, modulus)
+            check_contract(mpc, f"scalar {name} ** {p} on {alg_struct}", _st_pow(mpc, s, p), [s_plain[0] ** float(p)],
+                           public=public or p == 0, fp=fp, error=1e-5, rel_error=1e-6)
+            m, m_plain = _mat_operand(mpc, _A2_FP, _A2_INT, kind, modulus)
+            check_contract(mpc, f"matrix {name} ** {p} on {alg_struct}", _st_pow(mpc, m, p), [v ** float(p) for v in m_plain],
+                           public=public or p == 0, fp=fp, error=1e-5, rel_error=1e-6)
+        x, _ = _vec_operand(mpc, _A_FP, _A_INT, kind, modulus)
+        raised = False
+        try:
+            _st_pow(mpc, x, -1)
+        except ValueError:
+            raised = True
+        assert_eq(f"CP{mpc.pid}:\t{name} ** -1 is refused at every party on {alg_struct}", raised, True)
+        mpc.comms.sync_parties()
+
+
+# positive operands for the roots
+_P_FP = [2.25, 0.5, 4.0, 1.0]
+_P_INT = [4, 1, 9, 2]
+_P2_FP = [[2.25, 0.5, 4.0], [1.0, 6.25, 0.25]]
+_P2_INT = [[4, 1, 9], [2, 16, 3]]
+
+
+def test_contract_roots[TP](mpc, modulus: TP):
+    """sqrt and x / sqrt(y) on every operand kind (a public one as shares held by CP1: M-MPC-01), and the cached roots:
+    computed once, reused only for the value they were computed for, copied into the result (M-MPC-02: a product kept
+    the cache of its operand, and a truncation truncated it; ones and the readers started with wrong caches; M-MPC-18:
+    sqrt returned the cache's own list)."""
+    alg_struct = "ring" if modulus.popcnt() == 1 else "field"
+    for kind in _KINDS:
+        public, fp, _ = kind
+        name = _kind_name(kind)
+        x, plain = _vec_operand(mpc, _P_FP, _P_INT, kind, modulus)
+        roots = [math.sqrt(v) for v in plain]
+        check_contract(mpc, f"sqrt of {name} on {alg_struct}", sq.sqrt(mpc, x), roots, fp=True, error=1e-4, rel_error=1e-4)
+        # x now caches its roots, if a secret vector
+        check_contract(mpc, f"{name} after its sqrt on {alg_struct}", x, plain, public=public, fp=fp)
+        rounds_before = mpc.stats.rounds
+        again = sq.sqrt(mpc, x)
+        cached = mpc.stats.rounds == rounds_before
+        assert_eq(f"CP{mpc.pid}:\tsqrt of {name} again takes no round exactly when it is a secret tensor on {alg_struct}", cached or mpc.pid == 0, not public or mpc.pid == 0)
+        check_contract(mpc, f"sqrt of {name} again (from the cache) on {alg_struct}", again, roots, fp=True, error=1e-4, rel_error=1e-4)
+        m, m_plain = _mat_operand(mpc, _P2_FP, _P2_INT, kind, modulus)
+        check_contract(mpc, f"sqrt of a matrix {name} on {alg_struct}", sq.sqrt(mpc, m), [math.sqrt(v) for v in m_plain], fp=True, error=1e-4, rel_error=1e-4)
+        for a_kind in _KINDS:
+            a, a_plain = _vec_operand(mpc, _A_FP, _A_INT, a_kind, modulus)
+            y, y_plain = _vec_operand(mpc, _P_FP, _P_INT, kind, modulus)
+            check_contract(mpc, f"{_kind_name(a_kind)} / sqrt({name}) on {alg_struct}", _st_div_sqrt(mpc, a, y),
+                           [a_plain[i] / math.sqrt(y_plain[i]) for i in range(4)], fp=True, error=1e-4, rel_error=1e-4)
+
+    # a stale cache: the root of x * 4 is not the root of x (the product kept x's cache)
+    x = Sharetensor.enc(mpc, _P_FP, 0, modulus)
+    sq.sqrt(mpc, x)
+    scaled = _st_mul_c(mpc, x, 4.0)
+    check_contract(mpc, f"x * 4.0 after sqrt(x) on {alg_struct}", scaled, [v * 4.0 for v in _P_FP])
+    check_contract(mpc, f"sqrt(x * 4.0) after sqrt(x) on {alg_struct}", sq.sqrt(mpc, scaled), [2.0 * math.sqrt(v) for v in _P_FP], fp=True, error=1e-4, rel_error=1e-4)
+    times_int = x * 9
+    check_contract(mpc, f"x * 9 after sqrt(x) on {alg_struct}", times_int, [v * 9.0 for v in _P_FP])
+    check_contract(mpc, f"sqrt(x * 9) after sqrt(x) on {alg_struct}", sq.sqrt(mpc, times_int), [3.0 * math.sqrt(v) for v in _P_FP], fp=True, error=1e-4, rel_error=1e-4)
+    truncated = x.trunc(mpc.fp)
+    check_contract(mpc, f"x truncated by 2^F after sqrt(x) on {alg_struct}", truncated, [v / 2.0 ** float(MPC_NBIT_F) for v in _P_FP], error=1e-9)
+    # sqrt returns a tensor of its own: a write into it leaves x's cache alone
+    s = sq.sqrt(mpc, x)
+    s.share[0] = s.share[0].add_mod(TP(12345), modulus)
+    check_contract(mpc, f"x after a write into its sqrt on {alg_struct}", x, _P_FP)
+    # constructors: no cache (ones' cache was ones at every party, so sqrt(ones) revealed N - 1)
+    o = Sharetensor[List[List[TP]]].ones((2, 2), mpc, modulus)
+    check_contract(mpc, f"ones((2, 2)) on {alg_struct}", o, [1.0, 1.0, 1.0, 1.0])
+    check_contract(mpc, f"sqrt(ones((2, 2))) on {alg_struct}", sq.sqrt(mpc, o), [1.0, 1.0, 1.0, 1.0], fp=True, error=1e-4)
+    ov = Sharetensor[List[TP]].ones((3,), mpc, modulus)
+    check_contract(mpc, f"ones((3,)) on {alg_struct}", ov, [1.0, 1.0, 1.0])
+    z = Sharetensor.zeros(2, 3, modulus)
+    check_contract(mpc, f"zeros(2, 3) on {alg_struct}", z, [0.0 for _ in range(6)], fp=False)
+    zv = x.zeros()
+    check_contract(mpc, f"x.zeros() on {alg_struct}", zv, [0.0 for _ in range(4)])
+    check_contract(mpc, f"x.zeros() + x on {alg_struct}", _st_add(mpc, zv, x), _P_FP)
+
+
+# Variants of a tensor for the methods: (public, fp, partitioned, roots), positive values so that roots exist
+_VARIANTS = [(False, True, False, False), (False, True, True, False), (False, True, True, True),
+             (False, False, False, False), (False, False, True, False), (True, True, False, False),
+             (True, False, False, False)]
+
+
+def _variant_name(v) -> str:
+    public, fp, partitioned, roots = v
+    name = ("public" if public else "secret") + (" fp" if fp else " int")
+    if partitioned:
+        name += " partitioned"
+    if roots:
+        name += " with roots"
+    return name
+
+
+def _vec_variant[TP](mpc, v, modulus: TP):
+    public, fp, partitioned, roots = v
+    st, plain = _vec_operand(mpc, _P_FP, _P_INT, (public, fp, partitioned), modulus)
+    if roots:
+        sq.sqrt(mpc, st)
+    return st, plain
+
+
+def _mat_variant[TP](mpc, v, modulus: TP):
+    public, fp, partitioned, roots = v
+    st, plain = _mat_operand(mpc, _P2_FP, _P2_INT, (public, fp, partitioned), modulus)
+    if roots:
+        sq.sqrt(mpc, st)
+    return st, plain
+
+
+def _squared(values: List[float]) -> List[float]:
+    return [v * v for v in values]
+
+
+def _concat(a: List[float], b: List[float]) -> List[float]:
+    # a then b (Sequre's list + adds element-wise)
+    out = a.copy()
+    out.extend(b)
+    return out
+
+
+def _plain_sub(a, b):
+    # Sharetensor.__sub__ itself (no @sequre: the operator is not rewritten)
+    return a - b
+
+
+def _plain_add(a, b):
+    return a + b
+
+
+def test_contract_methods[TP](mpc, modulus: TP):
+    """Every method of Sharetensor that returns or changes a tensor, on secret and public, fixed-point and integer,
+    partitioned and unpartitioned tensors, with and without cached roots: the result (and the tensor, where the method
+    changes it) keeps the contract, and a product of the result comes out right (M-MPC-07, M-MPC-11, M-MPC-13: partitions
+    held at some parties only or misaligned; M-MPC-02: roots of an earlier value)."""
+    alg_struct = "ring" if modulus.popcnt() == 1 else "field"
+    for v in _VARIANTS:
+        public, fp, partitioned, roots = v
+        name = f"{_variant_name(v)} on {alg_struct}"
+        x, plain = _vec_variant(mpc, v, modulus)
+        check_contract(mpc, f"{name}: the tensor", x, plain, public=public, fp=fp)
+        check_contract(mpc, f"{name}: x[1]", x[1], [plain[1]], public=public, fp=fp)
+        check_contract(mpc, f"{name}: x[1:3]", x[1:3], plain[1:3], public=public, fp=fp)
+        check_contract(mpc, f"{name}: x after reads", x, plain, public=public, fp=fp)
+        check_contract(mpc, f"{name}: -x", -x, [-e for e in plain], public=public, fp=fp)
+        check_contract(mpc, f"{name}: x.copy()", x.copy(), plain, public=public, fp=fp)
+        check_contract(mpc, f"{name}: x.to_fp()", x.to_fp(), plain, public=public, fp=True)
+        check_contract(mpc, f"{name}: x.expand_dims()", x.expand_dims(), plain, public=public, fp=fp)
+        check_contract(mpc, f"{name}: x.expand_dims(1)", x.expand_dims(1), plain, public=public, fp=fp)
+        check_contract(mpc, f"{name}: x.expand_values(2)", x.expand_values(2), [plain[i % 4] for i in range(8)], public=public, fp=fp)
+        check_contract(mpc, f"{name}: x.filter", x.filter([True, False, True, True]), [plain[0], plain[2], plain[3]], public=public, fp=fp)
+        check_contract(mpc, f"{name}: x.erase_element(1)", x.erase_element(1), [plain[0], plain[2], plain[3]], public=public, fp=fp)
+        check_contract(mpc, f"{name}: x.pad_right(2)", x.pad_right(2), [plain[0], plain[1], plain[2], plain[3], 0.0, 0.0], public=public, fp=fp)
+        check_contract(mpc, f"{name}: x.pad_left(2)", x.pad_left(2), [0.0, 0.0, plain[0], plain[1], plain[2], plain[3]], public=public, fp=fp)
+        check_contract(mpc, f"{name}: x.sum()", x.sum(), [sum(plain)], public=public, fp=fp)
+        check_contract(mpc, f"{name}: x.sum(keepdims=True)", x.sum(keepdims=True), [sum(plain)], public=public, fp=fp)
+        check_contract(mpc, f"{name}: x * 3", x * 3, [3.0 * e for e in plain], public=public, fp=fp)
+        check_contract(mpc, f"{name}: x * x", _st_mul(mpc, x, x), _squared(plain), public=public, fp=fp)
+        r = x.copy()
+        r.reverse()
+        check_contract(mpc, f"{name}: reversed", r, [plain[3], plain[2], plain[1], plain[0]], public=public, fp=fp)
+        if fp:
+            check_contract(mpc, f"{name}: x.trunc", x.trunc(mpc.fp), [e / 2.0 ** float(MPC_NBIT_F) for e in plain], public=public, fp=fp, error=1e-9)
+            t = x.copy()
+            t.itrunc(mpc)
+            check_contract(mpc, f"{name}: x.itrunc", t, [e / 2.0 ** float(MPC_NBIT_F) for e in plain], public=public, fp=fp, error=1e-9)
+        check_contract(mpc, f"{name}: x.astype(float)", x.astype(float), plain, public=public, fp=fp)
+        raised = False
+        try:
+            x.astype(int)
+        except ValueError:
+            raised = True
+        assert_eq(f"CP{mpc.pid}:\t{name}: astype(int) raises on a fixed-point tensor only", raised, fp)
+
+        # in place, with a tensor of the same kind
+        y, y_plain = _vec_variant(mpc, v, modulus)
+        y += x
+        check_contract(mpc, f"{name}: y += x", y, [2.0 * e for e in plain], public=public, fp=fp)
+        y -= x
+        check_contract(mpc, f"{name}: y -= x", y, plain, public=public, fp=fp)
+        check_contract(mpc, f"{name}: x - x outside @sequre", _plain_sub(x, x), [0.0 for _ in plain], public=public, fp=fp)
+        check_contract(mpc, f"{name}: x + x outside @sequre", _plain_add(x, x), [2.0 * e for e in plain], public=public, fp=fp)
+
+        # element assignment and growth: with every variant of the same kind as the value
+        for w in _VARIANTS:
+            w_public, w_fp, _, _ = w
+            if w_public != public or w_fp != fp:
+                continue
+            wname = f"{name}, value {_variant_name(w)}"
+            t, t_plain = _vec_variant(mpc, v, modulus)
+            u, u_plain = _vec_variant(mpc, w, modulus)
+            t[0] = u[2]
+            t_plain[0] = u_plain[2]
+            check_contract(mpc, f"{wname}: t[0] = u[2]", t, t_plain, public=public, fp=fp)
+            check_contract(mpc, f"{wname}: t * t after t[0] = u[2]", _st_mul(mpc, t, t), _squared(t_plain), public=public, fp=fp)
+            t[1:3] = u[0:2]
+            t_plain[1] = u_plain[0]
+            t_plain[2] = u_plain[1]
+            check_contract(mpc, f"{wname}: t[1:3] = u[0:2]", t, t_plain, public=public, fp=fp)
+            check_contract(mpc, f"{wname}: u after the assignments", u, u_plain, public=public, fp=fp)
+
+            m, m_plain = _mat_variant(mpc, v, modulus)
+            row, row_plain = _vec_variant(mpc, w, modulus)
+            m3 = m.copy()
+            m3_row = row[0:3]
+            m.append(m3_row)
+            check_contract(mpc, f"{wname}: m.append(row)", m, _concat(m_plain, row_plain[0:3]), public=public, fp=fp)
+            check_contract(mpc, f"{wname}: m * m after append", _st_mul(mpc, m, m), _squared(_concat(m_plain, row_plain[0:3])), public=public, fp=fp)
+            other, other_plain = _mat_variant(mpc, w, modulus)
+            m3.extend(other)
+            check_contract(mpc, f"{wname}: m.extend(other)", m3, _concat(m_plain, other_plain), public=public, fp=fp)
+            check_contract(mpc, f"{wname}: m * m after extend", _st_mul(mpc, m3, m3), _squared(_concat(m_plain, other_plain)), public=public, fp=fp)
+            a, a_plain = _mat_variant(mpc, v, modulus)
+            b, b_plain = _mat_variant(mpc, w, modulus)
+            check_contract(mpc, f"{wname}: a.vstack(b)", a.vstack(b), _concat(a_plain, b_plain), public=public, fp=fp)
+            check_contract(mpc, f"{wname}: a.hstack(b)", a.hstack(b), [a_plain[0], a_plain[1], a_plain[2], b_plain[0], b_plain[1], b_plain[2], a_plain[3], a_plain[4], a_plain[5], b_plain[3], b_plain[4], b_plain[5]], public=public, fp=fp)
+            c, c_plain = _mat_variant(mpc, v, modulus)
+            c[1] = b[0]
+            c_plain[3] = b_plain[0]
+            c_plain[4] = b_plain[1]
+            c_plain[5] = b_plain[2]
+            check_contract(mpc, f"{wname}: c[1] = b[0]", c, c_plain, public=public, fp=fp)
+            c[0, 1] = b[1, 2]
+            c_plain[1] = b_plain[5]
+            check_contract(mpc, f"{wname}: c[0, 1] = b[1, 2]", c, c_plain, public=public, fp=fp)
+            check_contract(mpc, f"{wname}: c * c after the assignments", _st_mul(mpc, c, c), _squared(c_plain), public=public, fp=fp)
+
+        # matrices
+        m, m_plain = _mat_variant(mpc, v, modulus)
+        check_contract(mpc, f"{name}: matrix", m, m_plain, public=public, fp=fp)
+        check_contract(mpc, f"{name}: m[1]", m[1], m_plain[3:6], public=public, fp=fp)
+        check_contract(mpc, f"{name}: m[0, 2]", m[0, 2], [m_plain[2]], public=public, fp=fp)
+        check_contract(mpc, f"{name}: m[0:1]", m[0:1], m_plain[0:3], public=public, fp=fp)
+        check_contract(mpc, f"{name}: m.T", m.T, [m_plain[0], m_plain[3], m_plain[1], m_plain[4], m_plain[2], m_plain[5]], public=public, fp=fp)
+        check_contract(mpc, f"{name}: m.flatten()", m.flatten(), m_plain, public=public, fp=fp)
+        check_contract(mpc, f"{name}: m.reshape([3, 2])", m.reshape([3, 2]), m_plain, public=public, fp=fp)
+        check_contract(mpc, f"{name}: m.sum(0)", m.sum(0), [m_plain[j] + m_plain[3 + j] for j in range(3)], public=public, fp=fp)
+        check_contract(mpc, f"{name}: m.sum(1)", m.sum(1), [m_plain[0] + m_plain[1] + m_plain[2], m_plain[3] + m_plain[4] + m_plain[5]], public=public, fp=fp)
+        padded = m.pad(3, 4)
+        p_plain = [m_plain[0], m_plain[1], m_plain[2], 0.0, m_plain[3], m_plain[4], m_plain[5], 0.0, 0.0, 0.0, 0.0, 0.0]
+        check_contract(mpc, f"{name}: m.pad(3, 4)", padded, p_plain, public=public, fp=fp)
+        check_contract(mpc, f"{name}: m.pad(3, 4) squared", _st_mul(mpc, padded, padded), _squared(p_plain), public=public, fp=fp)
+        check_contract(mpc, f"{name}: m.zeros()", m.zeros(), [0.0 for _ in m_plain], public=public, fp=fp)
+        if public:
+            sent = mpc.stats.bytes_sent
+            m.publish(mpc)
+            assert_eq(f"CP{mpc.pid}:\t{name}: publish of a public tensor sends nothing", mpc.stats.bytes_sent, sent)
+            check_contract(mpc, f"{name}: published again", m, m_plain, public=True, fp=fp)
+        else:
+            check_contract(mpc, f"{name}: m.publish", m.copy().publish(mpc), m_plain, public=True, fp=fp)
+            check_contract(mpc, f"{name}: reveal_to_all", sq.reveal_to_all(mpc, m.copy()), m_plain, public=True, fp=fp)
+        check_contract(mpc, f"{name}: m.I", m.I, [1.0 if i == j else 0.0 for i in range(2) for j in range(3)], public=True, fp=fp)
+
+
+@sequre
+def _st_minus_five(mpc, n):
+    return n - 5
+
+
+def test_reveal_values[TP](mpc, modulus: TP):
+    """reveal: integers below zero and at the edges of the range read as signed (M-MPC-12, M-MPC-25 c: they came back as
+    the modulus minus the value), a fixed-point zero as 0.0 (M-NUM-03: 2^-32), a public tensor once at every compute party with
+    no round (M-MPC-25 b: the compute parties' copies were added up), an empty tensor as an empty array of its shape
+    (M-MPC-25 a: IndexError), a fixed-point value in one round (L-013: two)."""
+    alg_struct = "ring" if modulus.popcnt() == 1 else "field"
+    cp = mpc.pid != 0
+    n = Sharetensor.enc(mpc, [1, 2, 3, 9], 0, modulus)
+    neg = _st_minus_five(mpc, n)
+    check_contract(mpc, f"[1, 2, 3, 9] - 5 on {alg_struct}", neg, [-4.0, -3.0, -2.0, 4.0], fp=False, error=0.0)
+    revealed = neg.reveal(mpc)
+    if cp:
+        assert_eq(f"CP{mpc.pid}:\treveal of [1, 2, 3, 9] - 5 is signed on {alg_struct}", revealed, array([-4.0, -3.0, -2.0, 4.0]))
+    pub_neg = neg.copy().publish(mpc)
+    pub_neg_v = pub_neg.reveal(mpc)
+    if cp:
+        assert_eq(f"CP{mpc.pid}:\treveal of a published [-4, -3, -2, 4] on {alg_struct}", pub_neg_v, array([-4.0, -3.0, -2.0, 4.0]))
+    # integers at the edges: +-2^52 exactly, +-2^(L-2) to a double's precision, the largest positive and the most
+    # negative value of the signed range
+    L = MPC_MODULUS_BITS
+    edges = _int_shares(mpc, [1, -1, 1, -1], 52, modulus)
+    wide = _int_shares(mpc, [1, -1], L - 2, modulus)
+    half = modulus >> TP(1)
+    top = Sharetensor(mpc.comms.share_from_trusted_dealer([half, half + TP(1)], modulus), modulus)
+    edges_v = edges.reveal(mpc)
+    wide_v = wide.reveal(mpc)
+    top_v = top.reveal(mpc)
+    if cp:
+        p52 = 2.0 ** 52.0
+        assert_eq(f"CP{mpc.pid}:\treveal of +-2^52 on {alg_struct}", edges_v, array([p52, -p52, p52, -p52]))
+        pw = 2.0 ** float(L - 2)
+        assert_eq(f"CP{mpc.pid}:\treveal of +-2^(L - 2) on {alg_struct}", wide_v, array([pw, -pw]))
+        assert_eq(f"CP{mpc.pid}:\treveal of the largest and the most negative integer on {alg_struct}", top_v, array([half.to_float(), -(modulus - (half + TP(1))).to_float()]))
+    # a fixed-point zero, in one round
+    v = Sharetensor.enc(mpc, [0.5, -0.25, 3.0], 0, modulus)
+    z = _st_sub(mpc, v, v)
+    rounds = mpc.stats.rounds
+    z_v = z.reveal(mpc)
+    if cp:
+        assert_eq(f"CP{mpc.pid}:\treveal of a fixed-point zero is 0.0 on {alg_struct}", z_v, array([0.0, 0.0, 0.0]))
+        assert_eq(f"CP{mpc.pid}:\treveal of fixed point takes one round on {alg_struct}", mpc.stats.rounds - rounds, 1)
+    # public: the value at every compute party, without a round
+    m = Sharetensor.enc(mpc, [[1.0, 2.0], [3.0, 4.0]], 0, modulus)
+    ident = m.I
+    rounds = mpc.stats.rounds
+    sent = mpc.stats.bytes_sent
+    ident_v = ident.reveal(mpc)
+    if cp:
+        assert_eq(f"CP{mpc.pid}:\treveal of x.I on {alg_struct}", ident_v, array([[1.0, 0.0], [0.0, 1.0]]))
+    assert_eq(f"CP{mpc.pid}:\treveal of a public tensor takes no round on {alg_struct}", (mpc.stats.rounds - rounds, mpc.stats.bytes_sent - sent), (0, 0))
+    # empty tensors: an empty array of the shape
+    x = Sharetensor.enc(mpc, [0.5, 1.5], 0, modulus)
+    empty_v = x[0:0].reveal(mpc)
+    empty_m = m[2:].reveal(mpc)
+    no_cols = Sharetensor(List[List[TP]]([List[TP](), List[TP]()]), modulus)
+    no_cols.fp = True
+    no_cols_v = no_cols.reveal(mpc)
+    assert_eq(f"CP{mpc.pid}:\treveal of an empty vector on {alg_struct}", (empty_v.size, empty_v.ndim), (0, 1))
+    assert_eq(f"CP{mpc.pid}:\treveal of a matrix without rows on {alg_struct}", (empty_m.size, empty_m.ndim), (0, 2))
+    assert_eq(f"CP{mpc.pid}:\treveal of a 2 x 0 matrix on {alg_struct}", (no_cols_v.shape[0], no_cols_v.shape[1]), (2, 0))
+    mpc.comms.sync_parties()
+
+
+@sequre
+def _st_times_two_point_zero(mpc, a):
+    return a * 2.0
+
+
+def test_empty_tensors[TP](mpc, modulus: TP):
+    """Empty tensors through a product (M-MPC-26's second half, M-NUM-12: MPCFP.trunc raised IndexError, at different
+    steps per party), sum, append and the contract."""
+    alg_struct = "ring" if modulus.popcnt() == 1 else "field"
+    m = Sharetensor.enc(mpc, [[1.0, 2.0], [3.0, 4.0]], 0, modulus)
+    v = Sharetensor.enc(mpc, [1.0, 2.0], 0, modulus)
+    empty_m = m[2:]
+    empty_v = v[0:0]
+    check_contract(mpc, f"an empty matrix times 2.0 on {alg_struct}", _st_times_two_point_zero(mpc, empty_m), List[float]())
+    check_contract(mpc, f"an empty vector times 2.0 on {alg_struct}", _st_times_two_point_zero(mpc, empty_v), List[float]())
+    check_contract(mpc, f"an empty vector times itself on {alg_struct}", _st_mul(mpc, empty_v, empty_v), List[float]())
+    check_contract(mpc, f"the sum of an empty vector on {alg_struct}", empty_v.sum(), [0.0])
+    check_contract(mpc, f"the sum of a matrix without rows on {alg_struct}", empty_m.sum(1), List[float]())
+    grown = m[2:]
+    grown.append(v)
+    check_contract(mpc, f"a matrix without rows after append on {alg_struct}", grown, [1.0, 2.0])
+
+
+def _bump(lst, modulus):
+    # a raw write into the first and the last entry of every row of a share list (a vector or a matrix)
+    if isinstance(lst, list[list]):
+        for row in lst:
+            if len(row):
+                row[0] = row[0].add_mod(type(modulus)(7), modulus)
+                row[-1] = row[-1].add_mod(type(modulus)(11), modulus)
+    else:
+        if len(lst):
+            lst[0] = lst[0].add_mod(type(modulus)(7), modulus)
+            lst[-1] = lst[-1].add_mod(type(modulus)(11), modulus)
+
+
+def _write_into(st):
+    # writes into every list the tensor holds: shares, partitions, cached roots
+    _bump(st.share, st.modulus)
+    _bump(st.x_r, st.modulus)
+    _bump(st.r, st.modulus)
+    _bump(st.sqrt, st.modulus)
+    _bump(st.sqrt_inv, st.modulus)
+
+
+def _snapshot(st):
+    return (st.share.copy(), st.x_r.copy(), st.r.copy(), st.sqrt.copy(), st.sqrt_inv.copy())
+
+
+def _unchanged(st, snap) -> bool:
+    return st.share == snap[0] and st.x_r == snap[1] and st.r == snap[2] and st.sqrt == snap[3] and st.sqrt_inv == snap[4]
+
+
+def _storage_case(mpc, name: str, source, derived):
+    # A write into derived leaves source as it was, and a write into source leaves derived as it was (the user's rule,
+    # 2026-11-30: no two tensors share storage)
+    source_before = _snapshot(source)
+    _write_into(derived)
+    source_kept = _unchanged(source, source_before)
+    derived_before = _snapshot(derived)
+    _write_into(source)
+    derived_kept = _unchanged(derived, derived_before)
+    assert_eq(f"CP{mpc.pid}:\tstorage: {name}: a write into either leaves the other alone", (source_kept, derived_kept), (True, True))
+
+
+def test_contract_storage[TP](mpc, modulus: TP):
+    """No two Sharetensors share a list (M-MPC-18; the user's answer A, 2026-11-30): rows, cells, blocks and slices read
+    from a tensor, values assigned into one, append, extend, sqrt's result, T, flatten, reshape, expand_dims, filter,
+    copy; with Beaver partitions and cached roots held."""
+    alg_struct = "ring" if modulus.popcnt() == 1 else "field"
+    def fresh_mat():
+        m = Sharetensor.enc(mpc, _P2_FP, 0, modulus)
+        sq.sqrt(mpc, m)  # roots and partitions held
+        return m
+    def fresh_vec():
+        v = Sharetensor.enc(mpc, _P_FP, 0, modulus)
+        sq.sqrt(mpc, v)
+        return v
+    m = fresh_mat()
+    _storage_case(mpc, f"m[1] on {alg_struct}", m, m[1])
+    m = fresh_mat()
+    _storage_case(mpc, f"m[0:1] on {alg_struct}", m, m[0:1])
+    v = fresh_vec()
+    _storage_case(mpc, f"v[1:3] on {alg_struct}", v, v[1:3])
+    m = fresh_mat()
+    _storage_case(mpc, f"m.T on {alg_struct}", m, m.T)
+    v = fresh_vec()
+    _storage_case(mpc, f"v.T on {alg_struct}", v, v.T)
+    m = fresh_mat()
+    _storage_case(mpc, f"m.flatten() on {alg_struct}", m, m.flatten())
+    v = fresh_vec()
+    _storage_case(mpc, f"v.flatten() on {alg_struct}", v, v.flatten())
+    v = fresh_vec()
+    _storage_case(mpc, f"v.reshape([2, 2]) on {alg_struct}", v, v.reshape([2, 2]))
+    v = fresh_vec()
+    _storage_case(mpc, f"v.expand_dims() on {alg_struct}", v, v.expand_dims())
+    m = fresh_mat()
+    _storage_case(mpc, f"m.filter([True, False]) on {alg_struct}", m, m.filter([True, False]))
+    m = fresh_mat()
+    _storage_case(mpc, f"m.copy() on {alg_struct}", m, m.copy())
+    v = fresh_vec()
+    s = sq.sqrt(mpc, v)
+    _storage_case(mpc, f"sqrt(v) and v on {alg_struct}", v, s)
+    # assignment: y[0] = z[1] stores a copy
+    y = fresh_mat()
+    z = fresh_mat()
+    y[0] = z[1]
+    _storage_case(mpc, f"y[0] = z[1]: y and z on {alg_struct}", z, y)
+    row = fresh_mat()[1]
+    t = fresh_mat()
+    t[0] = row
+    _storage_case(mpc, f"t[0] = row: t and row on {alg_struct}", row, t)
+    block = fresh_mat()[0:1]
+    tb = fresh_mat()
+    _set_slice(tb, 1, 2, block)
+    _storage_case(mpc, f"t[1:2] = block: t and block on {alg_struct}", block, tb)
+    part = fresh_vec()[0:2]
+    tv = fresh_vec()
+    _set_slice(tv, 2, 4, part)
+    _storage_case(mpc, f"v[2:4] = part: v and part on {alg_struct}", part, tv)
+    v = fresh_vec()
+    _storage_case(mpc, f"v.expand_values(2) on {alg_struct}", v, v.expand_values(2))
+    m = fresh_mat()
+    _storage_case(mpc, f"m.diagonal_transpose(False) on {alg_struct}", m, m.diagonal_transpose(False))
+    # append and extend store copies
+    a = fresh_mat()
+    r = fresh_mat()[0]
+    a.append(r)
+    _storage_case(mpc, f"a.append(r): a and r on {alg_struct}", r, a[2:])
+    a_before = _snapshot(a)
+    _write_into(r)
+    assert_eq(f"CP{mpc.pid}:\tstorage: a write into r after a.append(r) leaves a on {alg_struct}", _unchanged(a, a_before), True)
+    e = fresh_mat()
+    o = fresh_mat()
+    e.extend(o)
+    e_before = _snapshot(e)
+    _write_into(o)
+    assert_eq(f"CP{mpc.pid}:\tstorage: a write into o after e.extend(o) leaves e on {alg_struct}", _unchanged(e, e_before), True)
+    # a row read, written to, changes nothing in its source (and a product of the source stays right)
+    w = fresh_mat()
+    row_w = w[0]
+    row_w[1] = w[1, 2]
+    check_contract(mpc, f"storage: m after row = m[0]; row[1] = m[1, 2] on {alg_struct}", w,
+                   [v for r_ in _P2_FP for v in r_], error=1e-6)
+    check_contract(mpc, f"storage: m * m after the write into its row on {alg_struct}", _st_mul(mpc, w, w),
+                   [v * v for r_ in _P2_FP for v in r_], error=1e-5)
+
+
+@sequre
+def _st_delayed_matmul_sum(mpc, a, p):
+    with mpc.delayed_truncation():
+        s = a @ a + p @ p
+    s.itrunc(mpc)
+    return s
+
+
+@sequre
+def _st_delayed_mul_sum(mpc, a, p):
+    with mpc.delayed_truncation():
+        s = a * a + p * p
+    s.itrunc(mpc)
+    return s
+
+
+def _set_cell(t, i: int, j: int, v):
+    t[i, j] = v
+
+
+def _chained_set(t, v):
+    # t[0][1] = v: the row is a copy, so this writes into the copy
+    t[0][1] = v
+
+
+def test_contract_more[TP](mpc, modulus: TP):
+    """Cases the first review round found (c29-r1-1 to -14): a public tensor times an ndarray, and switched to MHE, counts
+    once; publish opens to the compute parties only (the dealer learns no opened value), reveal_to_all gives CP0 the
+    value; integers on the small moduli of the bit protocols reveal unsigned; public products inside
+    delayed_truncation() keep the secret ones' scale; filter, reverse, diagonal_contig and diagonal_transpose clear the
+    diagonal flag, and a tall identity adds; a public addend of the wrong shape raises at every party; a scalar value
+    does not carry its partitions into a tensor (on a small modulus too); a negated public zero; diag in its value's
+    scale; pad_with_value, diagonal_contig, diagonal_transpose, switch_ring, range and the readers keep the contract;
+    t[0][1] = v changes nothing."""
+    alg_struct = "ring" if modulus.popcnt() == 1 else "field"
+    cp = mpc.pid != 0
+    raw = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 10.0]]
+    flat = [v for row in raw for v in row]
+    w = array([[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0]])
+    w_int = array([[1, 0, 2], [0, 3, 0], [-1, 0, 1]])
+    xp = Sharetensor.enc(mpc, raw, 0, modulus).publish(mpc)
+    check_contract(mpc, f"published x @ float ndarray on {alg_struct}", _st_matmul(mpc, xp, w),
+                   _plain_matmul(flat, [1.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 3.0], 3, 3, 3), public=True, error=1e-6)
+    check_contract(mpc, f"float ndarray @ published x on {alg_struct}", _st_matmul(mpc, w, xp),
+                   _plain_matmul([1.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 3.0], flat, 3, 3, 3), public=True, error=1e-6)
+    check_contract(mpc, f"published x @ int ndarray on {alg_struct}", _st_matmul(mpc, xp, w_int),
+                   _plain_matmul(flat, [1.0, 0.0, 2.0, 0.0, 3.0, 0.0, -1.0, 0.0, 1.0], 3, 3, 3), public=True, error=1e-6)
+    x = Sharetensor.enc(mpc, raw, 0, modulus)
+    check_contract(mpc, f"x.I @ float ndarray on {alg_struct}", _st_matmul(mpc, x.I, w),
+                   [1.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 3.0], public=True, error=1e-6)
+    small_raw = [[1.0, 2.0], [4.0, 6.0]]
+    check_contract(mpc, f"l2 of a published 2 x 2 on {alg_struct}", l2(mpc, Sharetensor.enc(mpc, small_raw, 0, modulus).publish(mpc)),
+                   [0.0, 5.0, 5.0, 0.0], public=False, error=1e-4)
+
+    # publish opens to the compute parties; CP0 keeps its own share (the dealer learns no opened value)
+    secret = Sharetensor.enc(mpc, [41.0, -7.0, 0.5], 0, modulus)
+    cp0_before = secret.share.copy()
+    secret.publish(mpc)
+    assert_eq(f"CP{mpc.pid}:\tpublish leaves the dealer's share as it was on {alg_struct}", secret.share == cp0_before if mpc.pid == 0 else True, True)
+    check_contract(mpc, f"published [41, -7, 0.5] on {alg_struct}", secret, [41.0, -7.0, 0.5], public=True)
+    everyone = sq.reveal_to_all(mpc, Sharetensor.enc(mpc, [41.0, -7.0, 0.5], 0, modulus))
+    assert_eq(f"CP{mpc.pid}:\treveal_to_all gives every party the value, the dealer included, on {alg_struct}", fp_to_double(everyone.share, modulus), [41.0, -7.0, 0.5])
+    already = Sharetensor.enc(mpc, [2.5, -1.0], 0, modulus).publish(mpc)
+    sq.reveal_to_all(mpc, already)
+    assert_eq(f"CP{mpc.pid}:\treveal_to_all of a published tensor gives the dealer the value on {alg_struct}", fp_to_double(already.share, modulus), [2.5, -1.0])
+
+    # integers on the bit protocols' small modulus: unsigned (counts above half the modulus stay counts)
+    small = 127 + int(modulus.popcnt() == 1)
+    counts = Sharetensor(mpc.comms.share_from_trusted_dealer([TP(5), TP(63), TP(64), TP(70), TP(100)], TP(small)), TP(small))
+    check_contract(mpc, f"integers mod {small}", counts, [5.0, 63.0, 64.0, 70.0, 100.0], fp=False, error=0.0)
+    counts_v = counts.reveal(mpc)
+    if cp:
+        assert_eq(f"CP{mpc.pid}:\treveal of integers mod {small} is unsigned on {alg_struct}", counts_v, array([5.0, 63.0, 64.0, 70.0, 100.0]))
+    a3 = Sharetensor(mpc.comms.share_from_trusted_dealer([TP(3) for _ in range(100)], modulus), modulus)
+    bit_sums = bit_decomposition_protocol(mpc, a3, 4, small, modulus).sum().reveal(mpc)
+    if cp:
+        assert_eq(f"CP{mpc.pid}:\tthe bit counts reveal as counts (100) mod {small} on {alg_struct}", [v for v in bit_sums.tolist() if v != 0.0], [100.0, 100.0])
+
+    # inside delayed_truncation(): public products keep the scale of the secret ones until the one truncation after
+    a = Sharetensor.enc(mpc, [[1.0, 2.0], [3.0, 4.0]], 0, modulus)
+    p = Sharetensor.enc(mpc, [[0.5, 0.0], [0.0, 2.0]], 0, modulus).publish(mpc)
+    check_contract(mpc, f"a @ a + p @ p inside delayed_truncation() (p public) on {alg_struct}", _st_delayed_matmul_sum(mpc, a, p), [7.25, 10.0, 15.0, 26.0], error=1e-6)
+    check_contract(mpc, f"a * a + p * p inside delayed_truncation() (p public) on {alg_struct}", _st_delayed_mul_sum(mpc, a, p), [1.25, 4.0, 9.0, 20.0], error=1e-6)
+
+    # the diagonal flag
+    rev = x.I.copy()
+    rev.reverse()
+    check_contract(mpc, f"x.I reversed on {alg_struct}", rev, [0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0], public=True)
+    check_contract(mpc, f"x + reversed x.I on {alg_struct}", _st_add(mpc, x, rev), [1.0, 2.0, 4.0, 4.0, 6.0, 6.0, 8.0, 8.0, 10.0])
+    z = Sharetensor.zeros(3, 3, modulus)
+    z.fp = True
+    zv = Sharetensor.enc(mpc, [0.5, 0.25, 0.125], 0, modulus)
+    for i in range(3):
+        _set_cell(z, i, i, zv[i])
+    f = z.filter([False, True, True])
+    check_contract(mpc, f"a diagonal matrix filtered on {alg_struct}", f, [0.0, 0.25, 0.0, 0.0, 0.0, 0.125])
+    ones23 = Sharetensor.enc(mpc, [[1.0, 1.0, 1.0], [1.0, 1.0, 1.0]], 0, modulus)
+    check_contract(mpc, f"ones + a filtered diagonal matrix on {alg_struct}", _st_add(mpc, ones23, f), [1.0, 1.25, 1.0, 1.0, 1.0, 1.125])
+    m23 = Sharetensor.enc(mpc, [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], 0, modulus)
+    check_contract(mpc, f"m.I.T + m.T (a tall identity) on {alg_struct}", _st_add(mpc, m23.I.T, m23.T), [2.0, 4.0, 2.0, 6.0, 3.0, 6.0])
+    check_contract(mpc, f"m.diagonal_contig() on {alg_struct}", m23.diagonal_contig(), _diag_contig_plain([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]))
+    check_contract(mpc, f"m.diagonal_transpose(False) on {alg_struct}", m23.diagonal_transpose(False), _diag_transpose_plain([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]))
+
+    # a public addend of the wrong shape: refused at every party, before any message
+    v3 = Sharetensor.enc(mpc, [0.5, 0.25, 0.125], 0, modulus)
+    p4 = Sharetensor.enc(mpc, [1.0, 2.0, 3.0, 4.0], 0, modulus).publish(mpc)
+    mpc.comms.sync_parties()
+    sent = mpc.stats.bytes_sent
+    refused = False
+    try:
+        _st_add(mpc, v3, p4)
+    except ValueError:
+        refused = True
+    assert_eq(f"CP{mpc.pid}:\tsecret[3] + public[4] is refused at every party before any message on {alg_struct}", (refused, mpc.stats.bytes_sent == sent), (True, True))
+    mpc.comms.sync_parties()
+
+    # a scalar value does not carry partitions into a tensor (its test is the value of r: on a small modulus it can
+    # differ between parties)
+    smallmod = TP(small)
+    b = Sharetensor(mpc.comms.share_from_trusted_dealer([TP(1) for _ in range(64)], smallmod), smallmod)
+    b.get_partitions(mpc, force=False)
+    ok_all = True
+    for i in range(0, 64, 3):
+        t = b[0:4]
+        t[1] = b[i]
+        ok_all = ok_all and not t.is_partitioned()
+    assert_eq(f"CP{mpc.pid}:\tt[1] = scalar drops t's partitions at every party (mod {small}) on {alg_struct}", ok_all, True)
+    t = b[0:4]
+    t[1] = b[5]
+    check_contract(mpc, f"t * t after t[1] = b[5] mod {small} on {alg_struct}", _st_mul(mpc, t, t), [1.0, 1.0, 1.0, 1.0], fp=False, error=0.0)
+
+    # a negated public zero (neg_mod leaves the modulus itself)
+    ni = Sharetensor.enc(mpc, [[1, 2], [3, 4]], 0, modulus)
+    neg_ident = -(ni.I)
+    check_contract(mpc, f"-(integer x).I on {alg_struct}", neg_ident, [-1.0, 0.0, 0.0, -1.0], public=True, fp=False, error=0.0)
+    tie = Sharetensor((-Sharetensor(TP(0), modulus)).share, modulus)  # the unreduced zero, the modulus itself
+    pair = Sharetensor([tie.share, TP(0)], modulus)
+    pair.public = True
+    best, top = argmax(mpc, pair)
+    check_contract(mpc, f"argmax of a public [-0, 0] on {alg_struct}", best, [0.0], public=True, fp=False, error=0.0)
+
+    # diag in its value's scale
+    n2 = Sharetensor.enc(mpc, [3, 5], 0, modulus)
+    x2 = Sharetensor.enc(mpc, [[1.0, 2.0], [3.0, 4.0]], 0, modulus)
+    d = x2.diag(n2[0])
+    check_contract(mpc, f"(fixed-point x).diag(integer 3) on {alg_struct}", d, [3.0, 0.0, 0.0, 3.0], fp=False, error=0.0)
+    check_contract(mpc, f"x + x.diag(integer 3) on {alg_struct}", _st_add(mpc, x2, d), [4.0, 2.0, 3.0, 7.0])
+
+    # pad_with_value, switch_ring, range
+    pm = Sharetensor.enc(mpc, [[1.0, 2.0], [3.0, 4.0]], 0, modulus)
+    pm.get_partitions(mpc, force=False)
+    padded = pm.pad_with_value(1.5, 1, 0, mpc)
+    check_contract(mpc, f"pad_with_value(1.5, 1, 0) on {alg_struct}", padded, [1.0, 2.0, 3.0, 4.0, 1.5, 1.5])
+    check_contract(mpc, f"pad_with_value(1.5, 1, 1) squared on {alg_struct}", _st_mul(mpc, pm.pad_with_value(1.5, 1, 1, mpc), pm.pad_with_value(1.5, 1, 1, mpc)), [1.0, 4.0, 2.25, 9.0, 16.0, 2.25])
+    ppub = Sharetensor.enc(mpc, [[1.0, 2.0], [3.0, 4.0]], 0, modulus).publish(mpc)
+    check_contract(mpc, f"pad_with_value of a public tensor on {alg_struct}", ppub.pad_with_value(-2.0, 1, 0, mpc), [1.0, 2.0, 3.0, 4.0, -2.0, -2.0], public=True)
+    if modulus.popcnt() == 1:
+        sw = pm.switch_ring(MPC_NBIT_K + MPC_NBIT_F + 2)
+        check_contract(mpc, f"switch_ring on {alg_struct}", sw, [1.0, 2.0, 3.0, 4.0])
+    rg = Sharetensor[List[TP]].range(-2, 3, modulus)
+    check_contract(mpc, f"range(-2, 3) on {alg_struct}", rg, [-2.0, -1.0, 0.0, 1.0, 2.0], public=True, fp=False, error=0.0)
+
+    # t[0][1] = v writes into a row of its own: t stays as it was (write t[0, 1] = v)
+    tc = Sharetensor.enc(mpc, raw, 0, modulus)
+    _chained_set(tc, Sharetensor.enc(mpc, [0.5], 0, modulus)[0])
+    check_contract(mpc, f"t[0][1] = v leaves t as it was on {alg_struct}", tc, flat)
+    _set_cell(tc, 0, 1, Sharetensor.enc(mpc, [0.5], 0, modulus)[0])
+    check_contract(mpc, f"t[0, 1] = v writes on {alg_struct}", tc, [1.0, 0.5, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 10.0])
+
+    # the readers: no cached roots (they started with zeros as roots)
+    test_contract_readers(mpc, modulus)
+
+
+def _diag_contig_plain(m: List[List[float]]) -> List[float]:
+    # List.diagonal_contig: each column rotated by its index, row-major
+    rows = len(m)
+    cols = len(m[0])
+    out = [[0.0 for _ in range(cols)] for _ in range(rows)]
+    for j in range(cols):
+        for i in range(rows):
+            out[i][j] = m[(i + j) % rows][j]
+    return [v for row in out for v in row]
+
+
+def _diag_transpose_plain(m: List[List[float]]) -> List[float]:
+    # List.diagonal_transpose(skinny=False): row 0, then rows 1.. rotated by -i + rows, in reverse order
+    rows = len(m)
+    cols = len(m[0])
+    def rot(row: List[float], k: int) -> List[float]:
+        n = len(row)
+        k = k % n
+        return [row[(i + k) % n] for i in range(n)]
+    out = [m[0]]
+    rest = [rot(m[i], -i + rows) for i in range(1, rows)]
+    rest.reverse()
+    out.extend(rest)
+    return [v for row in out for v in row]
+
+
+def test_contract_readers[TP](mpc, modulus: TP):
+    """read_beaver_vector, read_beaver_matrix, read_filtered_matrix: the value x_r + r of the files, partitioned, without cached roots
+    (M-MPC-02: zeros were taken for the roots, so sqrt of a tensor read from a file gave zero)."""
+    alg_struct = "ring" if modulus.popcnt() == 1 else "field"
+    xs = [4.0, 9.0, 2.25]
+    x_r_vals = [double_to_fp(v, modulus) for v in xs]
+    n_cp = mpc.comms.number_of_parties - 1
+    with mpc.randomness.global_stream():
+        masks = [[TP(prg.getrandbits(60)) for _ in range(3)] for _ in range(n_cp)]
+    # x_r = value - (sum of masks); CP2's file adds x_r (the readers' convention), CP0's r is the sum of the masks
+    total = [TP(0) for _ in range(3)]
+    for p_ in range(n_cp):
+        total = [total[i].add_mod(masks[p_][i], modulus) for i in range(3)]
+    x_r = [x_r_vals[i].sub_mod(total[i], modulus) for i in range(3)]
+    mine = total if mpc.pid == 0 else masks[mpc.pid - 1]
+    path_x = f"tests/data/temp_c29_reader_{mpc.pid}_x.txt"
+    path_r = f"tests/data/temp_c29_reader_{mpc.pid}_r.txt"
+    with open(path_x, 'w') as fx:
+        fx.write(' '.join([str(v) for v in x_r]) + '\n')
+        fx.write(' '.join([str(v) for v in x_r]) + '\n')
+    with open(path_r, 'w') as fr:
+        fr.write(' '.join([str(v) for v in mine]) + '\n')
+        fr.write(' '.join([str(v) for v in mine]) + '\n')
+    with open(path_x) as fx, open(path_r) as fr:
+        vec = Sharetensor.read_beaver_vector(mpc, fx, fr, 3, modulus, False)
+    vec.fp = True
+    check_contract(mpc, f"read_beaver_vector on {alg_struct}", vec, xs, error=1e-9)
+    check_contract(mpc, f"sqrt of a tensor read by read_beaver_vector on {alg_struct}", sq.sqrt(mpc, vec), [2.0, 3.0, 1.5], error=1e-4)
+    with open(path_x) as fx, open(path_r) as fr:
+        mat = Sharetensor.read_beaver_matrix(mpc, fx, fr, 2, 3, modulus, False)
+    mat.fp = True
+    check_contract(mpc, f"read_beaver_matrix on {alg_struct}", mat, [4.0, 9.0, 2.25, 4.0, 9.0, 2.25], error=1e-9)
+    with open(path_x) as fx, open(path_r) as fr:
+        filtered = Sharetensor.read_filtered_matrix(mpc, fx, fr, [True, True], [True, True, True], 2, 3, 0, 1, modulus, False)[0]
+    filtered.fp = True
+    check_contract(mpc, f"read_filtered_matrix on {alg_struct}", filtered, [4.0, 9.0, 2.25, 4.0, 9.0, 2.25], error=1e-9)
+    check_contract(mpc, f"sqrt of a matrix read by read_filtered_matrix on {alg_struct}", sq.sqrt(mpc, filtered), [2.0, 3.0, 1.5, 2.0, 3.0, 1.5], error=1e-4)
+    os.remove(path_x)
+    os.remove(path_r)
+
+
+def _plain_iadd(t, raw):
+    # Sharetensor.__iadd__ with a raw list (no @sequre)
+    t += raw
+    return t
+
+
+def _plain_isub(t, raw):
+    t -= raw
+    return t
+
+
+def _set_slice(t, lo: int, hi: int, v):
+    t[lo:hi] = v
+
+
+@sequre
+def _st_delayed_dot_sum(mpc, a, p):
+    with mpc.delayed_truncation():
+        s = sq.dot(mpc, a, a, 0) + sq.dot(mpc, p, p, 0)
+    s.itrunc(mpc)
+    return s
+
+
+@sequre
+def _st_delayed_float_sum(mpc, a, p):
+    with mpc.delayed_truncation():
+        s = a * a + p * 2.0
+    s.itrunc(mpc)
+    return s
+
+
+@sequre
+def _st_delayed_public_itrunc(mpc, p):
+    with mpc.delayed_truncation():
+        q = p * p
+        q.itrunc(mpc)
+    q.itrunc(mpc)
+    return q
+
+
+def test_contract_more_2[TP](mpc, modulus: TP):
+    """Cases the second review round found (c29-r2-1 to -9) and tests that would have passed with a defect put back
+    (c29-r2-2): a secret matrix plus a float vector; raw in-place sums (M-MPC-04); a - b and a diagonal operand outside
+    @sequre (M-MPC-03); public dot, public x float and a public itrunc inside delayed_truncation(); the diagonal flag of
+    diagonal_contig and diagonal_transpose of a diagonal matrix; trunc and the transpose of an empty matrix in lists of
+    their own; a negative index into a non-square diagonal matrix; the identity of a tall matrix; integers after
+    switch_ring; to_bits of a negated public zero; dot's axis on the public path."""
+    alg_struct = "ring" if modulus.popcnt() == 1 else "field"
+    cp = mpc.pid != 0
+    m = Sharetensor.enc(mpc, [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], 0, modulus)
+    check_contract(mpc, f"secret matrix + [0.5, 0.25, 0.125] on {alg_struct}", _st_add(mpc, m, [0.5, 0.25, 0.125]), [1.5, 2.25, 3.125, 4.5, 5.25, 6.125])
+    m.get_partitions(mpc, force=False)
+    check_contract(mpc, f"partitioned secret matrix - [0.5, 0.25, 0.125] on {alg_struct}", _st_sub(mpc, m, [0.5, 0.25, 0.125]), [0.5, 1.75, 2.875, 3.5, 4.75, 5.875])
+
+    # raw in-place sums: a local sum of raw shares (every party's own), partitions dropped (M-MPC-04)
+    v = Sharetensor.enc(mpc, [0.5, 0.25, 0.125], 0, modulus)
+    v.get_partitions(mpc, force=False)
+    one = double_to_fp(1.0, modulus)
+    raw = [one if mpc.pid == 1 else TP(0), TP(0), TP(0)]
+    w = _plain_iadd(v.copy(), raw)
+    check_contract(mpc, f"x += raw [1.0 at CP1] on {alg_struct}", w, [1.5, 0.25, 0.125])
+    check_contract(mpc, f"(x += raw) squared on {alg_struct}", _st_mul(mpc, w, w), [2.25, 0.0625, 0.015625])
+    w2 = _plain_isub(v.copy(), raw)
+    check_contract(mpc, f"x -= raw [1.0 at CP1] on {alg_struct}", w2, [-0.5, 0.25, 0.125])
+    check_contract(mpc, f"(x -= raw) squared on {alg_struct}", _st_mul(mpc, w2, w2), [0.25, 0.0625, 0.015625])
+
+    # a - b outside @sequre, both orders, and with a diagonal operand (M-MPC-03)
+    a2 = Sharetensor.enc(mpc, [[1.0, 2.0], [3.0, 4.0]], 0, modulus)
+    b2 = Sharetensor.enc(mpc, [[0.5, -1.0], [2.0, 0.25]], 0, modulus)
+    check_contract(mpc, f"a - b outside @sequre on {alg_struct}", _plain_sub(a2, b2), [0.5, 3.0, 1.0, 3.75])
+    check_contract(mpc, f"b - a outside @sequre on {alg_struct}", _plain_sub(b2, a2), [-0.5, -3.0, -1.0, -3.75])
+    d2 = a2.diag(Sharetensor.enc(mpc, [1.5], 0, modulus)[0])
+    check_contract(mpc, f"diag - a outside @sequre on {alg_struct}", _plain_sub(d2, a2), [0.5, -2.0, -3.0, -2.5])
+    check_contract(mpc, f"a - diag outside @sequre on {alg_struct}", _plain_sub(a2, d2), [-0.5, 2.0, 3.0, 2.5])
+    check_contract(mpc, f"a + diag outside @sequre on {alg_struct}", _plain_add(a2, d2), [2.5, 2.0, 3.0, 5.5])
+
+    # public products inside delayed_truncation(): dot, x float, and an itrunc inside the block (a no-op there)
+    av = Sharetensor.enc(mpc, [1.0, 2.0, 3.0], 0, modulus)
+    pv = Sharetensor.enc(mpc, [0.5, 1.5, -2.0], 0, modulus).publish(mpc)
+    check_contract(mpc, f"a.a + p.p inside delayed_truncation() (p public) on {alg_struct}", _st_delayed_dot_sum(mpc, av, pv), [14.0 + 6.5], error=1e-6)
+    a22 = Sharetensor.enc(mpc, [[1.0, 2.0], [3.0, 4.0]], 0, modulus)
+    p22 = Sharetensor.enc(mpc, [[0.5, 0.0], [0.0, 2.0]], 0, modulus).publish(mpc)
+    check_contract(mpc, f"a * a + p * 2.0 inside delayed_truncation() (p public) on {alg_struct}", _st_delayed_float_sum(mpc, a22, p22), [2.0, 4.0, 9.0, 20.0], error=1e-6)
+    check_contract(mpc, f"a public p * p, itrunc inside and after delayed_truncation() on {alg_struct}", _st_delayed_public_itrunc(mpc, p22), [0.25, 0.0, 0.0, 4.0], public=True, error=1e-6)
+
+    # diagonal_contig and diagonal_transpose of a diagonal matrix: no diagonal flag on the result
+    dg = a2.diag(Sharetensor.enc(mpc, [2.0], 0, modulus)[0])
+    check_contract(mpc, f"diagonal_contig of a diagonal matrix on {alg_struct}", dg.diagonal_contig(), _diag_contig_plain([[2.0, 0.0], [0.0, 2.0]]))
+    check_contract(mpc, f"diagonal_transpose of a diagonal matrix on {alg_struct}", dg.diagonal_transpose(False), _diag_transpose_plain([[2.0, 0.0], [0.0, 2.0]]))
+
+    # trunc and the transpose of an empty matrix: lists of their own
+    x3 = Sharetensor.enc(mpc, [[1.0, 2.0], [3.0, 4.0]], 0, modulus)
+    y3 = x3.trunc(mpc.fp)
+    y3.append(Sharetensor.enc(mpc, [5.0, 6.0], 0, modulus))
+    check_contract(mpc, f"x after y = x.trunc(); y.append(row) on {alg_struct}", x3, [1.0, 2.0, 3.0, 4.0])
+    check_contract(mpc, f"x * x after y = x.trunc(); y.append(row) on {alg_struct}", _st_mul(mpc, x3, x3), [1.0, 4.0, 9.0, 16.0])
+    em = x3[2:]
+    emt = em.T
+    emt.append(Sharetensor.enc(mpc, [1.0, 2.0], 0, modulus))
+    assert_eq(f"CP{mpc.pid}:\ta row appended to the transpose of an empty matrix leaves the matrix empty on {alg_struct}", len(em.share), 0)
+
+    # a negative index into a non-square diagonal matrix
+    m23 = Sharetensor.enc(mpc, [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], 0, modulus)
+    half = Sharetensor.enc(mpc, [0.5], 0, modulus)[0]
+    d23 = m23.diag(half)
+    _set_cell(d23, -1, -1, half)
+    check_contract(mpc, f"diag 2 x 3 with [-1, -1] = 0.5 on {alg_struct}", d23, [0.5, 0.0, 0.0, 0.0, 0.5, 0.5])
+    check_contract(mpc, f"m + that on {alg_struct}", _st_add(mpc, m23, d23), [1.5, 2.0, 3.0, 4.0, 5.5, 6.5])
+
+    # the identity of a tall matrix
+    m32 = Sharetensor.enc(mpc, [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], 0, modulus)
+    check_contract(mpc, f"(3 x 2).I on {alg_struct}", m32.I, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], public=True)
+    check_contract(mpc, f"(3 x 2) + its I on {alg_struct}", _st_add(mpc, m32, m32.I), [2.0, 2.0, 3.0, 5.0, 5.0, 6.0])
+
+    # integers after switch_ring stay signed; to_bits of a negated public zero
+    if modulus.popcnt() == 1:
+        n3 = Sharetensor.enc(mpc, [3, -2, 5], 0, modulus)
+        for bits in [40, 63, 64]:
+            sw = n3.switch_ring(bits)
+            sw_v = sw.reveal(mpc)
+            if cp:
+                assert_eq(f"CP{mpc.pid}:\tinteger [3, -2, 5] after switch_ring({bits}) reveals signed", sw_v, array([3.0, -2.0, 5.0]))
+    pz = Sharetensor.enc(mpc, [0, 5], 0, modulus).publish(mpc)
+    npz = -pz
+    bits_of = npz.to_bits(mpc, 8, MPC_SECOND_FIELD_SIZE)
+    if cp:
+        assert_eq(f"CP{mpc.pid}:\tto_bits of a negated public zero has no bit set on {alg_struct}", bits_of.share[0].to_int(), [0 for _ in range(8)])
+
+    # dot's axis on the public path: refused as on the Beaver path
+    refused = False
+    try:
+        sq.dot(mpc, av, pv, 1)
+    except AssertionError:
+        refused = True
+    assert_eq(f"CP{mpc.pid}:\tdot of vectors along axis 1 with a public operand is refused at every party on {alg_struct}", refused, True)
+    mpc.comms.sync_parties()
+
+
+def test_public_to_mhe[TP](mpc, modulus: TP):
+    """A public Sharetensor switched to MHE counts once: CP1 alone hands its value to the switch (c29-r1-2: a published
+    tensor became an MPA of N - 1 times it). Needs the MHE setup."""
+    alg_struct = "ring" if modulus.popcnt() == 1 else "field"
+    raw = [[1.0, 2.0], [3.0, 4.0]]
+    secret_mpa = Sharetensor.enc(mpc, raw, 0, modulus).to_mpa(mpc, dtype=float).reveal()
+    public_mpa = Sharetensor.enc(mpc, raw, 0, modulus).publish(mpc).to_mpa(mpc, dtype=float).reveal()
+    if mpc.pid:
+        assert_eq_approx(f"CP{mpc.pid}:\ta secret Sharetensor as an MPA on {alg_struct}", secret_mpa, array(raw), error=1e-4)
+        assert_eq_approx(f"CP{mpc.pid}:\ta published Sharetensor as an MPA on {alg_struct}", public_mpa, array(raw), error=1e-4)
+
+
 def test_sharetensor[TP](mpc: MPCEnv[TP], modulus: TP):
     alg_struct = "ring" if modulus.popcnt() == 1 else "field"
     print(f'CP{mpc.pid}:\tTesting shared tensor on {alg_struct} ... \n')
@@ -939,5 +2131,19 @@ def test_sharetensor[TP](mpc: MPCEnv[TP], modulus: TP):
     test_public_sums_alias_nothing(mpc, modulus)
     test_expand_dims_and_vstack(mpc, modulus)
     test_rand(mpc, modulus)
+    # The Sharetensor contract after every operation (cluster 29)
+    test_reveal_values(mpc, modulus)
+    test_empty_tensors(mpc, modulus)
+    test_contract_elementwise(mpc, modulus)
+    test_contract_broadcast(mpc, modulus)
+    test_contract_constants(mpc, modulus)
+    test_contract_products(mpc, modulus)
+    test_contract_powers(mpc, modulus)
+    test_contract_roots(mpc, modulus)
+    test_contract_methods(mpc, modulus)
+    test_contract_storage(mpc, modulus)
+    test_contract_more(mpc, modulus)
+    test_contract_more_2(mpc, modulus)
+    test_public_to_mhe(mpc, modulus)
     
     print(f'CP{mpc.pid}:\tShared tensor tests on {alg_struct} passed.\n')

@@ -10,9 +10,106 @@ from sequre.utils.io import read_vector, read_matrix, read_ndarray
 from sequre.constants import SMALL_CYCLES_INSTR_COST_ESTIMATE
 from sequre.types.utils import num_to_bits, contains_type
 
-from utils import double_to_fp
+from utils import double_to_fp, fp_to_double
 
 
+def _trunc_public(value, modulus: mpc_uint, m: int = MPC_NBIT_F):
+    # Local truncation of a public fixed-point value (scalar, list or matrix) by m bits: values above modulus / 2 are
+    # negative, so they shift as -((modulus - v) >> m) (a plain >> would be wrong for them). Rounds toward zero.
+    if isinstance(value, list):
+        return [_trunc_public(e, modulus, m) for e in value]
+
+    if value > (modulus >> mpc_uint(1)):
+        q = (modulus - value) >> mpc_uint(m)
+        return modulus - q if q else mpc_uint(0)
+    return value >> mpc_uint(m)
+
+
+def _reads_signed(modulus: mpc_uint) -> bool:
+    # Integer shares hold signed integers (on the ring, the field, or a ring a program switched to), except on the small
+    # moduli of the bit protocols, below 2^8 (MPC_SECOND_FIELD_SIZE, MPC_THIRD_FIELD_SIZE, MPC_SECOND_RING_SIZE,
+    # DELIMITER_PRIME and the ring above it: 13 to 128), which hold bits and their counts: never negative, and counts may
+    # exceed half such a modulus (review c29-r1-3; c29-r2-6: a width of 2^64 left switch_ring's rings unsigned)
+    return modulus.bitlen() > 8
+
+
+def _signed_floats(raw, modulus: mpc_uint):
+    # Revealed integer shares as numbers: on an MPC modulus values above modulus / 2 are the negative ones (as the
+    # protocols read them), on a small one values are as they are; beyond 2^53 a double keeps only the leading 53 bits.
+    # An unreduced zero (the modulus itself: neg_mod(0)) is zero.
+    if isinstance(raw, list):
+        return [_signed_floats(e, modulus) for e in raw]
+    else:
+        v = raw if raw < modulus else raw - modulus
+        if _reads_signed(modulus) and v > (modulus >> mpc_uint(1)):
+            return -(modulus - v).to_float()
+        return v.to_float()
+
+
+def _list_is_empty(x) -> bool:
+    # A list without elements: no entries, or (2-dim) no rows or rows without entries. The shape is the same at every
+    # party, so every party answers alike.
+    if isinstance(x, list[list]):
+        return len(x) == 0 or len(x[0]) == 0
+    elif isinstance(x, list):
+        return len(x) == 0
+    else:
+        return False
+
+
+def _owned(x, own: bool):
+    # x itself, or (own) a copy of its lists (Sequre's list copy is deep); a scalar is a value either way
+    if isinstance(x, list):
+        return x.copy() if own else x
+    return x
+
+
+def _transposed(x):
+    # x transposed in lists of its own (List.transpose returns a vector, and an empty matrix, itself)
+    if isinstance(x, list[list]):
+        t = x.transpose()
+        return t.copy() if t is x else t
+    return _owned(x, True)
+
+
+def _flattened(x):
+    # x flattened in a list of its own (List.flatten returns a vector itself)
+    if isinstance(x, list[list]):
+        return x.flatten()
+    return _owned(x, True)
+
+
+def _expanded(x, axis: int):
+    # x with a new axis, in lists of its own (List.expand_dims(0) wraps the list itself)
+    return _owned(x, True).expand_dims(axis) if axis == 0 else x.expand_dims(axis)
+
+
+# The contract of a Sharetensor (cluster 29). Every method here and every operation of InternalMPC keeps it; the tests
+# check it after each operation (tests/unit_tests/test_sharetensor.codon, _check_contract).
+# - Value. A secret tensor's value is the sum, mod `modulus`, of the compute parties' (CP1 to CP(N-1)) `share`. A
+#   public tensor (`public`) holds its whole value in `share` at every compute party, however it became public (`I`,
+#   `range`, `publish`, `reveal_to_all`, `to_bits` of a public tensor, the result of an operation whose operands are
+#   all public). The trusted dealer CP0 is no part of either value and its `share` is never read as one: it holds zeros
+#   or a protocol's leftovers for a secret tensor, and for a public one what it computed locally (the value of `I`,
+#   `range` and constants) or zeros (`publish` opens to the compute parties only: the dealer learns no opened value;
+#   `reveal_to_all` is the explicit way to give it one). Beside a secret operand a public one counts once: added at CP1
+#   (the hub) only, multiplied locally at every party, turned into shares held by CP1 where an operation has no local
+#   form (InternalMPC.__as_shares), or held by CP1 alone when it leaves MPC (`to_ciphertensor`). Sums, products, powers
+#   and constants of public operands give public results; comparisons, division and square roots give secret ones.
+# - Flags, the same at every party. `fp`: the value is in fixed point, at scale 2^MPC_NBIT_F; otherwise it holds
+#   integers. `public`: as above. `diagonal`: set only when every entry off the diagonal is zero.
+# - Beaver partitions. `x_r` and `r` are both held or both empty (`is_partitioned()`, which tests `r`), with the same
+#   answer at every party, CP0 included, and never by the value of a number in `x_r` (a scalar's answer is the value
+#   of its `r`, so element assignment, `append` and `extend` take a scalar value as unpartitioned). Held, they partition the
+#   present value: at each compute party `x_r` is the opened value minus the mask (the same at all of them) and `r`
+#   that party's share of the mask; CP0 holds the whole mask in `r` (its `x_r` is not read). A public tensor holds
+#   none: it is never partitioned as if its value were a share (`get_partitions` refuses).
+# - Cached roots. `sqrt` and `sqrt_inv` are both empty, or both fixed-point shares of the square root of the present
+#   value and of its inverse. Only vectors and matrices of secret values cache them (`_has_roots()`: a scalar's empty
+#   cache, TP(0), cannot be told apart from a share of zero at some party), and every operation that changes the value
+#   leaves them empty unless it computes the new ones.
+# - Storage: no two tensors share a list. An element read (`x[i]`) gives a tensor of its own and an element assignment
+#   (`x[i] = y`) stores a copy, so a write into one tensor never changes another. (The user's answer on M-MPC-18.)
 class Sharetensor[TP]:
     share: TP
     x_r: TP
@@ -95,48 +192,83 @@ class Sharetensor[TP]:
         self.diagonal = other.diagonal
     
     def __iter__(self: Sharetensor[TP]):
+        # The elements (rows of a matrix) as x[i] gives them: tensors of their own
         for i in range(len(self)): yield self[i]
-    
+
+    def _rows(self: Sharetensor[TP]):
+        # The library's read-only walk over the elements: views (_view), no copies. A caller must not write into them.
+        for i in range(len(self)): yield self._view(i)
+
     def __getitem__(self: Sharetensor[TP], index):
+        # What the index selects, as a tensor of its own: its shares copied, and its Beaver partitions and cached roots
+        # where this tensor holds them (a scalar caches none), so that a write into the result leaves this tensor alone
+        return self._select(index, True)
+
+    def _view(self: Sharetensor[TP], index):
+        # x[index] without the copies, for the library's read-only loops (sum, the stdlib's row walks): the result
+        # shares this tensor's lists, so it must not be written into
+        return self._select(index, False)
+
+    def _select(self: Sharetensor[TP], index, own: bool):
         item_share = self.share[index]
+        partitioned = self.is_partitioned()
+        roots = self._has_roots() and not isinstance(item_share, ByVal)
         return Sharetensor(
-            share=item_share,
-            x_r=self.x_r[index] if self.x_r else type(item_share)(0),
-            r=self.r[index] if self.r else type(item_share)(0),
+            share=_owned(item_share, own),
+            x_r=_owned(self.x_r[index], own) if partitioned else type(item_share)(0),
+            r=_owned(self.r[index], own) if partitioned else type(item_share)(0),
             modulus=self.modulus,
-            sqrt=self.sqrt[index] if self.sqrt else type(item_share)(0),
-            sqrt_inv=self.sqrt_inv[index] if self.sqrt_inv else type(item_share)(0),
+            sqrt=_owned(self.sqrt[index], own) if roots else type(item_share)(0),
+            sqrt_inv=_owned(self.sqrt_inv[index], own) if roots else type(item_share)(0),
             fp=self.fp,
             public=self.public,
             diagonal=False)
-    
+
     def __setitem__(self: Sharetensor[TP], index, other):
+        # other's value into the selected entries, as a copy: no list of other is stored, so a later write into either
+        # tensor leaves the other alone. Beaver partitions and cached roots stay only where both sides hold them (the
+        # selected entries then take other's); otherwise this tensor drops them, at every party alike: whether a list
+        # holds partitions is the same at every party. A scalar other counts as unpartitioned: its test is the value
+        # of r, zero at some party with probability about 1/modulus (negligible on the MPC moduli, not on the bit
+        # protocols' small ones: c29-r1-8), and x_r is zero at CP0 (M-MPC-07). An integer other goes into fixed point
+        # for a fixed-point tensor; a fixed-point other into an integer tensor, or a public one into a secret one (and
+        # back), is refused.
         assert self.public == other.public, f"Sharetensor: cannot set public:{other.public} value into public:{self.public}"
         self._require_same_modulus(other, "item assignment")
 
         if self.fp:
             other = other.to_fp()
-        assert self.fp == other.fp, f"Sharetensor: cannot set fp:{other.fp} value into fp:{self.fp}"
+        assert self.fp == other.fp, f"Sharetensor: cannot set fp:{other.fp} value into fp:{self.fp}: convert this tensor with to_fp() first"
 
         if isinstance(index, tuple[int, int]):
             ri, ci = index
-            self.diagonal = self.diagonal and (ri == ci)
+            if isinstance(TP, list[list]):
+                rows = len(self.share)
+                cols = len(self.share[0]) if rows else 0
+                ri = ri + rows if ri < 0 else ri
+                ci = ci + cols if ci < 0 else ci
+            self.diagonal = self.diagonal and (ri == ci)  # (a negative index counts from the end: c29-r2-4)
         else:
             self.diagonal = False
-        
-        self.share[index] = other.share
-        if not other.x_r: self.x_r = TP(0)
-        elif self.x_r: self.x_r[index] = other.x_r
-        
-        if not other.r: self.r = TP(0)
-        elif self.r:self.r[index] = other.r
 
-        if not other.sqrt: self.sqrt = TP(0)
-        elif self.sqrt: self.sqrt[index] = other.sqrt
-        
-        if not other.sqrt_inv: self.sqrt_inv = TP(0)
-        elif self.sqrt_inv: self.sqrt_inv[index] = other.sqrt_inv
-        
+        partitioned = self.is_partitioned() and other.is_partitioned() and not isinstance(other.share, ByVal)
+        roots = self._has_roots() and other._has_roots()
+
+        self.share[index] = _owned(other.share, True)
+        if partitioned:
+            self.x_r[index] = _owned(other.x_r, True)
+            self.r[index] = _owned(other.r, True)
+        else:
+            self.x_r = TP(0)
+            self.r = TP(0)
+
+        if roots:
+            self.sqrt[index] = _owned(other.sqrt, True)
+            self.sqrt_inv[index] = _owned(other.sqrt_inv, True)
+        else:
+            self.sqrt = TP(0)
+            self.sqrt_inv = TP(0)
+
     def __bool__(self: Sharetensor[TP]) -> bool:
         return bool(self.share)
     
@@ -144,10 +276,11 @@ class Sharetensor[TP]:
         return int(self.share)
     
     def __neg__(self: Sharetensor[TP]) -> Sharetensor[TP]:
+        partitioned = self.is_partitioned()
         return Sharetensor(
             share = self.share.neg_mod(self.modulus),
-            x_r = self.x_r.neg_mod(self.modulus) if self.x_r else self.x_r,
-            r = self.r.neg_mod(self.modulus) if self.r else self.r,
+            x_r = self.x_r.neg_mod(self.modulus) if partitioned else TP(0),
+            r = self.r.neg_mod(self.modulus) if partitioned else TP(0),
             modulus = self.modulus,
             sqrt = TP(0),
             sqrt_inv = TP(0),
@@ -165,47 +298,58 @@ class Sharetensor[TP]:
                 f"{modulus_name(other.modulus)}: build both on one (Sharetensor.enc takes mpc.default_mpc_modulus unless "
                 f"given another)")
 
+    def _require_same_kind(self, other, op: str):
+        # Two secret or two public operands. A public operand beside a secret one must be added at one party only,
+        # which this method cannot tell (InternalMPC.add can: x = x + y inside a @sequre function); refused at every
+        # party, as the flags are the same at every party. So is mixed fixed point, which InternalMPC.add scales.
+        if self.public != other.public:
+            raise ValueError(
+                f"Sharetensor {op}=: a public and a secret operand cannot be combined in place (it would count the "
+                f"public one at every party): write x = x {op} y inside a @sequre function")
+        assert self.fp == other.fp, f"Sharetensor {op}=: cannot combine fp:{other.fp} value with fp:{self.fp} in place: convert the integer operand with to_fp() first, or write x = x {op} y inside a @sequre function"
+
+    def _combined(self, a: TP, b: TP, b_diagonal: bool, subtract: bool) -> TP:
+        # a + b (a - b) mod the modulus; a diagonal matrix b changes only a's diagonal, in place
+        if isinstance(TP, list[list[mpc_uint]]):
+            if b_diagonal:
+                for i in range(min(len(b), len(b[0]) if len(b) else 0)):
+                    a[i][i] = a[i][i].sub_mod(b[i][i], self.modulus) if subtract else a[i][i].add_mod(b[i][i], self.modulus)
+                return a
+        return a.sub_mod(b, self.modulus) if subtract else a.add_mod(b, self.modulus)
+
+    def _combine_in_place(self, other: Sharetensor[TP], subtract: bool):
+        # self + other (self - other) in place, for two secret or two public operands of one scale: the shares; the
+        # Beaver partitions where both hold them (their sum), else none; no cached roots; diagonal if both are
+        partitioned = self.is_partitioned() and other.is_partitioned()
+        self.share = self._combined(self.share, other.share, other.diagonal, subtract)
+        if partitioned:
+            self.x_r = self._combined(self.x_r, other.x_r, other.diagonal, subtract)
+            self.r = self._combined(self.r, other.r, other.diagonal, subtract)
+        else:
+            self.x_r = TP(0)
+            self.r = TP(0)
+        self.sqrt = TP(0)
+        self.sqrt_inv = TP(0)
+        self.diagonal = self.diagonal and other.diagonal
+
     def __iadd__(self: Sharetensor[TP], other: Sharetensor[TP]) -> Sharetensor[TP]:
         self._require_same_modulus(other, "+")
-        assert self.fp == other.fp, f"Sharetensor: cannot add fp:{other.fp} value to fp:{self.fp}"
-        if isinstance(TP, list[list[mpc_uint]]):
-            if other.diagonal:
-                for i in range(min(other.shape)):
-                    self.share[i][i] = self.share[i][i].add_mod(other.share[i][i], self.modulus)
-            else: self.share = self.share.add_mod(other.share, self.modulus)
-        else: self.share = self.share.add_mod(other.share, self.modulus)
-
-        if self.x_r and other.x_r:
-            if isinstance(TP, list[list[mpc_uint]]):
-                if other.diagonal:
-                    for i in range(min(other.shape)):
-                        self.x_r[i][i] = self.x_r[i][i].add_mod(other.x_r[i][i], self.modulus)
-                else: self.x_r = self.x_r.add_mod(other.x_r, self.modulus)
-            else: self.x_r = self.x_r.add_mod(other.x_r, self.modulus)
-        else: self.x_r = TP(0)
-
-        if self.r and other.r:
-            if isinstance(TP, list[list[mpc_uint]]):
-                if other.diagonal:
-                    for i in range(min(other.shape)):
-                        self.r[i][i] = self.r[i][i].add_mod(other.r[i][i], self.modulus)
-                else: self.r = self.r.add_mod(other.r, self.modulus)
-            else: self.r = self.r.add_mod(other.r, self.modulus)
-        else: self.r = TP(0)
-
-        self.sqrt = TP(0)
-        self.sqrt_inv = TP(0)
-        
+        self._require_same_kind(other, "+")
+        self._combine_in_place(other, False)
         return self
-    
+
     def __iadd__(self: Sharetensor[TP], other: TP) -> Sharetensor[TP]:
+        # A local sum of raw shares: every party adds its own raw values to its share, so a secret value grows by their
+        # sum over the compute parties (a public tensor stays public only if every party adds the same values). The
+        # Beaver partitions and cached roots no longer describe the value and go, at every party (M-MPC-04: the raw
+        # value was added to x_r and r too). A public constant is added with x = x + c inside a @sequre function.
         self.share = self.share.add_mod(other, self.modulus)
-        if self.is_partitioned():
-            self.x_r = self.x_r.add_mod(other, self.modulus)
-            self.r = self.r.add_mod(other, self.modulus)
+        self.x_r = TP(0)
+        self.r = TP(0)
         self.sqrt = TP(0)
         self.sqrt_inv = TP(0)
-        
+        self.diagonal = False
+
         return self
     
     def __iadd__(self: Sharetensor[TP], other: int) -> Sharetensor[TP]:
@@ -235,64 +379,38 @@ class Sharetensor[TP]:
     
     def __isub__(self: Sharetensor[TP], other: Sharetensor[TP]) -> Sharetensor[TP]:
         self._require_same_modulus(other, "-")
-        assert self.fp == other.fp, f"Sharetensor: cannot sub fp:{other.fp} value from fp:{self.fp}"
-        if isinstance(self, list[list[mpc_uint]]):
-            if other.diagonal:
-                for i in range(min(other.shape)):
-                    self.share[i][i] = self.share[i][i].sub_mod(other.share[i][i], self.modulus)
-            else: self.share = self.share.sub_mod(other.share, self.modulus)
-        else: self.share = self.share.sub_mod(other.share, self.modulus)
-        
-        if self.x_r and other.x_r:
-            if isinstance(self, list[list[mpc_uint]]):
-                if other.diagonal:
-                    for i in range(min(other.shape)):
-                        self.x_r[i][i] = self.x_r[i][i].sub_mod(other.x_r[i][i], self.modulus)
-                else: self.x_r = self.x_r.sub_mod(other.x_r, self.modulus)
-            else: self.x_r = self.x_r.sub_mod(other.x_r, self.modulus)
-        else: self.x_r = TP(0)
-        
-        if self.r and other.r:
-            if isinstance(self, list[list[mpc_uint]]):
-                if other.diagonal:
-                    for i in range(min(other.shape)):
-                        self.r[i][i] = self.r[i][i].sub_mod(other.r[i][i], self.modulus)
-                else: self.r = self.r.sub_mod(other.r, self.modulus)
-            else: self.r = self.r.sub_mod(other.r, self.modulus)
-        else: self.r = TP(0)
-        
-        self.sqrt = TP(0)
-        self.sqrt_inv = TP(0)
-        
+        self._require_same_kind(other, "-")
+        self._combine_in_place(other, True)
         return self
-    
+
     def __isub__(self: Sharetensor[TP], other: TP) -> Sharetensor[TP]:
+        # A local difference of raw shares (see __iadd__ with a raw TP)
         self.share = self.share.sub_mod(other, self.modulus)
-        if self.is_partitioned():
-            self.x_r = self.x_r.sub_mod(other, self.modulus)
-            self.r = self.r.sub_mod(other, self.modulus)
+        self.x_r = TP(0)
+        self.r = TP(0)
         self.sqrt = TP(0)
         self.sqrt_inv = TP(0)
-        
+        self.diagonal = False
+
         return self
     
     def __isub__(self: Sharetensor[TP], other: int) -> Sharetensor[TP]:
         raise NotImplementedError("Sharetensors cannot be publicly subtracted to without IR pass enabled.")
     
+    def __isub__(self: Sharetensor[TP], other: float) -> Sharetensor[TP]:
+        raise NotImplementedError("Sharetensors cannot be publicly subtracted to without IR pass enabled.")
+
     def __isub__(self: Sharetensor[TP], other: List[float]) -> Sharetensor[TP]:
         raise NotImplementedError("Sharetensors cannot be subtracted by list of floats without IR pass enabled.")
-    
+
     def __sub__(self: Sharetensor[TP], other) -> Sharetensor[TP]:
-        if isinstance(other, Sharetensor[TP]):
-            new_number = Sharetensor(self if not self.diagonal else other)
-            new_number = new_number - (other if not self.diagonal else self)
-            return new_number
-        else:
-            new_number = Sharetensor(self)
-            new_number = new_number - other
-            return new_number
-    
-    def __imul__(self: Sharetensor[TP], other) -> Sharetensor[TP]:        
+        # self - other in a new tensor (M-MPC-03: this called itself, and reversed the operands of a diagonal self).
+        # A diagonal other changes only the diagonal (__isub__); a diagonal self is a full copy minus other.
+        new_number = Sharetensor(self)
+        new_number -= other
+        return new_number
+
+    def __imul__(self: Sharetensor[TP], other) -> Sharetensor[TP]:
         if isinstance(other, Sharetensor):
             raise NotImplementedError("Sharetensors cannot be multiplied without IR pass enabled.")
         elif isinstance(other, float):
@@ -300,16 +418,14 @@ class Sharetensor[TP]:
         elif isinstance(other, List[float]) or isinstance(other, List[List[float]]):
             raise NotImplementedError("Sharetensors cannot be multiplied by list of floats without IR pass enabled.")
         else:
+            # A public integer factor (an int, or a raw TP such as a fixed-point encoding): every party's shares, and
+            # the partitions (k x = k x_r + k r), times it; the cached roots no longer belong to the value (M-MPC-02)
             self.share = self.share.mul_mod(other, self.modulus)
             if self.is_partitioned():
                 self.x_r = self.x_r.mul_mod(other, self.modulus)
                 self.r = self.r.mul_mod(other, self.modulus)
-            
-            # TODO: Fix sqrt
-            # other_sqrt = math.sqrt(other)
-            # self.sqrt *= other_sqrt
-            # self.sqrt_inv /= other_sqrt
-            
+            self.sqrt = TP(0)
+            self.sqrt_inv = TP(0)
             return self
     
     def __mul__(self: Sharetensor[TP], other) -> Sharetensor[TP]:
@@ -353,6 +469,27 @@ class Sharetensor[TP]:
     def dot(self, mpc, other: Sharetensor, axis: int = 0) -> Sharetensor:
         self._require_same_modulus(other, "dot")
         modulus = self.modulus
+
+        if self.public or other.public:
+            assert 0 <= axis < self.share.ndim, "MPC.arithmetic: invalid axis for dot product"  # as the Beaver path (c29-r2-9)
+            # A public operand multiplies every party's shares locally and counts once (M-MPC-01: it was partitioned as
+            # a share, so the compute parties' copies added up). Two fixed-point factors: the truncation protocol for a
+            # secret product, a local signed shift for a public one (both public, computed at every party).
+            xy = self.share.mul_mod(other.share, modulus)
+            rows = xy.transpose() if axis == 1 else xy
+            c = rows[0].zeros()
+            for e in rows: c = c.add_mod(e, modulus)
+            public = self.public and other.public
+            if self.is_fp() and other.is_fp():
+                if public:
+                    # (deferred inside MPCEnv.delayed_truncation(), as the protocol's truncation is)
+                    c = _trunc_public(c, modulus) if mpc.fp.truncation_allowed() else c
+                else:
+                    c = mpc.fp.trunc(c, modulus)
+            psv = Sharetensor(c, modulus)
+            psv.fp = self.is_fp() or other.is_fp()
+            psv.public = public
+            return psv
 
         x_1_r, r_1 = self.get_partitions(mpc, force=False)
         x_2_r, r_2 = other.get_partitions(mpc, force=False)
@@ -418,14 +555,16 @@ class Sharetensor[TP]:
         return stensor
     
     def diag(self: Sharetensor[TP], other: Sharetensor[mpc_uint]) -> Sharetensor[TP]:
-        diagonal_sv = self.zeros()
-
-        for i in range(len(diagonal_sv)):
-            diagonal_sv[i, i] = other
-        
-        diagonal_sv.modulus = other.modulus
+        # A matrix of this tensor's shape with the scalar other on the diagonal and zeros elsewhere, in other's modulus,
+        # scale and publicity (c29-r1-14: it was built in this tensor's scale, an integer other scaled into fixed point,
+        # and then flagged with other's scale), without partitions
+        diagonal_sv = Sharetensor(self.share.zeros(), other.modulus)
         diagonal_sv.fp = other.fp
         diagonal_sv.public = other.public
+
+        rows = len(diagonal_sv.share)
+        for i in range(min(rows, len(diagonal_sv.share[0]) if rows else 0)):
+            diagonal_sv[i, i] = other
         diagonal_sv.diagonal = True
 
         return diagonal_sv
@@ -457,7 +596,7 @@ class Sharetensor[TP]:
         identity = self.share.get_identity()
         if self.fp:
             one = double_to_fp(1.0, self.modulus)
-            for i in range(len(identity)):
+            for i in range(min(len(identity), len(identity[0]) if len(identity) else 0)):  # (a tall matrix: c29-r2-5)
                 identity[i][i] = one
         
         sv = Sharetensor(identity, self.modulus)
@@ -472,12 +611,12 @@ class Sharetensor[TP]:
     def T(self: Sharetensor[TP]) -> Sharetensor[TP]:
         # TODO: Consider caching T.
         return Sharetensor(
-            share = self.share.transpose(),
-            x_r = self.x_r.transpose() if self.x_r else self.x_r,
-            r = self.r.transpose() if self.r else self.r,
+            share = _transposed(self.share),
+            x_r = _transposed(self.x_r) if self.x_r else self.x_r,
+            r = _transposed(self.r) if self.r else self.r,
             modulus = self.modulus,
-            sqrt = self.sqrt.transpose() if self.sqrt else self.sqrt,
-            sqrt_inv = self.sqrt_inv.transpose() if self.sqrt_inv else self.sqrt_inv,
+            sqrt = _transposed(self.sqrt) if self.sqrt else self.sqrt,
+            sqrt_inv = _transposed(self.sqrt_inv) if self.sqrt_inv else self.sqrt_inv,
             fp = self.fp,
             public = self.public,
             diagonal = self.diagonal)
@@ -492,7 +631,7 @@ class Sharetensor[TP]:
             sqrt_inv = self.sqrt_inv.diagonal_contig(antidiagonal) if self.sqrt_inv else self.sqrt_inv,
             fp = self.fp,
             public = self.public,
-            diagonal = self.diagonal)
+            diagonal = False)  # entries moved off the diagonal (L-004)
     
     def diagonal_transpose(self: Sharetensor[TP], skinny: bool) -> Sharetensor[TP]:
         return Sharetensor(
@@ -504,21 +643,37 @@ class Sharetensor[TP]:
             sqrt_inv = self.sqrt_inv.diagonal_transpose(skinny) if self.sqrt_inv else self.sqrt_inv,
             fp = self.fp,
             public = self.public,
-            diagonal = self.diagonal)
+            diagonal = False)  # entries moved off the diagonal (L-004)
 
     def is_empty(self) -> bool:
         return self.size == 0
     
     def is_partitioned(self: Sharetensor[TP]) -> bool:
+        # Whether the tensor holds Beaver partitions: r is held, a list with entries (the same answer at every party),
+        # or for a scalar a nonzero r (the mask's share is nonzero at each party but with probability about 1/modulus:
+        # negligible on the MPC moduli; element assignment does not trust a scalar's answer). Never x_r, which is zero
+        # at CP0.
         return bool(self.r)
-    
+
+    def _has_roots(self: Sharetensor[TP]) -> bool:
+        # Whether the tensor holds cached roots (sqrt, sqrt_inv): a vector or a matrix whose cache has entries. A
+        # scalar never caches them: its empty cache (TP(0)) and a share of zero look the same at a party.
+        if isinstance(TP, ByVal):
+            return False
+        else:
+            return len(self.sqrt) > 0 and len(self.sqrt_inv) > 0
+
     def set_partitions(self: Sharetensor[TP], partitions):
         self.x_r, self.r = partitions
-    
+
     def get_partitions(self: Sharetensor[TP]):
         return self.x_r, self.r
-    
+
     def get_partitions(self: Sharetensor[TP], mpc, force = False):
+        # A public tensor is never partitioned: its share is the value at every party, so a partition would count it
+        # once per compute party (M-MPC-01). Refused at every party (the flag is the same everywhere), before any round.
+        if self.public:
+            raise ValueError("Sharetensor: a public tensor has no Beaver partitions (an operation took it for a secret one)")
         if not self.is_partitioned() or force:
             self.set_partitions(mpc.arithmetic.__beaver_partition(self.share, self.modulus))
         return self.get_partitions()
@@ -545,35 +700,56 @@ class Sharetensor[TP]:
             sqrt_inv, fp, public, diagonal)
     
     def expand_dims(self, axis: int = 0):
+        # Partitions and roots by is_partitioned and _has_roots, the same at every party (a scalar's x_r is zero at
+        # CP0, so testing it dropped them there only); the result is not diagonal (L-004)
         assert 0 <= axis <= self.ndim, "Sharetensor: axis out of range for expand dim"  # the new axis may come last
+        partitioned = self.is_partitioned()
+        roots = self._has_roots()
+        if isinstance(TP, ByVal):
+            # a scalar becomes a vector of one element (as sum(keepdims=True) of a vector needs), without partitions: a
+            # scalar's answer to is_partitioned() is the value of its r (c29-r2-7)
+            return Sharetensor(
+                share = [self.share],
+                x_r = list[TP](),
+                r = list[TP](),
+                modulus = self.modulus,
+                sqrt = list[TP](),
+                sqrt_inv = list[TP](),
+                fp = self.fp,
+                public = self.public,
+                diagonal = False)
         return Sharetensor(
-            share = self.share.expand_dims(axis),
-            x_r = self.x_r.expand_dims(axis) if self.x_r else list[TP](),
-            r = self.r.expand_dims(axis) if self.r else list[TP](),
+            share = _expanded(self.share, axis),
+            x_r = _expanded(self.x_r, axis) if partitioned else list[TP](),
+            r = _expanded(self.r, axis) if partitioned else list[TP](),
             modulus = self.modulus,
-            sqrt = self.sqrt.expand_dims(axis) if self.sqrt else list[TP](),
-            sqrt_inv = self.sqrt_inv.expand_dims(axis) if self.sqrt_inv else list[TP](),
+            sqrt = _expanded(self.sqrt, axis) if roots else list[TP](),
+            sqrt_inv = _expanded(self.sqrt_inv, axis) if roots else list[TP](),
             fp = self.fp,
             public = self.public,
-            diagonal = self.diagonal)
+            diagonal = False)
     
     def expand_values(self, count: int):
+        # count copies of this tensor stacked (partitions and roots as in expand_dims)
+        partitioned = self.is_partitioned()
+        roots = self._has_roots()
         return Sharetensor(
             share = [self.share.copy() for _ in range(count)],
-            x_r = [self.x_r.copy() for _ in range(count)] if self.x_r else list[TP](),
-            r = [self.r.copy() for _ in range(count)] if self.r else list[TP](),
+            x_r = [self.x_r.copy() for _ in range(count)] if partitioned else list[TP](),
+            r = [self.r.copy() for _ in range(count)] if partitioned else list[TP](),
             modulus = self.modulus,
-            sqrt = [self.sqrt.copy() for _ in range(count)] if self.sqrt else list[TP](),
-            sqrt_inv = [self.sqrt_inv.copy() for _ in range(count)] if self.sqrt_inv else list[TP](),
+            sqrt = [self.sqrt.copy() for _ in range(count)] if roots else list[TP](),
+            sqrt_inv = [self.sqrt_inv.copy() for _ in range(count)] if roots else list[TP](),
             fp = self.fp,
             public = self.public,
-            diagonal = self.diagonal)
+            diagonal = False)
     
     def range(l, h, modulus):
+        # The public integers l to h - 1, at every party (a public tensor holds no partitions)
         return Sharetensor(
-            share = [mpc_uint(l + i) for i in range(h - l)],
-            x_r = [mpc_uint(l + i) for i in range(h - l)],
-            r = zeros_vec(h - l, TP=mpc_uint),
+            share = [(l + i).to_int_t(modulus) for i in range(h - l)],
+            x_r = list[mpc_uint](0),
+            r = list[mpc_uint](0),
             modulus = modulus,
             sqrt = list[mpc_uint](0),
             sqrt_inv = list[mpc_uint](0),
@@ -581,16 +757,19 @@ class Sharetensor[TP]:
             public = True,
             diagonal = False)
     
+    # Zeros: a secret zero tensor carries the trivial Beaver partition (x_r = r = 0, a mask of zero), so sums and
+    # products with it need no partitioning round; a public one carries none. No cached roots (1 / sqrt(0) is no number:
+    # M-MPC-02).
     # self typed: Codon 0.20 lets an untyped self take a class-qualified call meant for the static
     # overload of this name
     def zeros(self: Sharetensor[TP]) -> Sharetensor[TP]:
         return Sharetensor(
             share = self.share.zeros(),
-            x_r = self.share.zeros(),
-            r = self.share.zeros(),
+            x_r = self.share.zeros() if not self.public else TP(0),
+            r = self.share.zeros() if not self.public else TP(0),
             modulus = self.modulus,
-            sqrt = self.share.zeros(),
-            sqrt_inv = self.share.zeros(),
+            sqrt = TP(0),
+            sqrt_inv = TP(0),
             fp = self.fp,
             public = self.public,
             diagonal = self.diagonal)
@@ -601,8 +780,8 @@ class Sharetensor[TP]:
             x_r = zeros_mat(rows, cols, TP=mpc_uint),
             r = zeros_mat(rows, cols, TP=mpc_uint),
             modulus = modulus,
-            sqrt = zeros_mat(rows, cols, TP=mpc_uint),
-            sqrt_inv = zeros_mat(rows, cols, TP=mpc_uint),
+            sqrt = list[list[mpc_uint]](0),
+            sqrt_inv = list[list[mpc_uint]](0),
             fp = False,
             public = False,
             diagonal = rows == cols)
@@ -613,8 +792,8 @@ class Sharetensor[TP]:
             x_r = zeros_vec(size, TP=mpc_uint),
             r = zeros_vec(size, TP=mpc_uint),
             modulus = modulus,
-            sqrt = zeros_vec(size, TP=mpc_uint),
-            sqrt_inv = zeros_vec(size, TP=mpc_uint),
+            sqrt = list[mpc_uint](0),
+            sqrt_inv = list[mpc_uint](0),
             fp = False,
             public = False,
             diagonal = False)
@@ -628,43 +807,40 @@ class Sharetensor[TP]:
         rows, cols = shape
         return Sharetensor(
             share = zeros_mat(rows, cols, TP=mpc_uint),
-            x_r = zeros_mat(rows, cols, TP=mpc_uint),
-            r = zeros_mat(rows, cols, TP=mpc_uint),
+            x_r = zeros_mat(rows, cols, TP=mpc_uint) if not self.public else list[list[mpc_uint]](0),
+            r = zeros_mat(rows, cols, TP=mpc_uint) if not self.public else list[list[mpc_uint]](0),
             modulus = self.modulus,
-            sqrt = zeros_mat(rows, cols, TP=mpc_uint),
-            sqrt_inv = zeros_mat(rows, cols, TP=mpc_uint),
+            sqrt = list[list[mpc_uint]](0),
+            sqrt_inv = list[list[mpc_uint]](0),
             fp = self.fp,
             public = self.public,
             diagonal = rows == cols)
 
     @staticmethod
     def ones(shape: Tuple[int, int], mpc, modulus: mpc_uint):
+        # A matrix of fixed-point ones held by CP1 (zeros elsewhere), partitioned with r = 0 (x_r = 1 at the compute
+        # parties, 0 at CP0); no cached roots (they were ones at every party, so sqrt(ones) revealed N - 1: M-MPC-02)
         rows, cols = shape
-
         val = double_to_fp(1.0, modulus)
-        fp = True
-
-        ones_matrix = [[val for _ in range(cols)] for _ in range(rows)]
-        
         return Sharetensor(
-            share = ones_matrix if mpc.pid == 1 else zeros_mat(rows, cols, TP=mpc_uint),
-            x_r = ones_matrix,
+            share = [[val for _ in range(cols)] for _ in range(rows)] if mpc.pid == 1 else zeros_mat(rows, cols, TP=mpc_uint),
+            x_r = [[val for _ in range(cols)] for _ in range(rows)] if mpc.pid else zeros_mat(rows, cols, TP=mpc_uint),
             r = zeros_mat(rows, cols, TP=mpc_uint),
             modulus = modulus,
-            sqrt = ones_matrix,
-            sqrt_inv = ones_matrix,
-            fp = fp,
+            sqrt = list[list[mpc_uint]](0),
+            sqrt_inv = list[list[mpc_uint]](0),
+            fp = True,
             public = False,
             diagonal = False)
 
     @staticmethod
     def ones(shape: Tuple[int], mpc, modulus: mpc_uint):
-        # A vector of fixed-point ones held by CP1, partitioned with r = 0, as the matrix version (without its sqrt
-        # caches: M-MPC-02)
+        # A vector of fixed-point ones held by CP1, partitioned with r = 0, as the matrix version
         n = shape[0]
-        ones_vector = [double_to_fp(1.0, modulus) for _ in range(n)]
+        val = double_to_fp(1.0, modulus)
         sv = Sharetensor(
-            ones_vector if mpc.pid == 1 else [mpc_uint(0) for _ in range(n)], ones_vector.copy(),
+            [val if mpc.pid == 1 else mpc_uint(0) for _ in range(n)],
+            [val if mpc.pid else mpc_uint(0) for _ in range(n)],
             [mpc_uint(0) for _ in range(n)], modulus)
         sv.fp = True
         return sv
@@ -710,27 +886,53 @@ class Sharetensor[TP]:
         return self.share.ones()
     
     def append(self, other):
+        # other as a new last element (row), copied. Beaver partitions and cached roots stay only where both hold them
+        # (M-MPC-11: the target's were extended by the other's, present or not, so they no longer lined up with the
+        # shares); the result is not diagonal.
         self._require_same_modulus(other, "append")
         assert not (self.public ^ other.public), "Sharetensor: Cannot append public to non-public sharetensor and vice-versa"
         assert not (self.fp ^ other.fp), "Sharetensor: Cannot append fp to non-fp sharetensor and vice-versa"
-        
-        self.share.append(other.share)
-        if self.x_r: self.x_r.append(other.x_r)
-        if self.r: self.r.append(other.r)
-        if self.sqrt: self.sqrt.append(other.sqrt)
-        if self.sqrt_inv: self.sqrt_inv.append(other.sqrt_inv)
-    
+        partitioned = self.is_partitioned() and other.is_partitioned() and not isinstance(other.share, ByVal)
+        roots = self._has_roots() and other._has_roots()
+
+        self.share.append(_owned(other.share, True))
+        if partitioned:
+            self.x_r.append(_owned(other.x_r, True))
+            self.r.append(_owned(other.r, True))
+        else:
+            self.x_r = TP(0)
+            self.r = TP(0)
+        if roots:
+            self.sqrt.append(_owned(other.sqrt, True))
+            self.sqrt_inv.append(_owned(other.sqrt_inv, True))
+        else:
+            self.sqrt = TP(0)
+            self.sqrt_inv = TP(0)
+        self.diagonal = False
+
     def extend(self, other):
+        # other's elements (rows) after this tensor's, copied; partitions and roots as in append
         self._require_same_modulus(other, "extend")
         assert not (self.public ^ other.public), "Sharetensor: Cannot extend public with non-public sharetensor and vice-versa"
         assert not (self.fp ^ other.fp), "Sharetensor: Cannot extend fp with non-fp sharetensor and vice-versa"
-        
-        self.share.extend(other.share)
-        if self.x_r: self.x_r.extend(other.x_r)
-        if self.r: self.r.extend(other.r)
-        if self.sqrt: self.sqrt.extend(other.sqrt)
-        if self.sqrt_inv: self.sqrt_inv.extend(other.sqrt_inv)
-    
+        partitioned = self.is_partitioned() and other.is_partitioned() and not isinstance(other.share, ByVal)
+        roots = self._has_roots() and other._has_roots()
+
+        self.share.extend(_owned(other.share, True))
+        if partitioned:
+            self.x_r.extend(_owned(other.x_r, True))
+            self.r.extend(_owned(other.r, True))
+        else:
+            self.x_r = TP(0)
+            self.r = TP(0)
+        if roots:
+            self.sqrt.extend(_owned(other.sqrt, True))
+            self.sqrt_inv.extend(_owned(other.sqrt_inv, True))
+        else:
+            self.sqrt = TP(0)
+            self.sqrt_inv = TP(0)
+        self.diagonal = False
+
     def hstack(self, other: Sharetensor) -> Sharetensor:
         self._require_same_modulus(other, "hstack")
         assert self.fp == other.fp, "Sharetensor: fp type missmatch on hstack"
@@ -790,13 +992,16 @@ class Sharetensor[TP]:
             sqrt_inv, fp, public, diagonal)
     
     def pad(self, rows: int, cols: int):
+        # Zeros below and to the right, up to rows x cols. The partitions grow by the trivial partition of zero
+        # (x_r = r = 0) where held (M-MPC-13: they were padded whether held or not); no cached roots (1 / sqrt(0)).
+        partitioned = self.is_partitioned()
         return Sharetensor(
             self.share.pad(rows, cols),
-            self.x_r.pad(rows, cols),
-            self.r.pad(rows, cols),
+            self.x_r.pad(rows, cols) if partitioned else TP(0),
+            self.r.pad(rows, cols) if partitioned else TP(0),
             self.modulus,
-            self.sqrt.pad(rows, cols),
-            self.sqrt_inv.pad(rows, cols),
+            TP(0),
+            TP(0),
             self.fp,
             self.public,
             self.diagonal and rows == cols)
@@ -824,8 +1029,8 @@ class Sharetensor[TP]:
         x_r = self.x_r.__copy__()
         r = self.r.__copy__()
         modulus = self.modulus
-        sqrt = self.sqrt.__copy__()
-        sqrt_inv = self.sqrt_inv.__copy__()
+        sqrt = TP(0)  # no cached roots: 1 / sqrt(0) is no number (M-MPC-02)
+        sqrt_inv = TP(0)
         fp = self.fp
         public = self.public
         diagonal = False
@@ -833,8 +1038,6 @@ class Sharetensor[TP]:
         share.extend(extension)
         if x_r: x_r.extend(extension)
         if r: r.extend(extension)
-        if sqrt: sqrt.extend(extension)
-        if sqrt_inv: sqrt_inv.extend(extension)
 
         return Sharetensor(
             share, x_r, r, modulus, sqrt,
@@ -848,8 +1051,8 @@ class Sharetensor[TP]:
         x_r = extension.__copy__() if self.x_r else self.x_r
         r = extension.__copy__() if self.r else self.r
         modulus = self.modulus
-        sqrt = extension.__copy__() if self.sqrt else self.sqrt
-        sqrt_inv = extension.__copy__() if self.sqrt_inv else self.sqrt_inv
+        sqrt = TP(0)  # no cached roots: 1 / sqrt(0) is no number (M-MPC-02)
+        sqrt_inv = TP(0)
         fp = self.fp
         public = self.public
         diagonal = False
@@ -857,8 +1060,6 @@ class Sharetensor[TP]:
         share.extend(self.share)
         if self.x_r: x_r.extend(self.x_r)
         if self.r: r.extend(self.r)
-        if self.sqrt: sqrt.extend(self.sqrt)
-        if self.sqrt_inv: sqrt_inv.extend(self.sqrt_inv)
         
         return Sharetensor(
             share, x_r, r, modulus, sqrt, sqrt_inv,
@@ -867,16 +1068,17 @@ class Sharetensor[TP]:
     def filter(self, mask):
         mask_len = len(mask)
 
+        # (the kept elements copied: a matrix's rows are lists of their own)
         return Sharetensor(
-            share = [self.share[i] for i in range(mask_len) if mask[i]],
-            x_r = [self.x_r[i] for i in range(mask_len) if mask[i]] if self.x_r else TP(),
-            r = [self.r[i] for i in range(mask_len) if mask[i]] if self.r else TP(),
+            share = [_owned(self.share[i], True) for i in range(mask_len) if mask[i]],
+            x_r = [_owned(self.x_r[i], True) for i in range(mask_len) if mask[i]] if self.x_r else TP(),
+            r = [_owned(self.r[i], True) for i in range(mask_len) if mask[i]] if self.r else TP(),
             modulus = self.modulus,
-            sqrt = [self.sqrt[i] for i in range(mask_len) if mask[i]] if self.sqrt else TP(),
-            sqrt_inv = [self.sqrt_inv[i] for i in range(mask_len) if mask[i]] if self.sqrt_inv else TP(),
+            sqrt = [_owned(self.sqrt[i], True) for i in range(mask_len) if mask[i]] if self.sqrt else TP(),
+            sqrt_inv = [_owned(self.sqrt_inv[i], True) for i in range(mask_len) if mask[i]] if self.sqrt_inv else TP(),
             fp = self.fp,
             public = self.public,
-            diagonal = self.diagonal)
+            diagonal = False)  # rows dropped: entries off the diagonal (L-004)
     
     def erase_element(self, index: int) -> Sharetensor:
         return Sharetensor(
@@ -891,11 +1093,20 @@ class Sharetensor[TP]:
             diagonal = False)
 
     def sum(self, axis: int = 0, keepdims: Static[bool] = False) -> Sharetensor:
+        # The sum along axis (local: no round). Of an empty vector: zero; of a matrix with nothing along axis: zeros of
+        # the other dimension's length (a matrix without rows does not know its columns: an empty vector then).
         assert 0 <= axis < self.ndim, "Sharetensor: axis out of range for sum"
+        if _list_is_empty(self.share):
+            empty_sum = self._empty_sum(axis)
+            if keepdims:
+                expanded_empty = empty_sum.expand_dims()
+                return expanded_empty.T if axis == 1 else expanded_empty
+            else:
+                return empty_sum
         _self = self.T if axis == 1 else self
 
-        cumsum = _self[0].zeros()
-        for e in _self:
+        cumsum = _self._view(0).zeros()
+        for e in _self._rows():
             cumsum += e
 
         if keepdims:
@@ -904,45 +1115,77 @@ class Sharetensor[TP]:
         
         return cumsum
     
+    def _empty_sum(self, axis: int):
+        # sum() of a tensor with nothing along axis (see sum)
+        if isinstance(TP, list[list]):
+            rows = len(self.share)
+            cols = len(self.share[0]) if rows else 0
+            n = cols if axis == 0 else rows
+            zs = Sharetensor(zeros_vec(n, TP=mpc_uint), self.modulus)
+            zs.fp = self.fp
+            zs.public = self.public
+            return zs
+        elif isinstance(TP, list):
+            z = Sharetensor(mpc_uint(0), self.modulus)
+            z.fp = self.fp
+            z.public = self.public
+            return z
+        else:
+            compile_error("Sharetensor.sum: a scalar has no axis to sum along")
+
     def to_fp(self):
+        # The same value in fixed point (every share, and the partitions, times 2^F), in a new tensor; a fixed-point
+        # tensor is returned itself. The cached roots are dropped (they would stay right, being the value's roots, but
+        # an integer tensor seldom holds any and the rule stays simple: a new tensor starts without).
         if self.fp: return self
         modulus = self.modulus
         
         fp_one = double_to_fp(1.0, modulus)
+        partitioned = self.is_partitioned()
         
         return Sharetensor(
             share = self.share.mul_mod(fp_one, modulus),
-            x_r = self.x_r.mul_mod(fp_one, modulus),
-            r = self.r.mul_mod(fp_one, modulus),
+            x_r = self.x_r.mul_mod(fp_one, modulus) if partitioned else TP(0),
+            r = self.r.mul_mod(fp_one, modulus) if partitioned else TP(0),
             modulus = modulus,
-            sqrt = self.sqrt,
-            sqrt_inv = self.sqrt_inv,
+            sqrt = TP(0),
+            sqrt_inv = TP(0),
             fp = True,
             public = self.public,
             diagonal = self.diagonal)
     
     def trunc(self, fp, k = MPC_NBIT_K + MPC_NBIT_F, m = MPC_NBIT_F):
+        # The value divided by 2^m: the truncation protocol for a secret tensor, a local signed shift for a public one
+        # (every party holds it). No partitions (#61) and no cached roots: they belonged to the value before
+        # (M-MPC-02: the roots were truncated as if they scaled with it). A list of its own at every party (the
+        # protocol returns its input at CP0: c29-r2-3).
+        share = (_trunc_public(self.share, self.modulus, m) if fp.truncation_allowed() else self.share.copy()) if self.public else fp.trunc(self.share, self.modulus, k, m)
+        if isinstance(TP, list):
+            if share is self.share:
+                share = share.copy()
         return Sharetensor(
-            share = fp.trunc(self.share, self.modulus, k, m),
+            share = share,
             x_r = TP(0),  # TODO: #61 Resolve #61 and calculate x_r here
             r = TP(0),  # TODO: #61 Resolve #61 and calculate x_r here
             modulus = self.modulus,
-            sqrt = fp.trunc(self.sqrt, self.modulus, k, m) if self.sqrt else self.sqrt,
-            sqrt_inv = fp.trunc(self.sqrt_inv, self.modulus, k, m) if self.sqrt_inv else self.sqrt_inv,
+            sqrt = TP(0),
+            sqrt_inv = TP(0),
             fp = self.fp,
             public = self.public,
             diagonal = self.diagonal)
     
     def itrunc(self, mpc, k = MPC_NBIT_K + MPC_NBIT_F, m = MPC_NBIT_F):
-        self.share = mpc.fp.trunc(self.share, self.modulus, k, m)
+        # trunc in place
+        if self.public:
+            # (a no-op inside MPCEnv.delayed_truncation(), as the protocol's truncation is)
+            if mpc.fp.truncation_allowed():
+                self.share = _trunc_public(self.share, self.modulus, m)
+        else:
+            self.share = mpc.fp.trunc(self.share, self.modulus, k, m)
         self.x_r = TP(0)  # TODO: #61 Resolve #61 and calculate x_r here
         self.r = TP(0)  # TODO: #61 Resolve #61 and calculate x_r here
-        self.modulus = self.modulus
-        self.sqrt = mpc.fp.trunc(self.sqrt, self.modulus, k, m) if self.sqrt else self.sqrt
-        self.sqrt_inv = mpc.fp.trunc(self.sqrt_inv, self.modulus, k, m) if self.sqrt_inv else self.sqrt_inv
-        self.fp = self.fp
-        self.public = self.public
-        self.diagonal = self.diagonal
+        self.sqrt = TP(0)
+        self.sqrt_inv = TP(0)
 
     def beaver_reveal(self, mpc):
         revealed_float = self.share.zeros_float()
@@ -959,43 +1202,75 @@ class Sharetensor[TP]:
             assert partition_reveal == share_reveal, f"{message}:\n\tPartition reveal: {partition_reveal}\n\tShare reveal: {share_reveal}"
 
     def reveal(self, mpc, debug = False):
+        # The value, as floats, at every compute party (one round; CP0 gets zeros): a fixed-point value divided by 2^F,
+        # an integer one as an integer, read as signed (above modulus / 2: negative) on the MPC moduli and as it is on
+        # the small moduli of the bit protocols (bits and their counts). A double holds integers up to 2^53 exactly
+        # and the leading 53 bits beyond. A public tensor's value comes back at every compute party with no round; an
+        # empty tensor as an empty array of its shape. (M-MPC-12 and M-MPC-25: integers below zero came back as the
+        # modulus minus the value, a public tensor N - 1 times, an empty one raised; the fixed-point path revealed
+        # twice, L-013.)
+        if not isinstance(TP, ByVal):
+            if _list_is_empty(self.share):
+                return self._empty_reveal()
         if mpc.pid == 0:
             revealed_value = self.share.zeros()
+        elif self.public:
+            revealed_value = self.share
         else:
             revealed_value = mpc.comms.reveal(self.share, self.modulus)
         
         if debug and mpc.pid == 2:
             print(f'{mpc.pid}: Revealed {"fixed-point" if self.fp else "int"} value - {revealed_value}')
         
-        if self.fp and mpc.pid:
-            revealed_floats = mpc.comms.print_fp(self.share, self.modulus, debug=debug)
+        if self.fp:
+            revealed_floats = fp_to_double(revealed_value, self.modulus)
         else:
-            revealed_floats = revealed_value.to_float()
+            revealed_floats = _signed_floats(revealed_value, self.modulus)
         
         if isinstance(revealed_floats, ByVal):
             return revealed_floats
         else:
             return array(revealed_floats)
-    
+
+    def _empty_reveal(self):
+        # reveal() of a tensor without elements: an empty float array of its shape
+        if isinstance(TP, list[list]):
+            rows = len(self.share)
+            return ndarray_zeros((rows, len(self.share[0]) if rows else 0), dtype=float)
+        else:
+            return ndarray_zeros((0,), dtype=float)
+
     def publish(self, mpc):
+        # The value made public among the compute parties (one round); the trusted dealer receives nothing and keeps
+        # its own copy, which is not read (the dealer must learn no opened value: bit_decomposition publishes a - r for
+        # a mask r the dealer drew; InternalMPC.reveal_to_all gives CP0 the value where a program asks for it).
+        # Partitions and cached roots go: a public tensor holds none. A public tensor stays as it is, with no round.
+        if self.public:
+            return self
         self.share = mpc.comms.reveal(self.share, self.modulus)
         self.public = True
+        self.x_r = TP(0)
+        self.r = TP(0)
+        self.sqrt = TP(0)
+        self.sqrt_inv = TP(0)
         return self
     
     def flatten(self):
-        share = self.share.flatten()
+        share = _flattened(self.share)
         return Sharetensor(
             share = share,
-            x_r = self.x_r.flatten(),
-            r = self.r.flatten(),
+            x_r = _flattened(self.x_r),
+            r = _flattened(self.r),
             modulus = self.modulus,
-            sqrt = self.sqrt.flatten(),
-            sqrt_inv = self.sqrt_inv.flatten(),
+            sqrt = _flattened(self.sqrt),
+            sqrt_inv = _flattened(self.sqrt_inv),
             fp = self.fp,
             public = self.public,
             diagonal = False)
     
     def reverse(self):
+        # in place; the rows' order changes, so a diagonal matrix is no longer one (c29-r1-5)
+        self.diagonal = False
         self.share.reverse()
         self.x_r.reverse()
         self.r.reverse()
@@ -1067,7 +1342,9 @@ class Sharetensor[TP]:
 
     def to_bits(self, mpc, bitlen, delimiter_prime):
         if self.public:
-            bits = num_to_bits(self.share, bitlen, True).to_int_t(self.modulus)
+            # (an unreduced zero, the modulus that neg_mod(0) leaves, has no bits: c29-r2-8)
+            reduced = [v if v < self.modulus else v - self.modulus for v in self.share]
+            bits = num_to_bits(reduced, bitlen, True).to_int_t(self.modulus)
             st = Sharetensor(bits, mpc_uint(delimiter_prime))
             st.public = True
             return st
@@ -1088,9 +1365,10 @@ class Sharetensor[TP]:
         r = read_vector(f_mask, length, binary, TP=type(modulus))
         share = x_r.add_mod(r, modulus) if mpc.pid == 2 else r
 
+        # (no cached roots: zeros were taken for the roots, so sqrt of a tensor read from a file gave zero: M-MPC-02)
         return Sharetensor(
-            share, x_r, r, modulus, x_r.zeros(),
-            x_r.zeros(), False, False, False)
+            share, x_r, r, modulus, list[type(modulus)](0),
+            list[type(modulus)](0), False, False, False)
 
     @staticmethod
     def read_beaver_matrix(mpc, f, f_mask, rows, cols, modulus, binary: bool):
@@ -1099,8 +1377,8 @@ class Sharetensor[TP]:
         share = x_r.add_mod(r, modulus) if mpc.pid == 2 else r
 
         return Sharetensor(
-            share, x_r, r, modulus, x_r.zeros(),
-            x_r.zeros(), False, False, False)
+            share, x_r, r, modulus, list[list[type(modulus)]](0),
+            list[list[type(modulus)]](0), False, False, False)
 
     @staticmethod
     def read_filtered_matrix(mpc, f, f_mask, imask, jmask, rows, cols, offset, multiplicity, modulus, binary):
@@ -1124,8 +1402,8 @@ class Sharetensor[TP]:
             i += 1
         
         svs = [Sharetensor(
-            share_mats[i], x_r_mats[i], r_mats[i], modulus, share_mats[i].zeros(),
-            share_mats[i].zeros(), False, False, False) for i in range(multiplicity)]
+            share_mats[i], x_r_mats[i], r_mats[i], modulus, list[list[mpc_uint]](0),
+            list[list[mpc_uint]](0), False, False, False) for i in range(multiplicity)]
 
         return svs
     
@@ -1143,6 +1421,15 @@ class Sharetensor[TP]:
         return float()
     
     def astype(self, t: type) -> Sharetensor[TP]:
+        # (returns the tensor itself, as to_fp of a fixed-point tensor does: the same object, not a second tensor)
+        # A no-op for float on purpose: the library's masks ((x > 0).astype(float) in maximum, minimum, clip and the
+        # activations) stay integer shares of 0/1, so a fixed-point value times a mask needs no truncation, and a mask
+        # meets a fixed-point operand or a float constant in fixed point (InternalMPC.add scales it). Rescaling here
+        # would add a truncation protocol to each of those products. int on a fixed-point tensor would need a protocol
+        # (a truncation to the integer part): refused, at every party (the flag is the same everywhere).
+        if isinstance(t, int):
+            if self.fp:
+                raise ValueError("Sharetensor.astype(int): the tensor is in fixed point; converting it to integers needs a truncation protocol, which astype does not run")
         return self
     
     def get_matmul_cost(self: Sharetensor, other: Sharetensor) -> float:
@@ -1221,6 +1508,10 @@ class float:
     
     def __mul__[TP](self, other: Sharetensor[TP]) -> Sharetensor[TP]:
         return other * self
+
+    def __truediv__[TP](self, other: Sharetensor[TP]) -> Sharetensor[TP]:
+        # (type-checks c / x for a float c, which @sequre rewrites into InternalMPC.div, as int's does)
+        raise NotImplementedError("Cannot divide by secure value without IR passes enabled.")
 
 
 @extend

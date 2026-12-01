@@ -65,9 +65,6 @@ counts = Sharetensor.enc(mpc, [1, 2, 3])           # ints: shared as integers
 Fixed-point values carry 32 fractional bits by default. After a product the result has twice as many, and Sequre
 cuts it back for you: there is no truncation to call. Integer shares are exact and need none.
 
-One caveat: an integer share is revealed as an unsigned number, so a negative integer comes out as a huge positive
-one. Convert it first: `counts.to_fp().reveal(mpc)`.
-
 Public numbers mix in freely:
 
 ```python

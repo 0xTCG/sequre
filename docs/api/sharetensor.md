@@ -200,3 +200,5 @@ Manual truncation is available via `.trunc(mpc.fp)` / `.itrunc(mpc)` for advance
 | `s[i]` | Slice at index |
 | `s[i] = v` | Set slice at index |
 | `for row in s` | Iterate along first axis |
+
+`s[i]` is a copy: to set one element of a matrix, write `s[i, j] = v` (`s[i][j] = v` changes only the copy).

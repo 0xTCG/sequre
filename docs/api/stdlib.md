@@ -27,7 +27,7 @@ _Defined in `stdlib/sequre/stdlib/builtin.codon`_
 | `maximum` | `maximum(mpc, x, y)` | Secure element-wise maximum of two tensors |
 | `minimum` | `minimum(mpc, x, y)` | Secure element-wise minimum of two tensors |
 | `clip` | `clip(mpc, x, low, high)` | Clamp values to `[low, high]` range |
-| `argmax` | `argmax(mpc, x)` | The index and value of the largest element. Broken at present: do not use it |
+| `argmax` | `argmax(mpc, x)` | The index and value of the largest element |
 | `cov_max` | `cov_max(mpc, x)` | Covariance maximum: `maximum(x, x.T)` |
 
 ### Matrix operations

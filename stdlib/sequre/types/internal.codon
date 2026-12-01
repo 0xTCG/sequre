@@ -10,7 +10,7 @@ from numpy import ndarray
 
 from patch import argmin, argmax
 
-from sharetensor import Sharetensor
+from sharetensor import Sharetensor, _trunc_public
 from ciphertensor import Ciphertensor, ndcipher
 from multiparty_partition import MPP
 from multiparty_aggregate import MPA
@@ -35,8 +35,10 @@ class Sharetensor:
 
         if isinstance(self.share, ByVal): _self = self.expand_dims()
         else: _self = self
-        
-        share = _self.share
+
+        # A public tensor's share is its whole value at every compute party: CP1 alone hands it to the switch, the others
+        # zeros, so that the sum of the shares is the value (c29-r1-2: a published tensor became an MPA of N - 1 times it)
+        share = _self.share if (not self.public or mpc.pid == 1) else _self.share.zeros()
         if isinstance(share, list[list]):
             if mpc.default_ciphertensor_encoding == ENC_COL:
                 share = share.transpose()
@@ -325,12 +327,37 @@ class MPU:
 
 
 # Wrappers
+def _pow_ones(x):
+    # x ** 0: ones of x's shape and scale, public (every party holds them)
+    one = double_to_fp(1.0, x.modulus) if x.is_fp() else mpc_uint(1)
+    if isinstance(x.share, list[list]):
+        ones = [[one for _ in range(len(row))] for row in x.share]
+    elif isinstance(x.share, list):
+        ones = [one for _ in range(len(x.share))]
+    else:
+        ones = one
+    sv = Sharetensor(ones, x.modulus)
+    sv.fp = x.is_fp()
+    sv.public = True
+    return sv
+
+
 @sequre
 @flatten(0)
 def pow_wrapper(mpc, x, p):
+    # x ** p for an int p >= 0 (M-MPC-14): x ** 0 is ones (public), x ** 1 a copy of x; a negative exponent is refused
+    # at every party (p is public), before any round. Fixed point: p - 1 products; integers: the cached powers from one
+    # Beaver partition; a public x: computed locally at every party (the products of public operands are).
+    if p < 0:
+        raise ValueError(f"Sharetensor ** {p}: the exponent must be an int >= 0")
+    if p == 0:
+        return _pow_ones(x)
+    if p == 1:
+        return x.copy()
+
     modulus = x.modulus
 
-    if x.is_fp():
+    if x.is_fp() or x.public:
         # TODO: #58 Implement efficient pows calculation for FPs
         x_pow = x
         for _ in range(p - 1):
@@ -348,18 +375,6 @@ def pow_wrapper(mpc, x, p):
     return sv
 
 
-def _trunc_public(value, modulus: mpc_uint, m: int = MPC_NBIT_F):
-    # Local truncation of a public fixed-point value (scalar, list or matrix) by m bits: values above modulus / 2 are
-    # negative, so they shift as -((modulus - v) >> m) (a plain >> would be wrong for them). Rounds toward zero.
-    if isinstance(value, list):
-        return [_trunc_public(e, modulus, m) for e in value]
-
-    if value > (modulus >> mpc_uint(1)):
-        q = (modulus - value) >> mpc_uint(m)
-        return modulus - q if q else mpc_uint(0)
-    return value >> mpc_uint(m)
-
-
 class InternalMPC:
     def evalp(mpc, x_, coefs_, exps_):
         assert isinstance(x_[0], Sharetensor), "Secure polynomial evaluation is enabled only for Sharetensor"
@@ -370,7 +385,9 @@ class InternalMPC:
         x_r = []
         r = []
 
-        for sn in x_:
+        for sn_ in x_:
+            # a public operand as shares held by the hub (it has no local form here: M-MPC-01)
+            sn = InternalMPC.__as_shares(mpc, sn_)
             x_r_, r_ = sn.get_partitions(mpc, force=False)
             x_r.append(x_r_)
             r.append(r_)
@@ -388,6 +405,42 @@ class InternalMPC:
 
         return sv
 
+    def __public_trunc(mpc, value, modulus):
+        # The local truncation of a public product, deferred inside MPCEnv.delayed_truncation() as the protocol's is
+        # (MPCFP.trunc returns its input there), so that a sum of public and secret products keeps one scale until the
+        # caller's truncation (c29-r1-6)
+        if not mpc.fp.truncation_allowed():
+            return value.copy() if isinstance(value, list) else value
+        return _trunc_public(value, modulus)
+
+    def __int_constant(c: int, y):
+        # A public int as an addend of y: in fixed point for a fixed-point y, else reduced mod the modulus (M-MPC-10: a
+        # negative int was taken as 2^N - |c|, not modulus - |c|)
+        return c.to_fp(y.modulus) if y.fp else c.to_int_t(y.modulus)
+
+    def __same_scale(x, y):
+        # (x, y) at one scale: a fixed-point operand and an integer one meet in fixed point (the integer one times
+        # 2^F, exactly), as the comparisons do (M-MPC-20, design note 6)
+        if x.is_fp() == y.is_fp():
+            return x, y
+        return x.to_fp(), y.to_fp()
+
+    def __broadcast_sum(mpc, x, y):
+        # x + y for a matrix x and a vector y (each row plus y), or a vector x and a scalar y, by the same-shape rules:
+        # both secret, a sum of shares (partitions where both hold them); both public, at every party, public; one
+        # public, added once (at the hub) to the other's shares (M-MPC-01: the flags were not looked at, so a public
+        # operand counted N - 1 times and the sum came back public). Mixed fixed point meets in fixed point (M-MPC-20).
+        x._require_same_modulus(y, "+")
+        xs, ys = InternalMPC.__same_scale(x, y)
+        if xs.public == ys.public:
+            s = xs.broadcast_add(ys)
+            s.public = xs.public
+            return s
+        if xs.public:
+            # y's value at x's shape (rows repeated), then x added at the hub
+            return InternalMPC.__add_public(mpc, xs.share, ys.expand_values(len(xs)), xs.diagonal)
+        return InternalMPC.__add_public(mpc, [ys.share for _ in range(len(xs))], xs, False)
+
     def add(mpc, x, y):
         # Public float vectors/matrices (Decor adds public evaluations at the opened point): fixed-point encoded, added
         # once (at the hub) to a fixed-point tensor.
@@ -399,29 +452,32 @@ class InternalMPC:
         elif isinstance(y, Sharetensor) and (isinstance(x, List[float]) or isinstance(x, List[List[float]])):
             return InternalMPC.add(mpc, y, x)
         elif isinstance(x, float):
-            return InternalMPC.__plus_constant(mpc, x.to_fp(y.modulus), y)
+            # a float puts integer shares in fixed point first (M-MPC-09)
+            return InternalMPC.add(mpc, y, x)
         elif isinstance(y, float):
-            return InternalMPC.__plus_constant(mpc, y.to_fp(x.modulus), x)
+            x_fp = x.to_fp()
+            return InternalMPC.__plus_constant(mpc, y.to_fp(x_fp.modulus), x_fp)
         elif isinstance(x, int):
-            return InternalMPC.__plus_constant(mpc, x.to_fp(y.modulus) if y.fp else mpc_uint(x), y)
+            return InternalMPC.__plus_constant(mpc, InternalMPC.__int_constant(x, y), y)
         elif isinstance(y, int):
-            return InternalMPC.__plus_constant(mpc, y.to_fp(x.modulus) if x.fp else mpc_uint(y), x)
+            return InternalMPC.__plus_constant(mpc, InternalMPC.__int_constant(y, x), x)
         elif isinstance(x, Sharetensor[list[list[mpc_uint]]]) and isinstance(y, Sharetensor[list[mpc_uint]]):
-            return x.broadcast_add(y)
+            return InternalMPC.__broadcast_sum(mpc, x, y)
         elif isinstance(x, Sharetensor[list[mpc_uint]]) and isinstance(y, Sharetensor[mpc_uint]):
-            return x.broadcast_add(y)
+            return InternalMPC.__broadcast_sum(mpc, x, y)
         else:
             if isinstance(x, Sharetensor):
                 if isinstance(y, Sharetensor):  # (nested: both tests stay static)
                     x._require_same_modulus(y, "+")
-            if not x.is_public() and not y.is_public():
-                return x + y
-            elif x.is_public() and y.is_public():
-                return InternalMPC.__public_sum(x, y.share)
-            elif x.is_public():
-                return InternalMPC.__add_public(mpc, x.share, y, x.diagonal)
-            elif y.is_public():
-                return InternalMPC.__add_public(mpc, y.share, x, y.diagonal)
+            xs, ys = InternalMPC.__same_scale(x, y)
+            if not xs.is_public() and not ys.is_public():
+                return xs + ys
+            elif xs.is_public() and ys.is_public():
+                return InternalMPC.__public_sum(xs, ys.share)
+            elif xs.is_public():
+                return InternalMPC.__add_public(mpc, xs.share, ys, xs.diagonal)
+            elif ys.is_public():
+                return InternalMPC.__add_public(mpc, ys.share, xs, ys.diagonal)
 
             raise ValueError("Invalid type of addends in secure add")
 
@@ -437,29 +493,34 @@ class InternalMPC:
                 return InternalMPC.__public_plus_floats(-y_fp, x)
             return InternalMPC.__add_public(mpc, x.to_fp(y_fp.modulus), -y_fp, False)
         elif isinstance(x, float):
-            return InternalMPC.__plus_constant(mpc, x.to_fp(y.modulus), -y)
+            y_fp = y.to_fp()
+            return InternalMPC.__plus_constant(mpc, x.to_fp(y_fp.modulus), -y_fp)
         elif isinstance(y, float):
-            return InternalMPC.__plus_constant(mpc, (-y).to_fp(x.modulus), x)
+            x_fp = x.to_fp()
+            return InternalMPC.__plus_constant(mpc, (-y).to_fp(x_fp.modulus), x_fp)
         elif isinstance(x, int):
-            return InternalMPC.__plus_constant(mpc, x.to_fp(y.modulus) if y.fp else mpc_uint(x), -y)
+            return InternalMPC.__plus_constant(mpc, InternalMPC.__int_constant(x, y), -y)
         elif isinstance(y, int):
-            return InternalMPC.__plus_constant(mpc, (-y).to_fp(x.modulus) if x.fp else (x.modulus - y), x)
+            # -y is taken after the encoding: -(-2^63) is no int
+            c = InternalMPC.__int_constant(y, x)
+            return InternalMPC.__plus_constant(mpc, x.modulus - c if c else c, x)
         elif isinstance(x, Sharetensor[list[list[mpc_uint]]]) and isinstance(y, Sharetensor[list[mpc_uint]]):
-            return x.broadcast_add(-y)
+            return InternalMPC.__broadcast_sum(mpc, x, -y)
         elif isinstance(x, Sharetensor[list[mpc_uint]]) and isinstance(y, Sharetensor[mpc_uint]):
-            return x.broadcast_add(-y)
+            return InternalMPC.__broadcast_sum(mpc, x, -y)
         else:
             if isinstance(x, Sharetensor):
                 if isinstance(y, Sharetensor):  # (nested: both tests stay static)
                     x._require_same_modulus(y, "-")
-            if not x.is_public() and not y.is_public():
-                return x + (-y)
-            elif x.is_public() and y.is_public():
-                return InternalMPC.__public_sum(x, y.share.neg_mod(x.modulus))
-            elif x.is_public():
-                return InternalMPC.__add_public(mpc, x.share, -y, x.diagonal)
-            elif y.is_public():
-                return InternalMPC.__add_public(mpc, y.share.neg_mod(x.modulus), x, y.diagonal)
+            xs, ys = InternalMPC.__same_scale(x, y)
+            if not xs.is_public() and not ys.is_public():
+                return xs + (-ys)
+            elif xs.is_public() and ys.is_public():
+                return InternalMPC.__public_sum(xs, ys.share.neg_mod(xs.modulus))
+            elif xs.is_public():
+                return InternalMPC.__add_public(mpc, xs.share, -ys, xs.diagonal)
+            elif ys.is_public():
+                return InternalMPC.__add_public(mpc, ys.share.neg_mod(xs.modulus), xs, ys.diagonal)
 
             raise ValueError("Invalid type of addends in sub")
 
@@ -470,7 +531,7 @@ class InternalMPC:
             c_share = x.share.mul_mod(double_to_fp(y, modulus), modulus)
 
             if x.is_fp() and x.public:
-                c_share = _trunc_public(c_share, modulus)
+                c_share = InternalMPC.__public_trunc(mpc, c_share, modulus)
             elif x.is_fp():
                 c_share = mpc.fp.trunc(c_share, modulus)
 
@@ -488,7 +549,7 @@ class InternalMPC:
             # TODO: #117 Implement clever joint truncations pattern matcher
             if x.is_fp():
                 if x.public:
-                    sv = Sharetensor(_trunc_public(sv.share, x.modulus), x.modulus)
+                    sv = Sharetensor(InternalMPC.__public_trunc(mpc, sv.share, x.modulus), x.modulus)
                 else:
                     sv = sv.trunc(mpc.fp)
             sv.fp = True
@@ -506,7 +567,7 @@ class InternalMPC:
                 c_share = x.share.mul_mod(y.share, modulus)
                 if x.is_fp() and y.is_fp():
                     if x.public and y.public:
-                        c_share = _trunc_public(c_share, modulus)
+                        c_share = InternalMPC.__public_trunc(mpc, c_share, modulus)
                     else:
                         c_share = mpc.fp.trunc(c_share, modulus)
                 sv = Sharetensor(c_share, modulus)
@@ -552,7 +613,7 @@ class InternalMPC:
             sv = x * double_to_fp(1.0 / y, x.modulus)
             if x.is_fp():
                 if x.public:
-                    sv = Sharetensor(_trunc_public(sv.share, x.modulus), x.modulus)
+                    sv = Sharetensor(InternalMPC.__public_trunc(mpc, sv.share, x.modulus), x.modulus)
                 else:
                     sv = sv.trunc(mpc.fp)
             sv.fp = True
@@ -562,8 +623,10 @@ class InternalMPC:
             if isinstance(x, Sharetensor):
                 if isinstance(y, Sharetensor):  # (nested: both tests stay static) before fp_div's inverse of y
                     x._require_same_modulus(y, "/")
+            # A public divisor as shares held by the hub: the inverse has no local form (M-MPC-01); a public dividend
+            # multiplies the secret inverse locally (InternalMPC.mul)
             # TODO: Efficiently calculate beaver partitions of sv here
-            return fp_div(mpc, x, y)
+            return fp_div(mpc, x, InternalMPC.__as_shares(mpc, y))
     
     def __as_shares(mpc, x):
         # A public tensor holds its value at every party; as a comparison operand it becomes a sharing held by the hub
@@ -577,7 +640,8 @@ class InternalMPC:
     def __fp_constant(c: float, modulus: TP, scaled_integers: bool):
         # (fixed-point encoding of a public constant, wide). Against fixed-point values (|x| < 2^(K - F - 1)) a constant
         # beyond that range is clamped to +-2^(K - F) exactly, which leaves every in-range comparison as it is
-        # (double_to_fp would saturate it and lose its sign), and the difference is wide. Against integer shares scaled
+        # (double_to_fp would saturate it to the range's own bound, which in-range values can equal), and the
+        # difference is wide. Against integer shares scaled
         # into fixed point (values up to about 2^(L - F - 2)) it is encoded over L - 1 bits, exactly below
         # 2^(L - F - 2) and clamped beyond, and the difference is always wide.
         if scaled_integers:
@@ -715,45 +779,35 @@ class InternalMPC:
             return Sharetensor(mpc.boolean.is_nonzero(d.share, modulus), modulus)
         return Sharetensor(mpc.boolean.is_nonzero(d.share, modulus, nbits=MPC_NBIT_K + MPC_NBIT_F), modulus)
 
+    def __roots(mpc, x):
+        # (sqrt(x), 1 / sqrt(x)) as new fixed-point tensors, which share no list with x. From x's cached roots where it
+        # holds them (by the contract they are the present value's: M-MPC-02); else computed (fp_sqrt, on x in fixed
+        # point, a public x as shares held by the hub: M-MPC-01) and cached, as copies, in a secret vector or matrix x.
+        if x._has_roots():
+            s = Sharetensor(x.sqrt.copy(), x.modulus)
+            sinv = Sharetensor(x.sqrt_inv.copy(), x.modulus)
+            s.fp = True
+            sinv.fp = True
+            return s, sinv
+        s, sinv = fp_sqrt(mpc, InternalMPC.__as_shares(mpc, x).to_fp())
+        if not x.public and not isinstance(x.share, ByVal):
+            x.sqrt, x.sqrt_inv = s.share.copy(), sinv.share.copy()
+        return s, sinv
+
     def sqrt_inv(mpc, x, y):
-        # TODO: #26 Currently does not work for complex algebraic structures.
-        # Resolve issue #26 and change code below in order to fix this.
-        
-        if not isinstance(x, int):
+        # x / sqrt(y): y's inverse root (cached or computed: __roots) times x (InternalMPC.mul: a public x multiplies
+        # locally, a fixed-point x truncates)
+        if isinstance(x, Sharetensor):
             x._require_same_modulus(y, "sqrt_inv")  # before fp_sqrt's rounds
-        if not y.sqrt_inv:
-            s, sinv = fp_sqrt(mpc, y)
-            y.sqrt, y.sqrt_inv = s.share, sinv.share
-        
+        _, sinv = InternalMPC.__roots(mpc, y)
+
         if isinstance(x, int):
-            sv = Sharetensor(y.sqrt_inv, y.modulus)
-            sv.fp = True
             # TODO: #23 Efficiently calculate beaver partitions of c here
-            # Bellow is temp dirty solution for beaver partitioning which should be both:
-            # - Computed with less network overhead
-            # - Computed only if compiler figures out that partitions will be needed downstream
-            # sv.set_partitions(mpc.arithmetic.__beaver_partition(sv.share, modulus))
-            return sv * x
+            return sinv * x
+        elif isinstance(x, float):
+            return InternalMPC.mul(mpc, sinv, x)
         else:
-            modulus = x.modulus
-            
-            x_1_r, r_1 = x.get_partitions(mpc, force=False)
-            x_2_r, r_2 = mpc.arithmetic.__beaver_partition(y.sqrt_inv, modulus)
-            
-            c = mpc.arithmetic.__beaver_mul(x_1_r, r_1, x_2_r, r_2, modulus)
-            c = mpc.arithmetic.__beaver_reconstruct(c, modulus)
-            if x.is_fp():
-                c = mpc.fp.trunc(c, modulus)
-            
-            sv = Sharetensor(c, modulus)
-            sv.fp = True
-            # TODO: #23 Efficiently calculate beaver partitions of c here
-            # Bellow is temp dirty solution for beaver partitioning which should be both:
-            # - Computed with less network overhead
-            # - Computed only if compiler figures out that partitions will be needed downstream
-            # sv.set_partitions(mpc.arithmetic.__beaver_partition(sv.share, modulus))
-            
-            return sv
+            return InternalMPC.mul(mpc, x, sinv)
 
     def dot(mpc, x, y, axis: int):
         return x.dot(mpc, y, axis=axis)
@@ -764,15 +818,18 @@ class InternalMPC:
     def matmul(mpc, x, y):
         # A public ndarray times shares: each party multiplies its own shares, reduced mod the modulus (H-08: the raw
         # List.matmul wrapped mod 2^N, and the truncation then overflowed on unreduced cells: H-57)
+        # A public Sharetensor times an ndarray is computed at every party and stays public, truncated locally (c29-r1-2:
+        # it was truncated by protocol and came back secret, counted N - 1 times)
         if isinstance(x, ndarray):
             modulus = y.modulus
             c = x.to_int_t(modulus).small_matmul_mod(y.share, modulus)
 
             if y.is_fp() and isinstance(type(x.data[0]), float):
-                c = mpc.fp.trunc(c, modulus)
+                c = InternalMPC.__public_trunc(mpc, c, modulus) if y.public else mpc.fp.trunc(c, modulus)
 
             sv = Sharetensor(c, modulus)
             sv.fp = y.is_fp() or isinstance(type(x.data[0]), float)
+            sv.public = y.public
             return sv
 
         if isinstance(y, ndarray):
@@ -780,14 +837,32 @@ class InternalMPC:
             c = x.share.matmul_small_mod(y.to_int_t(modulus), modulus)
 
             if x.is_fp() and isinstance(type(y.data[0]), float):
-                c = mpc.fp.trunc(c, modulus)
+                c = InternalMPC.__public_trunc(mpc, c, modulus) if x.public else mpc.fp.trunc(c, modulus)
             
             sv = Sharetensor(c, modulus)
             sv.fp = x.is_fp() or isinstance(type(y.data[0]), float)
+            sv.public = x.public
             return sv
         
         x._require_same_modulus(y, "@")
         modulus = x.modulus
+
+        if x.public or y.public:
+            # A public factor multiplies every party's shares locally, as an ndarray does above, and counts once
+            # (M-MPC-01: it was partitioned as a share, so x.I @ x revealed (N - 1) x). Both public: computed at every
+            # party, and the product stays public (a local signed shift for the scale); otherwise the truncation
+            # protocol when both are fixed point.
+            if x.public:
+                pc = x.share.small_matmul_mod(y.share, modulus)
+            else:
+                pc = x.share.matmul_small_mod(y.share, modulus)
+            public = x.public and y.public
+            if x.is_fp() and y.is_fp():
+                pc = InternalMPC.__public_trunc(mpc, pc, modulus) if public else mpc.fp.trunc(pc, modulus)
+            psv = Sharetensor(pc, modulus)
+            psv.fp = x.is_fp() or y.is_fp()
+            psv.public = public
+            return psv
 
         x_1_r, r_1 = x.get_partitions(mpc, force=False)
         x_2_r, r_2 = y.get_partitions(mpc, force=False)
@@ -817,20 +892,26 @@ class InternalMPC:
         return sv
 
     def sqrt(mpc, x):
-        # TODO: #26 Currently does not work for complex algebraic structures.
-        # Resolve issue #26 and change code below in order to fix this.
-        if not x.sqrt:
-            s, sinv = fp_sqrt(mpc, x)
-            x.sqrt, x.sqrt_inv = s.share, sinv.share
-        
-        sv = Sharetensor(x.sqrt, x.modulus)
-        sv.fp = True
-        # TODO: #23 Efficiently calculate beaver partitions of sv here
-        return sv
+        # sqrt(x) in a new tensor (M-MPC-18: it returned x's cache list), from x's cached root or computed (__roots)
+        s, _ = InternalMPC.__roots(mpc, x)
+        return s
 
     def reveal_to_all(mpc, value):
-        value.share = mpc.comms.reveal_to_all(value.share, value.modulus)
-        value.public = True
+        # The value made public at every party, the trusted dealer included (a program asks for this: a mask every party
+        # filters by). A public tensor is already held by the compute parties: CP1 sends it to CP0, with no reveal round.
+        # Partitions and cached roots go (a public tensor holds none).
+        if value.public:
+            if mpc.pid == 1:
+                mpc.comms.send(value.share, 0)
+            elif mpc.pid == 0:
+                value.share = mpc.comms.receive(1, T=type(value.share))
+        else:
+            value.share = mpc.comms.reveal_to_all(value.share, value.modulus)
+            value.public = True
+        value.x_r = type(value.share)(0)
+        value.r = type(value.share)(0)
+        value.sqrt = type(value.share)(0)
+        value.sqrt_inv = type(value.share)(0)
         return value
 
     def dist(mpc, shape, name, modulus, params):
@@ -874,6 +955,23 @@ class InternalMPC:
         sv.public = True
         return sv
 
+    def __require_addable(x_public, share):
+        # A public addend of a shape add_mod cannot take raises here, at every party alike (shapes are public): it was
+        # looked at by CP1 alone (add_public adds at the hub only), and the other parties went on (c29-r1-7). add_mod
+        # takes the same shape, one element, a vector of a row's length beside a matrix (added to every row), and a
+        # [1, n] or [m, 1] matrix beside an m x n one.
+        if isinstance(x_public, list):
+            if isinstance(share, list):
+                o = x_public.shape
+                t = share.shape
+                if o != t and o.reduce_mul() != 1:
+                    ok = (len(o) == 1 and len(t) == 2 and o[0] == t[1]) or (
+                        len(o) == 2 and len(t) == 2 and ((o[0] == 1 and o[1] == t[1]) or (o[1] == 1 and o[0] == t[0])))
+                    if not ok:
+                        raise ValueError(f"Sharetensor +: a public operand of shape {o} cannot be added to one of shape {t}")
+            else:
+                compile_error("Sharetensor +: a public list cannot be added to a scalar")
+
     def __unaliased_add_public(mpc, share, x_public, modulus):
         # add_public adds at the hub only and returns its input at the other parties: there the result is copied, so it
         # shares no list with the operand
@@ -890,10 +988,11 @@ class InternalMPC:
         share = y.share
         modulus = y.modulus
 
+        InternalMPC.__require_addable(x_public, share)
         if isinstance(share, list[list]) and isinstance(x_public, list[list]):
             if diagonal:
                 share = share.copy()
-                for i in range(len(share)):
+                for i in range(min(len(share), len(share[0]) if len(share) else 0)):
                     share[i][i] = mpc.arithmetic.add_public(share[i][i], x_public[i][i], modulus)
             else: share = InternalMPC.__unaliased_add_public(mpc, share, x_public, modulus)
         else: share = InternalMPC.__unaliased_add_public(mpc, share, x_public, modulus)
