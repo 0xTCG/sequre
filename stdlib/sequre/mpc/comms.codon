@@ -3,7 +3,7 @@ from pickler import pickle, unpickle
 from internal.gc import sizeof
 
 from sequre.constants import (
-    DATA_SHARING_PORT, COMMUNICATION_PORT, CP_IPS,
+    COMMUNICATION_PORT, CP_IPS,
     NUMBER_OF_PARTIES, AF_UNIX_PREFIX,
     NETWORK_DELAY_TIME, NETWORK_DELAY_THRESHOLD,
     USE_TLS)
@@ -27,6 +27,13 @@ from C import memcpy(cobj, cobj, int)
 LOCAL_MERGED_WRITE_LIMIT = 2048
 
 
+def _sum_no_mod(a, b):
+    # a + b element by element, at every level of nesting, without a modular reduction (a list's + concatenates)
+    if isinstance(a, list):
+        return [_sum_no_mod(x, y) for x, y in zip(a, b)]
+    return a + b
+
+
 class MPCComms[TP]:
     pid: int
     hub_pid: int
@@ -47,7 +54,7 @@ class MPCComms[TP]:
 
     def __init__(
             self: MPCComms[TP], randomness: MPCRandomness,
-            local: bool, expect_data_sharing: bool):
+            local: bool):
         self.pid = randomness.pid
         self.hub_pid = 1
         self.stats = randomness.stats
@@ -62,7 +69,7 @@ class MPCComms[TP]:
         self.sync_count_cp = 0
         self.dealer_buffers = {k: List[byte]() for k in range(1, self.number_of_parties)}
 
-        self.__setup_channels(expect_data_sharing)
+        self.__setup_channels()
         self.__secure_seed_exchange()
         self.reset_stats()
 
@@ -210,6 +217,13 @@ class MPCComms[TP]:
         return self.receive_as_jar(1, type(value))
     
     def reveal_at(self, value, target_pid, modulus):
+        # The value at compute party target_pid; every other party returns its input. CP0 takes no part: it sends
+        # nothing (a share of its would be left on the channel: M-NET-04). CP0 as the target is refused at every party,
+        # before any message: the dealer learns no opened value unless the program asks with reveal_to_all.
+        if target_pid < 1 or target_pid >= self.number_of_parties:
+            raise ValueError(f"reveal_at: the target must be a compute party (1 to {self.number_of_parties - 1}), not {target_pid}")
+        if self.pid == 0:
+            return value
         if self.pid == target_pid:
             for p in range(1, self.number_of_parties):
                 if p != self.pid:
@@ -225,7 +239,7 @@ class MPCComms[TP]:
         
         if self.pid == 1:
             for i in range(2, self.number_of_parties):
-                value = value + self.receive_as_jar(i, type(value))
+                value = _sum_no_mod(value, self.receive_as_jar(i, type(value)))
     
             for i in range(2, self.number_of_parties):
                 self.send_as_jar(value, i)
@@ -250,7 +264,12 @@ class MPCComms[TP]:
             if p != source_pid: self.send_as_jar(value, p)
     
     def broadcast_from[T](self, value: T, source_pid: int) -> T:
-        if self.pid == 0:
+        # source_pid's value at every compute party. CP0 receives none (it returns T()), but it may be the source: it
+        # then sends to the compute parties as any source does (L-017: it returned before sending, and they waited). A
+        # source that is no party is refused at every party, before any message.
+        if source_pid < 0 or source_pid >= self.number_of_parties:
+            raise ValueError(f"broadcast_from: the source must be a party (0 to {self.number_of_parties - 1}), not {source_pid}")
+        if self.pid == 0 and source_pid != 0:
             return default_of(T)
         
         if self.pid == source_pid:
@@ -401,6 +420,11 @@ class MPCComms[TP]:
         return value_float
     
     def sequential(self, func, skip_dealer, *args, **kwargs):
+        # func at each party in turn, from CP0 (CP1 with skip_dealer) up: each party waits for the one before it. With
+        # skip_dealer, CP0 does nothing and sends nothing, as sync_parties without the dealer (M-NET-04: it ran func
+        # and left its token on the channel to CP1)
+        if skip_dealer and self.pid == 0:
+            return
         first_pid = 1 if skip_dealer else 0
         if self.pid > first_pid:
             self.receive(self.pid - 1, T=int)
@@ -408,7 +432,7 @@ class MPCComms[TP]:
         if self.pid < self.number_of_parties - 1:
             self.send(1, self.pid + 1)
 
-    def __setup_channels(self, expect_data_sharing):
+    def __setup_channels(self):
         assert self.local or len(CP_IPS) == NUMBER_OF_PARTIES, f"CP_IPS are invalid: len({CP_IPS}) != NUMBER_OF_PARTIES ({NUMBER_OF_PARTIES})"
         if not self.local:
             # Every party checks every address before opening a socket, so that a bad entry stops all of them (the
@@ -441,15 +465,6 @@ class MPCComms[TP]:
             else:
                 if (not connect(self.sockets[pid])):
                     raise ValueError(f"CP{self.pid} failed to connect to CP{pid}")
-
-        if expect_data_sharing:
-            assert not self.local, "Local data sharing not supported yet"
-            # Data sharing host socket is at self.sockets[self.pid]. Its clients are data owners, not parties: any
-            # certificate from the CA passes.
-            self.sockets[self.pid] = CSocket(ip_address='0.0.0.0', port=str(DATA_SHARING_PORT + self.pid))
-            if USE_TLS:
-                self.sockets[self.pid].init_ssl_ctx(self.pid, is_server=True)
-            self.sockets[self.pid].open_channel()
 
     def __secure_seed_exchange(self):
         # Exchange cryptographically random seeds over the [encrypted] channels.

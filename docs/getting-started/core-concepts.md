@@ -126,11 +126,9 @@ The same program runs two ways, and nothing in it changes between them:
 ## Coming from Python
 
 A Sequre program is a [Codon](https://docs.exaloop.io/language/overview/) program: Python syntax, compiled ahead of
-time with static types. Most Python you write works as it is. Three differences matter in practice:
+time with static types. Most Python you write works as it is. Two differences matter in practice:
 
 - **Types are fixed at compile time.** A variable keeps one type for its whole life.
-- **`+` and `* n` on lists work element by element** in a Sequre program: `[1, 2] + [3, 4]` is `[4, 6]`, not a
-  concatenation. Build lists with comprehensions, or use arrays.
 - **You cannot branch on a secret.** See [Conditionals without `if`](../guides/conditionals.md).
 
 ## Next

@@ -119,5 +119,5 @@ mpc.debugger.reset()    # forget the records
 - `@debug` on a generator (a function that `yields`) is a compile error.
 - The statistics (`mpc.stats`) count the function, not its checks.
 - The checks cost time: every check is a reveal, and in step mode the plaintext copies are read again from the secure run after a statement that may have changed secure values in place (an update in place, a call that is given a secure value). A list of secure values is read again as a whole.
-- Compilation takes a few seconds longer, for the plaintext versions. The checks work in debug and `-release` builds alike; a loop over `enumerate(...)` reports its loop variable in a debug build only.
+- Compilation takes a few seconds longer, for the plaintext versions. The checks work in debug and `-release` builds alike; a loop over `enumerate(...)` reports its loop variable, and a list built by concatenating lists of secure values (`xs + [y]`) is checked, in a debug build only.
 - A program without a `@debug` function ignores the switches: nothing is added to it.

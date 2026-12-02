@@ -7,8 +7,16 @@ import os
 
 from pickler import pickle, unpickle, dump, load
 
-from numpy import array, arange, ones, zeros
+from numpy import array, arange, ones, zeros, interp
 from numpy import ndarray
+from pathlib import Path
+from itertools import permutations
+from argparse import ArgumentParser
+from sequre.constants import mpc_uint, MPC_RING_SIZE
+from sequre.types.sharetensor import Sharetensor
+from sequre.stdlib.learn.mi import MICE
+from sequre.stdlib.learn.pca import RandomSketching
+from sequre.utils.arrays import nested_array
 from sequre.network.common import (
     accept, close, listen, shutdown, recv, send, init_openssl, ssl_error_queue,
     TLS_client_method, TLS_server_method, SSL_CTX_new, SSL_CTX_free, SSL_new, SSL_free,
@@ -52,6 +60,24 @@ def test_io():
                       read_ndarray(f, (3, 2), binary, dtype=float), x.T.copy())
 
 
+def _fails_with_value_error(check) -> bool:
+    try:
+        check()
+    except ValueError:
+        return True
+    return False
+
+
+def _fails_ragged(check) -> bool:
+    # Refused as ragged by Sequre's own check (Codon's array() raises a ValueError too, but only after writing past its
+    # buffer: M-NUM-07)
+    try:
+        check()
+    except ValueError as e:
+        return str(e).startswith('ragged nested list')
+    return False
+
+
 def _fails(check) -> bool:
     try:
         check()
@@ -87,21 +113,303 @@ def test_assertion_helpers():
     assert _fails(lambda: assert_geq('', [2.0], [1.0, 5.0], silent_pass=True)), 'assert_geq passed a shorter result'
     assert _fails(lambda: assert_leq('', empty, empty, silent_pass=True)), 'assert_leq passed empty values'
 
+    # The helpers compare element by element whatever the container (cluster 30: a list's own <, <= and + are Python's
+    # now, lexicographic and concatenating; the helpers turn lists into arrays)
+    assert_geq('Geq: arrays', array([2.0, 3.0]), array([1.0, 3.0]), silent_pass=True)
+    assert_geq('Geq: nested lists', [[2.0], [5.0]], [[1.0], [5.0]], silent_pass=True)
+    assert_geq('Geq: a list against a scalar', [2.0, 3.0], 2.0, silent_pass=True)
+    assert_leq('Leq: scalars', 1.0, 1.0, silent_pass=True)
+    assert_leq('Leq: a list against an array', [1.0, 3.0], array([2.0, 3.0]), silent_pass=True)
+    assert_eq_approx('Approx: a list against an array', [1.0, 2.0], array([1.0, 2.01]), silent_pass=True)
+    assert_eq_approx('Approx: integer lists', [1, 2], [1, 2], silent_pass=True)
+    assert_eq_approx('Approx: a nested list against a scalar', [[1.0, 1.01]], 1.0, silent_pass=True)
+    assert _fails(lambda: assert_geq('', [2.0, 0.0], [1.0, 5.0], silent_pass=True)), \
+        'assert_geq passed a list that is greater only lexicographically'
+    assert _fails(lambda: assert_leq('', [0.0, 9.0], [1.0, 5.0], silent_pass=True)), \
+        'assert_leq passed a list that is less only lexicographically'
+    assert _fails(lambda: assert_geq('', [[2.0], [0.0]], [[1.0], [5.0]], silent_pass=True)), \
+        'assert_geq passed a nested list that is greater only lexicographically'
+    assert _fails(lambda: assert_eq_approx('', [1.0, 2.0], [1.0, 3.0], silent_pass=True)), \
+        'assert_eq_approx passed lists that differ in one element'
+    assert _fails(lambda: assert_eq_approx('', [[1.0, 2.0]], [[1.0, 3.0]], silent_pass=True)), \
+        'assert_eq_approx passed nested lists that differ in one element'
+    assert _fails(lambda: assert_eq_approx('', [1.0, 2.0], 1.0, silent_pass=True)), \
+        'assert_eq_approx passed a list against a scalar it does not match'
+    # Ragged lists are no arrays: they are compared row by row, as before
+    assert_eq_approx('Approx: ragged lists, row by row', [[1.0], [2.0, 3.0]], [[1.0], [2.0, 3.01]], silent_pass=True)
+    assert_geq('Geq: ragged lists, row by row', [[2.0], [2.0, 3.0]], [[1.0], [2.0, 3.0]], silent_pass=True)
+    assert_leq('Leq: ragged lists, row by row', [[1.0], [2.0, 3.0]], [[1.0], [2.5, 3.0]], silent_pass=True)
+    assert _fails(lambda: assert_eq_approx('', [[1.0], [2.0, 3.0]], [[1.0], [2.0, 4.0]], silent_pass=True)), \
+        'assert_eq_approx passed ragged lists that differ in one element'
+    assert _fails(lambda: assert_leq('', [[1.0], [2.0, 9.0]], [[1.0], [2.0, 3.0]], silent_pass=True)), \
+        'assert_leq passed ragged lists with a greater element'
+    assert _fails(lambda: assert_eq_approx('', [[1.0], [2.0, 3.0]], [[1.0, 2.0], [3.0]], silent_pass=True)), \
+        'assert_eq_approx passed ragged lists whose rows differ in length'
+
     # Checks that must still fail
     assert _fails(lambda: assert_eq_approx('', 1002.0, 1000.0, error=0.0, rel_error=0.001, silent_pass=True)), \
         'assert_eq_approx passed a value outside the relative tolerance'
     assert _fails(lambda: assert_eq_approx('', float('nan'), 0.0, silent_pass=True)), 'assert_eq_approx passed NaN'
     assert _fails(lambda: assert_eq_approx('', 1.1, 1.0, silent_pass=True)), 'assert_eq_approx passed a value out of tolerance'
 
-    # List comparisons refuse lists of different lengths instead of comparing a prefix
-    raised = False
-    try:
-        _ = [1.0] < [2.0, 3.0]
-    except ValueError:
-        raised = True
-    assert raised, 'Comparing lists of different lengths did not raise'
-
     print(f'Assertion helpers tests passed.\n')
+
+
+class _Key:
+    # a plain object without a copy method, for sorted() and itertools in a Sequre program
+    k: int
+
+    def __init__(self, k: int):
+        self.k = k
+
+    def __lt__(self, other: _Key) -> bool:
+        return self.k < other.k
+
+    def __gt__(self, other: _Key) -> bool:
+        return self.k > other.k
+
+    def __le__(self, other: _Key) -> bool:
+        return self.k <= other.k
+
+    def __ge__(self, other: _Key) -> bool:
+        return self.k >= other.k
+
+
+def _concat3(a, b, c):
+    # a + b + c in a plain function: the chain Codon's list-addition pass rewrites into one concatenation in -release
+    # builds (the test runner is a debug build: release builds were checked by hand, see cluster 30's handoff)
+    return a + b + c
+
+
+def test_python_lists():
+    # A list is a Python list (M-NUM-13, L-049): +, +=, *, *= and the comparisons mean what Python says, in a program and
+    # in Codon's own library, with Sequre imported. Sequre gave them an element-wise meaning before.
+    print(f'Testing Python lists ... \n')
+
+    assert_eq('Lists: [0] * 3 repeats', [0] * 3, [0, 0, 0])
+    assert_eq('Lists: [1, 2] * 2 repeats', [1, 2] * 2, [1, 2, 1, 2])
+    assert_eq('Lists: 2 * [1, 2] repeats', 2 * [1, 2], [1, 2, 1, 2])
+    assert_eq('Lists: [1, 2] * 0 is empty', len([1, 2] * 0), 0)
+    assert_eq('Lists: [1, 2] + [3, 4] concatenates', [1, 2] + [3, 4], [1, 2, 3, 4])
+    assert_eq('Lists: floats', [1.5] + [2.5] * 2, [1.5, 2.5, 2.5])
+    assert_eq('Lists: strings concatenate', ['a', 'b'] + ['c', 'd'], ['a', 'b', 'c', 'd'])
+    assert_eq('Lists: strings repeat', ['a'] * 2, ['a', 'a'])
+    assert_eq('Lists: bools repeat', [False] * 3, [False, False, False])
+    assert_eq('Lists: nested lists concatenate', [[1, 2]] + [[3]], [[1, 2], [3]])
+    assert_eq('Lists: nested lists repeat', [[0.0]] * 2, [[0.0], [0.0]])
+    assert_eq('Lists: unequal lengths concatenate', [1] + [2, 3], [1, 2, 3])
+    x = [1, 2]
+    x += [3, 4]
+    assert_eq('Lists: += extends', x, [1, 2, 3, 4])
+    y = [1, 2]
+    y *= 2
+    assert_eq('Lists: *= repeats', y, [1, 2, 1, 2])
+    assert_eq('Lists: a + b + c concatenates', _concat3([1], [2, 3], [4]), [1, 2, 3, 4])
+    assert_eq('Lists: a + b + c of arrays adds', _concat3(array([1.0, 2.0]), array([10.0, 20.0]), array([100.0, 200.0])),
+              array([111.0, 222.0]))
+
+    # Comparisons are lexicographic, on lists of any lengths
+    assert_eq('Lists: [1.0, 5.0] < [2.0, 3.0]', [1.0, 5.0] < [2.0, 3.0], True)
+    assert_eq('Lists: [1.0, 2.0] < [2.0]', [1.0, 2.0] < [2.0], True)
+    assert_eq('Lists: [2.0] < [1.0, 2.0]', [2.0] < [1.0, 2.0], False)
+    assert_eq('Lists: [1, 2] < [1, 2, 0] (a prefix)', [1, 2] < [1, 2, 0], True)
+    assert_eq('Lists: [1, 2] <= [1, 2]', [1, 2] <= [1, 2], True)
+    assert_eq('Lists: [1, 3] > [1, 2, 9]', [1, 3] > [1, 2, 9], True)
+    assert_eq('Lists: [1, 2] >= [1, 2, 0]', [1, 2] >= [1, 2, 0], False)
+    assert_eq('Lists: [] < [0]', List[int]() < [0], True)
+    assert_eq('Lists: strings compare', ['a', 'b'] < ['a', 'c'], True)
+    assert_eq('Lists: sorted lists of lists', sorted([[2, 1], [1, 3], [1, 2]]), [[1, 2], [1, 3], [2, 1]])
+    assert_eq('Lists: sorted plain objects', [p.k for p in sorted([_Key(2), _Key(1), _Key(3)])], [1, 2, 3])
+    assert_eq('Lists: itertools.permutations of plain objects', len(list(permutations([_Key(1), _Key(2), _Key(3)]))), 6)
+    assert_eq('Lists: max of lists', max([[1, 9], [2, 0]]), [2, 0])
+
+    # Lists of secure values are lists too
+    a = Sharetensor(mpc_uint(3), MPC_RING_SIZE)
+    b = Sharetensor(mpc_uint(5), MPC_RING_SIZE)
+    pair = [a] + [b]
+    assert_eq('Lists: [x] + [y] of two Sharetensors is a list of two', len(pair), 2)
+    assert_eq('Lists: [x] + [y] keeps both tensors', [int(t.share) for t in pair], [3, 5])
+    assert_eq('Lists: [x] * 3 of a Sharetensor', len([a] * 3), 3)
+
+    # Codon's own library
+    assert_eq('Lists: np.interp with three sample points',
+              interp(array([0.5, 1.5, 2.5]), array([0.0, 1.0, 2.0]), array([0.0, 10.0, 20.0])).tolist(), [5.0, 15.0, 20.0])
+    assert_eq('Lists: os.path.relpath', os.path.relpath('/a/b/c', '/a/x/y/z'), '../../../b/c')
+    assert_eq('Lists: Path.relative_to(walk_up=True)', str(Path('/a/b').relative_to('/a/c', walk_up=True)), '../b')
+    assert_eq('Lists: Path.match', Path('dir/file.txt').match('*.txt'), True)
+    parser = ArgumentParser(prog='p', color=False)
+    parser.add_argument('--n', type=int, default=1)
+    parser.add_argument('--files', nargs='+')
+    parsed = parser.parse_args(['--n', '3', '--files', 'a', 'b'])
+    assert_eq('Lists: argparse parses a command line', parsed.n, 3)
+    assert_eq('Lists: argparse formats its usage', parser.format_usage(), 'usage: p [-h] [--n N] [--files FILES [FILES ...]]\n')
+
+    print(f'Python lists tests passed.\n')
+
+
+def test_list_sums():
+    # What the list operators' users computed before keeps its value (cluster 30): List.sum over rows adds them element
+    # by element, and MICE's complete rows come from it
+    print(f'Testing list sums ... \n')
+    assert_eq('List.sum of ints', [1, 2, 3].sum(), 6)
+    assert_eq('List.sum of an empty list of ints', List[int]().sum(), 0)
+    assert_eq('List.sum over rows of ints', [[1, 0, 2], [0, 0, 1], [1, 0, 0]].sum(), [2, 0, 3])
+    assert_eq('List.sum over rows of floats', [[1.5, 2.0], [0.5, -1.0]].sum(), [2.0, 1.0])
+    assert_eq('List.sum of one row', [[4, 5]].sum(), [4, 5])
+    rows = [[1, 2], [3, 4]]
+    _ = rows.sum()
+    assert_eq('List.sum leaves its first row alone', rows, [[1, 2], [3, 4]])
+    assert_eq('List.sum over matrices', [[[1, 2], [3, 4]], [[10, 20], [30, 40]]].sum(), [[11, 22], [33, 44]])
+    assert _fails_with_value_error(lambda: [[1, 2], [3]].sum()), 'List.sum added rows of different lengths'
+    assert_eq('List.mean over rows', [[1.0, 2.0], [3.0, 6.0]].mean(), [2.0, 4.0])
+    assert_eq('List.mean over matrices', [[[1.0, 2.0]], [[3.0, 6.0]]].mean(), [[2.0, 4.0]])
+    assert_eq('List.floor_mean over rows', [[1, 2], [4, 7]].floor_mean(), [2, 4])
+    assert_eq('List.abs of a matrix', [[-1.0, 2.0], [3.0, -4.0]].abs(), [[1.0, 2.0], [3.0, 4.0]])
+    assert_eq('List.parallel_add of two matrices', [[1, 2], [3, 4]].parallel_add([[1, 2], [3, 4]]), [[2, 4], [6, 8]])
+    assert_eq('List.parallel_add of a matrix and a vector', [[1, 2], [3, 4]].parallel_add([10, 20]), [[11, 12], [23, 24]])
+    assert_eq('List.broadcast_add of a matrix and a vector', [[mpc_uint(1), mpc_uint(2)]].broadcast_add([mpc_uint(10), mpc_uint(20)]),
+              [[mpc_uint(11), mpc_uint(22)]])
+    # MICE.fit: a row is complete when no column's mask marks it missing
+    miss_rows = [[0, 1, 0, 0], [0, 0, 0, 1], [0, 1, 0, 0]]
+    assert_eq('MICE: complete rows from the missing-data masks', MICE.complete_rows(miss_rows), [True, False, True, False])
+    assert_eq('MICE: complete rows leave the masks alone', miss_rows, [[0, 1, 0, 0], [0, 0, 0, 1], [0, 1, 0, 0]])
+    print(f'List sums tests passed.\n')
+
+
+def test_empty_inputs():
+    # An empty input is an input (M-NUM-06, M-NUM-08, L-224, L-323, L-056): no elements give NumPy's empty result of the
+    # shape, and nothing raises
+    print(f'Testing empty inputs ... \n')
+    no_rows = List[List[float]]()
+    rows_without_entries = [List[float]() for _ in range(3)]
+
+    assert_eq('nested_array of an empty vector', nested_array(List[float]()).shape, (0,))
+    assert_eq('nested_array of a matrix without rows', nested_array(no_rows).shape, (0, 0))
+    assert_eq('nested_array of rows without entries', nested_array(rows_without_entries).shape, (3, 0))
+    assert_eq('nested_array of one element', nested_array([[2.5]]), array([[2.5]]))
+    assert_eq('nested_array of a matrix', nested_array([[1, 2], [3, 4]]), array([[1, 2], [3, 4]]))
+    assert_eq('nested_array of a list of arrays', nested_array([array([1.0, 2.0]), array([3.0, 4.0])]), array([[1.0, 2.0], [3.0, 4.0]]))
+    assert_eq('nested_array of an empty list of arrays', nested_array(List[ndarray[float, 1]]()).shape, (0, 0))
+    assert_eq('nested_array of a list of tuples', nested_array([(1.0, 2.0), (3.0, 4.0)]).shape, (2, 2))
+    assert _fails_ragged(lambda: nested_array([array([1.0]), array([2.0, 3.0])])), 'nested_array took arrays of two lengths'
+    assert_eq('flatten_numpy of a list of arrays', [array([1.0, 2.0]), array([3.0, 4.0])].flatten_numpy(), [1.0, 2.0, 3.0, 4.0])
+    assert _fails_ragged(lambda: nested_array([[1.0], [2.0, 3.0, 4.0]])), 'nested_array took a ragged list'
+    assert _fails_ragged(lambda: nested_array([[[1.0]], [[2.0], [3.0]]])), 'nested_array took a ragged list of matrices'
+
+    assert_eq('flatten_numpy of a matrix without rows', no_rows.flatten_numpy(), List[float]())
+    assert_eq('flatten_numpy of rows without entries', rows_without_entries.flatten_numpy(), List[float]())
+    assert_eq('flatten_numpy of an empty vector', List[float]().flatten_numpy(), List[float]())
+    assert_eq('flatten_numpy of one element', [[5.0]].flatten_numpy(), [5.0])
+    assert_eq('reshape_numpy of a matrix without rows', len(no_rows.reshape_numpy((0, 2))), 0)
+    assert_eq('reshape_numpy of rows without entries', len(rows_without_entries.reshape_numpy((0, 3))), 0)
+    assert_eq('reshape_numpy of one row', [[1.0, 2.0]].reshape_numpy((2, 1)), [[1.0], [2.0]])
+
+    x = array([[1.0, 2.0], [3.0, 4.0]])
+    assert_eq('ndarray.filter keeping no row', x.filter([False, False]).shape, (0, 2))
+    assert_eq('ndarray.filter keeping one row', x.filter([False, True]), array([[3.0, 4.0]]))
+    assert_eq('ndarray.filter keeping every row', x.filter([True, True]), x)
+    assert_eq('ndarray.filter of an array without rows', zeros((0, 3)).filter(List[bool]()).shape, (0, 3))
+    assert_eq('ndarray.filter of rows without entries', zeros((3, 0)).filter([True, True, False]).shape, (2, 0))
+
+    assert_eq('unfence of empty lists', len([List[int](), List[int]()].unfence()), 0)
+    assert_eq('unfence of one empty list', len([List[int]()].unfence()), 0)
+    assert_eq('unfence skips empty lists', [[1], List[int](), [2, 3]].unfence(), [1, 2, 3])
+    assert_eq('unfence of arrays without rows keeps their columns', [zeros((0, 3)), zeros((0, 3))].unfence().shape, (0, 3))
+    assert_eq('unfence of arrays, one with rows', [zeros((0, 2)), ones((1, 2))].unfence(), ones((1, 2)))
+    assert_eq('unfence of arrays with rows and no columns', [zeros((3, 0)), zeros((2, 0))].unfence().shape, (5, 0))
+
+    assert_eq('PCA sketch without columns', RandomSketching.generate_sketch_matrix((3, 0)).shape, (3, 0))
+    assert_eq('PCA sketch without rows', RandomSketching.generate_sketch_matrix((0, 3)).shape, (0, 3))
+    assert_eq('PCA sketch of one entry', RandomSketching.generate_sketch_matrix((1, 1)), array([[1.0]]))
+
+    assert_eq('List.shape of a matrix without rows', no_rows.shape, [0, 0])
+    assert_eq('List.shape of rows without entries', rows_without_entries.shape, [3, 0])
+    assert_eq('List.shape of a list of matrices (two numbers, as add_mod and reveal read it)', [[[1, 2, 3]], [[4, 5, 6]]].shape, [2, 1])
+    print(f'Empty inputs tests passed.\n')
+
+
+def _m16() -> List[List[int]]:
+    return [[4 * i + j for j in range(4)] for i in range(4)]
+
+
+def _a16():
+    return arange(16).reshape((4, 4))
+
+
+def test_list_tuple_indexing():
+    # A list of lists indexed with a tuple reads and writes what NumPy reads and writes on the same data (L-045 =
+    # L-318: the column slice took the row count; L-046: slice steps), and refuses a value of another length before
+    # any write
+    print(f'Testing list tuple indexing ... \n')
+
+    wide = [[0 for _ in range(5)] for _ in range(2)]
+    wide_a = zeros((2, 5), dtype=int)
+    wide[0, 1:4] = [7, 8, 9]
+    wide_a[0, 1:4] = array([7, 8, 9])
+    wide[1, :] = [1, 2, 3, 4, 5]
+    wide_a[1, :] = array([1, 2, 3, 4, 5])
+    assert_eq('List: m[i, a:b] = v on a wide matrix', wide, wide_a.tolist())
+    wide[0, -2:] = [8, 9]
+    wide_a[0, -2:] = array([8, 9])
+    assert_eq('List: m[i, -2:] = v on a wide matrix', wide, wide_a.tolist())
+
+    tall = [[0 for _ in range(2)] for _ in range(5)]
+    tall_a = zeros((5, 2), dtype=int)
+    tall[0, :] = [7, 8]
+    tall_a[0, :] = array([7, 8])
+    tall[1, 1:] = [9]
+    tall_a[1, 1:] = array([9])
+    tall[4, 0:2] = [5, 6]
+    tall_a[4, 0:2] = array([5, 6])
+    assert_eq('List: m[i, a:b] = v on a tall matrix', tall, tall_a.tolist())
+
+    assert_eq('List: m[::2, ::2]', _m16()[::2, ::2], _a16()[::2, ::2].tolist())
+    assert_eq('List: m[1::2, :]', _m16()[1::2, :], _a16()[1::2, :].tolist())
+    assert_eq('List: m[::-1, :]', _m16()[::-1, :], _a16()[::-1, :].tolist())
+    assert_eq('List: m[::2, 0]', _m16()[::2, 0], _a16()[::2, 0].tolist())
+    assert_eq('List: m[1, ::-2]', _m16()[1, ::-2], _a16()[1, ::-2].tolist())
+
+    m = _m16(); a = _a16()
+    m[::2, ::2] = [[100, 101], [102, 103]]
+    a[::2, ::2] = array([[100, 101], [102, 103]])
+    assert_eq('List: m[::2, ::2] = block', m, a.tolist())
+    m = _m16(); a = _a16()
+    m[1::2, :] = [[100, 101, 102, 103], [104, 105, 106, 107]]
+    a[1::2, :] = array([[100, 101, 102, 103], [104, 105, 106, 107]])
+    assert_eq('List: m[1::2, :] = rows', m, a.tolist())
+    m = _m16(); a = _a16()
+    m[::-1, 1:3] = [[100, 101], [102, 103], [104, 105], [106, 107]]
+    a[::-1, 1:3] = array([[100, 101], [102, 103], [104, 105], [106, 107]])
+    assert_eq('List: m[::-1, 1:3] = block', m, a.tolist())
+    m = _m16(); a = _a16()
+    m[::2, 0] = [100, 101]
+    a[::2, 0] = array([100, 101])
+    assert_eq('List: m[::2, 0] = column entries', m, a.tolist())
+    m = _m16(); a = _a16()
+    m[3, ::-2] = [100, 101]
+    a[3, ::-2] = array([100, 101])
+    assert_eq('List: m[3, ::-2] = row entries', m, a.tolist())
+    s = [[mpc_uint(4 * i + j) for j in range(4)] for i in range(4)]
+    s[::2, 1::2] = mpc_uint(5)
+    a = _a16()
+    a[::2, 1::2] = 5
+    assert_eq('List: m[::2, 1::2] = scalar', [[int(e) for e in row] for row in s], a.tolist())
+
+    m = _m16()
+    assert _fails_with_value_error(lambda: _set_row_slice(m, [1, 2, 3])), 'List: a longer value went into m[0, 1:3]'
+    assert _fails_with_value_error(lambda: _set_row_slice(m, [1])), 'List: a shorter value went into m[0, 1:3]'
+    assert _fails_with_value_error(lambda: _set_block(m, [[1, 2]])), 'List: one row went into two selected rows'
+    assert _fails_with_value_error(lambda: _set_block(m, [[1], [2]])), 'List: rows too short went into m[::2, ::2]'
+    assert_eq('List: a refused assignment writes nothing', m, _m16())
+    print(f'List tuple indexing tests passed.\n')
+
+
+def _set_row_slice(m: List[List[int]], v: List[int]):
+    m[0, 1:3] = v
+
+
+def _set_block(m: List[List[int]], v: List[List[int]]):
+    m[::2, ::2] = v
 
 
 def test_network_c_results():
@@ -418,6 +726,10 @@ def test_helpers(mpc):
 
     test_io()
     test_assertion_helpers()
+    test_python_lists()
+    test_list_sums()
+    test_empty_inputs()
+    test_list_tuple_indexing()
     test_network_c_results()
     test_find_lib()
     test_local_socket_files(mpc)

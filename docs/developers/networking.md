@@ -59,7 +59,7 @@ sock = CSocket(unix_file_address="/tmp/sequre_cp0_cp1.sock")
 | `bind()` | Bind to the configured address |
 | `connect()` | Connect to the remote party |
 | `open_channel()` | Bind, listen, accept, and TLS handshake (server side) |
-| `init_ssl_ctx(pid, is_server, peer_pid=-1)` | Initialize the TLS context with party `pid`'s certificate and the CA. With `peer_pid`, the handshake also requires the peer's certificate to name party `peer_pid`; with -1, any certificate from the CA passes (the data-sharing socket) |
+| `init_ssl_ctx(pid, is_server, peer_pid)` | Initialize the TLS context with party `pid`'s certificate and the CA. The handshake also requires the peer's certificate to name party `peer_pid` |
 | `ssl_handshake_connect()` | Perform TLS handshake as client |
 | `ssl_handshake_accept()` | Perform TLS handshake as server |
 

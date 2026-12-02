@@ -54,7 +54,7 @@ The base, 9000, is the compile-time constant `COMMUNICATION_PORT`; see
 
 ## Number of parties
 
-A run needs at least three parties, the dealer and two compute parties, and can have at most 32. In a distributed
+A run needs at least three parties, the dealer and two compute parties. In a distributed
 run the address list sets the number. In a local run it is three unless you set `SEQURE_CP_COUNT` (or `SEQURE_CP_IPS`
 is set, whose length then counts):
 

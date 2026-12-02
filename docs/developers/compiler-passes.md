@@ -68,11 +68,9 @@ it can and cannot follow.
 
 ## Compiler settings the launcher adds
 
-`sequre` passes three settings to `codon` that Sequre's library relies on:
+`sequre` passes two settings to `codon` that Sequre's library relies on:
 
 - `--plugin=` with the plugin's directory loads the plugin.
-- `--disable-opt=core-pythonic-list-addition-opt` keeps Codon from rewriting `l1 + l2 + l3` as a concatenation:
-  in a Sequre program `+` on lists is element-wise.
 - `-numerics=c` selects C semantics for integer division and remainder, unless you pass a `-numerics` flag yourself.
 
 ## Working on the plugin

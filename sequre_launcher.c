@@ -1035,7 +1035,7 @@ int main(int argc, char **argv) {
 
   size_t pn = strlen(plugin_path) + sizeof("--plugin=");
   char *plugin_arg = malloc(pn);
-  /* codon <mode> --disable-opt=... [-numerics=c] --plugin=<path> [-l :<shim> [--linker-flags=...]]
+  /* codon <mode> [-numerics=c] --plugin=<path> [-l :<shim> [--linker-flags=...]]
    *   [--linker-flags=-framework Accelerate] <user args> NULL */
   char **args = calloc((size_t)argc + 10, sizeof(char *));
   if (!plugin_arg || !args) {
@@ -1056,7 +1056,6 @@ int main(int argc, char **argv) {
   int k = 0;
   args[k++] = codon;
   args[k++] = (char *)mode;
-  args[k++] = (char *)"--disable-opt=core-pythonic-list-addition-opt";
   /* C numerics unless the user chose: Codon's default until 0.20, which made Python semantics the default (signed //
    * rounds down, integer division checks for zero). Sequre's arithmetic is written for C semantics, so its results
    * stay those of earlier Codon versions. One difference remains: Codon 0.19's divmod floored whatever the mode, and

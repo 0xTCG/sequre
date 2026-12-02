@@ -102,12 +102,12 @@ scripts/apply_avx512_workaround.sh <codon-path>/install
 
 ### Running `codon` directly
 
-The launcher adds what a bare `codon` command lacks: `--plugin=sequre`, `--disable-opt=core-pythonic-list-addition-opt` (Sequre's list `+` is element-wise; Codon would otherwise rewrite `l1 + l2 + l3` as a concatenation), `-numerics=c` (C semantics for signed division and remainder, Codon's default before v0.20), the alignment shim, the Accelerate framework on macOS and `CODON_PYTHON`. To run `codon` directly, pass the three flags yourself, and on Linux x86_64 preload the shim:
+The launcher adds what a bare `codon` command lacks: `--plugin=sequre`, `-numerics=c` (C semantics for signed division and remainder, Codon's default before v0.20), the alignment shim, the Accelerate framework on macOS and `CODON_PYTHON`. To run `codon` directly, pass the two flags yourself, and on Linux x86_64 preload the shim:
 
 ```bash
 # Linux x86_64 (elsewhere, leave out the LD_PRELOAD)
 LD_PRELOAD=<codon-path>/install/lib/sequre_align64.so \
-  <codon-path>/install/bin/codon run -numerics=c --disable-opt=core-pythonic-list-addition-opt --plugin=sequre examples/addmul.codon --local
+  <codon-path>/install/bin/codon run -numerics=c --plugin=sequre examples/addmul.codon --local
 ```
 
 To build a binary on macOS, also link the Accelerate framework. Codon's NumPy calls Accelerate's BLAS and LAPACK, and
@@ -116,7 +116,7 @@ link with undefined symbols such as `_cblas_dgemm$NEWLAPACK$ILP64`:
 
 ```bash
 # macOS
-<codon-path>/install/bin/codon build -numerics=c --disable-opt=core-pythonic-list-addition-opt --plugin=sequre \
+<codon-path>/install/bin/codon build -numerics=c --plugin=sequre \
   --linker-flags="-framework Accelerate" examples/addmul.codon -o addmul
 ```
 

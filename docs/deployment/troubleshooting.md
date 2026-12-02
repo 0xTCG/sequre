@@ -32,10 +32,6 @@ Codon cannot find Sequre's plugin. Check that:
 `cannot find plugin 'seq'` means a program asks for the seq plugin, which Sequre no longer bundles: it does not
 load on Codon 0.20.
 
-### A Codon library function misbehaves
-
-Sequre makes `+` and `* int` on lists element-wise, for every list in the program, Codon's own library modules included. Library code that builds a list with `[x] * n`, or joins two with `+`, then misbehaves when the program imports Sequre: `np.interp` raises `IndexError` when it has three or more sample points and at least as many query points, and `os.path.relpath` returns a wrong path. In your own code, build such lists with a comprehension (`[x for _ in range(n)]`) or use arrays (`np.zeros(n)`), and avoid those library functions in Sequre programs.
-
 ### The program is slow
 
 Sequre compiles in debug mode by default, which is much slower. Build with `-release`; see

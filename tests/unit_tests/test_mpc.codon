@@ -516,6 +516,12 @@ def test_mpc_core[TP](mpc: MPCEnv[TP], modulus: TP):
     if mpc.pid != 0:
         assert_eq('Multiply bulk', revealed_p_mat, matrix.mul_mod(matrix, modulus))
     
+    # the whole bulk result, a list of matrices, opened at once (reveal's add_mod reads its shape as two numbers)
+    p_bulk_two = mpc.arithmetic.multiply_bulk([shared_matrix, shared_matrix], [shared_matrix, shared_matrix], modulus)
+    revealed_bulk_two = mpc.comms.reveal(p_bulk_two, modulus)
+    if mpc.pid != 0:
+        assert_eq('Multiply bulk, the whole list opened', revealed_bulk_two, [matrix.mul_mod(matrix, modulus) for _ in range(2)])
+
     p_mat_bulk = mpc.arithmetic.multiply_mat_bulk([shared_matrix], [shared_matrix], modulus)
     revealed_p_mat = mpc.comms.reveal(p_mat_bulk[0], modulus)
     if mpc.pid != 0:
@@ -690,7 +696,7 @@ def test_mpc_core[TP](mpc: MPCEnv[TP], modulus: TP):
     carries = mpc.boolean.carries(shared_a_bits, shared_b_bits, False, modulus)
     revealed_carry_results = mpc.comms.reveal(carries, modulus)
     if mpc.pid != 0:
-        assert_eq('Carries', revealed_carry_results, [a_bits] * [b_bits])
+        assert_eq('Carries', revealed_carry_results, [[bit_a * bit_b for bit_a, bit_b in zip(a_bits, b_bits)]])
     
     bit_add = mpc.boolean.bit_add(shared_a_bits, shared_b_bits, False, modulus)
     revealed_bit_add_results = mpc.comms.reveal(bit_add, modulus)
@@ -793,9 +799,9 @@ def test_mpc_core[TP](mpc: MPCEnv[TP], modulus: TP):
             revealed_nee = mpc.comms.reveal(nee, modulus)
             revealed_nee_sqrt = mpc.comms.reveal(nee_sqrt, modulus)
             assert_eq('Normalizer Even Exponent 1', revealed_nee, revealed_nee_sqrt.mul_mod(revealed_nee_sqrt, modulus))
-            assert_eq(f'Normalizer Even Exponent 2', revealed_nee.mul_mod(nee_input, modulus) < [TP(1) << MPC_NBIT_K for _ in range(len(nee_input))], True)
+            assert_eq(f'Normalizer Even Exponent 2', all(nee_v < (TP(1) << MPC_NBIT_K) for nee_v in revealed_nee.mul_mod(nee_input, modulus)), True)
             # TODO: #188 revealed_nee * nee_input should be greater or equal than 2 ** (MPC_NBIT_K - 2) and not 2 ** (MPC_NBIT_K - 3) like in the test case
-            assert_eq(f'Normalizer Even Exponent 3 {revealed_nee}, {nee_input}, {revealed_nee.mul_mod(nee_input, modulus)}', revealed_nee.mul_mod(nee_input, modulus) >= [TP(1) << (MPC_NBIT_K - 3) for _ in range(len(nee_input))], True)
+            assert_eq(f'Normalizer Even Exponent 3 {revealed_nee}, {nee_input}, {revealed_nee.mul_mod(nee_input, modulus)}', all(nee_v >= (TP(1) << (MPC_NBIT_K - 3)) for nee_v in revealed_nee.mul_mod(nee_input, modulus)), True)
 
     vec = [TP(4), TP(5), TP(6)]
     coefs = [TP(3), TP(2)]
@@ -819,6 +825,10 @@ def test_mpc_core[TP](mpc: MPCEnv[TP], modulus: TP):
 def _words(pid: int) -> List[str]:
     # One string of each kind (ASCII, Latin-1, UCS-2, UCS-4), and the empty string
     return [f'cp{pid}', f'caf\u00e9 {pid}', f'\u65e5\u672c {pid}', f'\U0001F600 {pid}', '']
+
+
+def _word_set(pid: int) -> Set[str]:
+    return {f'cp{pid}', 'caf\u00e9', f'a string longer than the struct of a str, at CP{pid}', ''}
 
 
 def test_pickle_comms(mpc):
@@ -847,7 +857,87 @@ def test_pickle_comms(mpc):
     assert_eq(f'CP{mpc.pid}:\tComms: a 3-dim ndarray from every party',
               [a.tolist() for a in mpc.comms.collect(cube * float(mpc.pid), True)],
               [(cube * float(q)).tolist() for q in range(n)])
+    # A set of strings, one longer than the string struct (M-NET-07: a Set advanced by sizeof(K) per element)
+    assert_eq(f'CP{mpc.pid}:\tComms: a Set[str] from every party',
+              mpc.comms.collect(_word_set(mpc.pid), True), [_word_set(q) for q in range(n)])
     print(f'CP{mpc.pid}:\tPickled values between the parties passed.\n')
+
+
+def _dealer_sends_seven(mpc, label: str):
+    # A known value from CP0 to CP1, then a barrier: CP1 reads it intact only if no earlier message of CP0's is left on
+    # the channel, and the barrier fails if one is left anywhere else
+    if mpc.pid == 0:
+        mpc.comms.send(7, 1)
+    elif mpc.pid == 1:
+        assert_eq(f'CP{mpc.pid}:\tComms: {label}: the next message from CP0 is the one it sent', mpc.comms.receive(0, T=int), 7)
+    mpc.comms.sync_parties()
+
+
+def _mark(flags: List[bool]):
+    flags[0] = True
+
+
+def test_dealer_comms[TP](mpc: MPCEnv[TP], modulus: TP):
+    """The comms calls that leave the dealer out do nothing at CP0 and leave no message on any channel, as sync_parties
+    without the dealer (M-NET-04, L-017). Each case ends with a value CP0 sends to CP1, and a barrier."""
+    alg_struct = "ring" if modulus.popcnt() == 1 else "field"
+    n = mpc.comms.number_of_parties
+    print(f'CP{mpc.pid}:\tTesting the dealer in the comms calls on {alg_struct} ... \n')
+
+    ran = [False]
+    mpc.comms.sequential(_mark, True, ran)
+    assert_eq(f'CP{mpc.pid}:\tComms: sequential without the dealer runs at the compute parties only', ran[0], mpc.pid != 0)
+    _dealer_sends_seven(mpc, 'sequential without the dealer')
+    ran = [False]
+    mpc.comms.sequential(_mark, False, ran)
+    assert_eq(f'CP{mpc.pid}:\tComms: sequential with the dealer runs at every party', ran[0], True)
+    _dealer_sends_seven(mpc, 'sequential with the dealer')
+
+    value = [TP(11), TP(12).neg_mod(modulus), TP(0)]
+    shares = mpc.comms.share_from_trusted_dealer(value, modulus)
+    for target in range(1, n):
+        opened = mpc.comms.reveal_at(shares, target, modulus)
+        if mpc.pid == target:
+            assert_eq(f'CP{mpc.pid}:\tComms: reveal_at CP{target} opens the value there on {alg_struct}', opened, value)
+        else:
+            assert_eq(f'CP{mpc.pid}:\tComms: reveal_at CP{target} leaves the input elsewhere on {alg_struct}', opened, shares)
+        _dealer_sends_seven(mpc, f'reveal_at CP{target}')
+    for target in [0, n, -1]:
+        refused = False
+        try:
+            mpc.comms.reveal_at(shares, target, modulus)
+        except ValueError:
+            refused = True
+        assert_eq(f'CP{mpc.pid}:\tComms: reveal_at to party {target} is refused at every party', refused, True)
+        _dealer_sends_seven(mpc, f'reveal_at to party {target} refused')
+
+    got = mpc.comms.broadcast_from([1, 2, 3] if mpc.pid == 0 else [mpc.pid], 0)
+    assert_eq(f'CP{mpc.pid}:\tComms: broadcast_from the dealer reaches every party', got, [1, 2, 3])
+    _dealer_sends_seven(mpc, 'broadcast_from the dealer')
+    got = mpc.comms.broadcast_from([1, 2, 3] if mpc.pid == 1 else [mpc.pid], 1)
+    assert_eq(f'CP{mpc.pid}:\tComms: broadcast_from CP1 reaches the compute parties, not the dealer', got,
+              [1, 2, 3] if mpc.pid else List[int]())
+    _dealer_sends_seven(mpc, 'broadcast_from CP1')
+    for source in [n, -1]:
+        refused = False
+        try:
+            mpc.comms.broadcast_from([1], source)
+        except ValueError:
+            refused = True
+        assert_eq(f'CP{mpc.pid}:\tComms: broadcast_from party {source} is refused at every party', refused, True)
+        _dealer_sends_seven(mpc, f'broadcast_from party {source} refused')
+
+    # reveal_no_mod sums the compute parties' values element by element, at every level (a list's + concatenates)
+    k = TP(n - 1)
+    vec = mpc.comms.reveal_no_mod([TP(1), TP(2)] if mpc.pid else [TP(0), TP(0)])
+    mat = mpc.comms.reveal_no_mod([[TP(1), TP(2)], [TP(3), TP(4)]] if mpc.pid else [[TP(0), TP(0)], [TP(0), TP(0)]])
+    one = mpc.comms.reveal_no_mod(TP(5) if mpc.pid else TP(0))
+    if mpc.pid:
+        assert_eq(f'CP{mpc.pid}:\tComms: reveal_no_mod of a vector on {alg_struct}', vec, [k, k * TP(2)])
+        assert_eq(f'CP{mpc.pid}:\tComms: reveal_no_mod of a matrix on {alg_struct}', mat, [[k, k * TP(2)], [k * TP(3), k * TP(4)]])
+        assert_eq(f'CP{mpc.pid}:\tComms: reveal_no_mod of a scalar on {alg_struct}', one, k * TP(5))
+    _dealer_sends_seven(mpc, 'reveal_no_mod')
+    print(f'CP{mpc.pid}:\tThe dealer in the comms calls passed on {alg_struct}.\n')
 
 
 def test_powers_cached[TP](mpc: MPCEnv[TP], modulus: TP):
@@ -876,6 +966,7 @@ def test_mpc(mpc, modulus):
     with mpc.default_modulus(modulus):
         test_mpc_core(mpc, modulus)
         test_powers_cached(mpc, modulus)
+        test_dealer_comms(mpc, modulus)
     test_field_only_guards(mpc)
     test_settings_digest(mpc)
     test_modulus_flags(mpc)

@@ -247,7 +247,7 @@ printf 'from sequre import sequre\nprint("loaded")\n' > "$D/load.codon"
   > launcher.txt 2>&1 < /dev/null)
 launcher_rc=$?
 (cd "$D" && run_timeout "$TIMEOUT" env CODON_DEBUG=t "$PREFIX/bin/codon" build -llvm -numerics=c \
-  --disable-opt=core-pythonic-list-addition-opt --plugin=sequre load.codon -o bare.ll > bare.txt 2>&1 < /dev/null)
+  --plugin=sequre load.codon -o bare.ll > bare.txt 2>&1 < /dev/null)
 bare_rc=$?
 counts=
 for log in launcher bare; do
