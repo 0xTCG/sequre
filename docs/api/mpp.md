@@ -33,7 +33,7 @@ The compute parties' partitions may differ in size, and a party may hold no rows
 - Products of two secret MPPs (`A.T @ B`, `A @ B.T`) encrypt the partitions in the clear of a mixed factor for the product, by public-key encryption; their results are encrypted.
 - A product refreshes its encrypted operands, and each refresh is a council among the compute parties, so operations that may refresh (multiplications, powers, products) first agree on how every party holds its partition, in one round among the compute parties; a party that holds no encryption then runs the others' HE steps on placeholders.
 - Element-wise sums and differences (`+`, `-`) of partitions of equal size need no round.
-- A diagonal-encoded partition (from encrypting under the diagonal encoding, `ENC_DIAG`) is stored by its diagonals, not by rows, so an operation that would pad it to the most rows or cut it back at unequal ratios raises `NotImplementedError` at every compute party instead.
+- A diagonal-encoded partition is stored by its diagonals, not by rows, so an operation that would pad it to the most rows or cut it back at unequal ratios raises `NotImplementedError` at every compute party instead.
 
 ## One-dimensional MPPs and sums
 

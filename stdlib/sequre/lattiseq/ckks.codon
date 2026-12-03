@@ -357,6 +357,8 @@ class Ciphertext(rlwe.Ciphertext):
         self.scale = scale
     
     def set(self, other):
+        # A move: self takes other's polynomials, not copies of them (a plaintext's polynomial becomes self's first
+        # component), so other must not be used afterwards. The evaluator passes new ciphertexts only (_mm_set_copy).
         if isinstance(other, Plaintext):
             other_cipher = other.ciphertext()
         elif isinstance(other, Ciphertext):
@@ -386,31 +388,31 @@ class Ciphertext(rlwe.Ciphertext):
         return self.level() <= min_level
     
     def to_nil_ideal(self):
-        self.value.clear()
+        # A new empty list: the old one may be another ciphertext's too (M-MHE-18)
+        self.value = list[ring.Poly]()
         self.scale = 0.0
         self._nil_ideal = True
-
-
-NIL_IDEAL_PLAINTEXT = Plaintext(_nil_ideal=True)
-NIL_IDEAL_CIPHERTEXT = Ciphertext(_nil_ideal=True)
 
 
 # Extending Plaintext to add Ciphertext related methods.
 @extend
 class Plaintext:
     def ciphertext(self) -> Ciphertext:
+        # A view for reading: the ciphertext holds this plaintext's polynomial
         return Ciphertext(scale=self.scale, value=[self.value], _nil_ideal=self._nil_ideal)
     
     @staticmethod
     def nil_ideal() -> Plaintext:
-        return NIL_IDEAL_PLAINTEXT
+        # A new placeholder at each call: an operation that writes into one never reaches another (M-MHE-18)
+        return Plaintext(_nil_ideal=True)
 
 
 @extend
 class Ciphertext:
     @staticmethod
     def nil_ideal() -> Ciphertext:
-        return NIL_IDEAL_CIPHERTEXT
+        # A new placeholder at each call: an operation that writes into one never reaches another (M-MHE-18)
+        return Ciphertext(_nil_ideal=True)
 
 
 # new_ciphertext creates a new Ciphertext parameterized by degree, level and scale.
@@ -1540,12 +1542,28 @@ class Evaluator(EvaluatorBase, EvaluatorBuffers, rlwe.Evaluator):
 
         ct_out.scale = ct_0.scale * scale
 
+    # _mm_set_copy makes ct_out a copy of op (a ciphertext or a plaintext, possibly nil-ideal), with polynomials of its
+    # own: an addition into or with a placeholder never leaves two ciphertexts sharing polynomials (M-MHE-18). Nothing to
+    # do when ct_out is op.
+    def _mm_set_copy(self, ct_out: Ciphertext, op):
+        if isinstance(op, Ciphertext):
+            if ct_out is op:
+                return
+            ct_out.set(op.copy())  # a move: the copy is new
+        elif isinstance(op, Plaintext):
+            if op._nil_ideal:
+                ct_out.to_nil_ideal()
+            else:
+                ct_out.set(op.copy())  # a move: the copy is new (set wraps its polynomial)
+        else:
+            compile_error("CKKS.Evaluator._mm_set_copy: invalid operand type")
+
     def _mm_evaluate_in_place(self, c_0, c_1, ct_out, evaluate_callable):
         if c_0._nil_ideal:
-            ct_out.set(c_1)
+            self._mm_set_copy(ct_out, c_1)
             return
         if c_1._nil_ideal:
-            ct_out.set(c_0)
+            self._mm_set_copy(ct_out, c_0)
             return
 
         assert not ct_out._nil_ideal, "CKKS.Ciphertext: output cipher cannot be nil-ideal"
@@ -1762,7 +1780,7 @@ class Evaluator(EvaluatorBase, EvaluatorBuffers, rlwe.Evaluator):
 
     # neg_new negates ct_0 and returns the result in a newly created element.
     def neg_new(self, ct_0: Ciphertext) -> Ciphertext:
-        if ct_0._nil_ideal: return ct_0
+        if ct_0._nil_ideal: return Ciphertext.nil_ideal()
         
         ct_out = new_ciphertext(self.ckks_params, ct_0.degree(), ct_0.level(), ct_0.scale)
         self.neg(ct_0, ct_out)
@@ -1805,8 +1823,7 @@ class Evaluator(EvaluatorBase, EvaluatorBuffers, rlwe.Evaluator):
 
     def add_const_new(self, ct_in: Ciphertext, constant) -> Ciphertext:
         if ct_in._nil_ideal and constant == type(constant)(0):
-            # A new nil-ideal ciphertext: the shared NIL_IDEAL_CIPHERTEXT must not reach a caller that may write into it
-            return Ciphertext(value=list[ring.Poly](), scale=0.0, _nil_ideal=True)
+            return Ciphertext.nil_ideal()
         ct_out = new_ciphertext(self.ckks_params, ct_in.degree(), ct_in.level(), ct_in.scale)
         self.add_const(ct_in, constant, ct_out)
         return ct_out
@@ -1823,10 +1840,10 @@ class Evaluator(EvaluatorBase, EvaluatorBuffers, rlwe.Evaluator):
     # residual of the ratio's distance to the nearest integer, or to 1 below 2).
     def add(self, ct_in: Ciphertext, op_1, ct_out: Ciphertext):
         if ct_in._nil_ideal:
-            ct_out.set(op_1)
+            self._mm_set_copy(ct_out, op_1)
             return
         if op_1._nil_ideal:
-            ct_out.set(ct_in)
+            self._mm_set_copy(ct_out, ct_in)
             return
         
         assert not ct_out._nil_ideal, "CKKS.Ciphertext: output cipher cannot be nil-ideal"
@@ -1837,9 +1854,9 @@ class Evaluator(EvaluatorBase, EvaluatorBuffers, rlwe.Evaluator):
     # add_new adds op_1 to ct_in and returns the result in a newly created element.
     def add_new(self, ct_in: Ciphertext, op_1) -> Ciphertext:
         if ct_in._nil_ideal:
-            return op_1.ciphertext()
+            return op_1.ciphertext().copy()
         if op_1._nil_ideal:
-            return ct_in
+            return ct_in.copy()
 
         ct_out = self.new_ciphertext_binary(ct_in, op_1)
         self.add(ct_in, op_1, ct_out)
@@ -1848,10 +1865,10 @@ class Evaluator(EvaluatorBase, EvaluatorBuffers, rlwe.Evaluator):
     # sub subtracts op_1 from ct_in and returns the result in ct_out; the scales are matched as in add.
     def sub(self, ct_in: Ciphertext, op_1, ct_out: Ciphertext):
         if ct_in._nil_ideal:
-            ct_out.set(self.neg_new(op_1.ciphertext()))
+            ct_out.set(self.neg_new(op_1.ciphertext()))  # a move: neg_new's result is new
             return
         if op_1._nil_ideal:
-            ct_out.set(ct_in)
+            self._mm_set_copy(ct_out, ct_in)
             return
         
         assert not ct_out._nil_ideal, "CKKS.Ciphertext: output cipher cannot be nil-ideal"
@@ -1869,7 +1886,7 @@ class Evaluator(EvaluatorBase, EvaluatorBuffers, rlwe.Evaluator):
         if ct_in._nil_ideal:
             return self.neg_new(op_1.ciphertext())
         if op_1._nil_ideal:
-            return ct_in
+            return ct_in.copy()
 
         ct_out = self.new_ciphertext_binary(ct_in, op_1)
         self.sub(ct_in, op_1, ct_out)
@@ -2054,7 +2071,7 @@ class Evaluator(EvaluatorBase, EvaluatorBuffers, rlwe.Evaluator):
     # If the provided element is a Ciphertext, a key-switching operation is necessary and a rotation key for the specific rotation needs to be provided.
     def rotate_new(self, ct_0: Ciphertext, k: int) -> Ciphertext:
         if ct_0._nil_ideal:
-            return ct_0
+            return Ciphertext.nil_ideal()
 
         ct_out = new_ciphertext(self.ckks_params, ct_0.degree(), ct_0.level(), ct_0.scale)
         self.rotate(ct_0, k, ct_out)
@@ -2136,7 +2153,7 @@ class Evaluator(EvaluatorBase, EvaluatorBuffers, rlwe.Evaluator):
     # No rescaling is applied during this procedure.
     def drop_level_new(self, ct_0: Ciphertext, levels: int) -> Ciphertext:
         if ct_0._nil_ideal:
-            return ct_0
+            return Ciphertext.nil_ideal()
         ct_out = ct_0.copy()
         self.drop_level(ct_out, levels)
         return ct_out

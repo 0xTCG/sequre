@@ -18,7 +18,7 @@ from sequre.types.sharetensor import Sharetensor
 from sequre.types.utils import EmptyWith
 from sequre.utils.io import read_ndarray
 from sequre.constants import \
-    ENC_ROW, ENC_DIAG, MHE_MUL_TO_ADD_THRESHOLD, \
+    ENC_ROW, ENC_COL, ENC_DIAG, MHE_MUL_TO_ADD_THRESHOLD, \
     MHE_MPC_SWITCH_COST_ESTIMATE, HE_ENC_COST_ESTIMATE
 from sequre.utils.utils import one_hot_vector
 
@@ -61,6 +61,19 @@ STEP_LEFT_PT = 2     # the same for a semi-encrypted partition's left block
 STEP_LEFT_CT = 3
 STEP_RIGHT_PT = 4    # and for its right block
 STEP_RIGHT_CT = 5
+
+# Layout conversions counted in element-wise operations of two encrypted partitions (MPP._conversion_plan): each is
+# slot * 4 + layout, the slot one of the operands' encryptions and the layout the one it is converted into
+CONV_SELF_UNIFIED = 0
+CONV_SELF_LEFT = 1
+CONV_SELF_RIGHT = 2
+CONV_OTHER_UNIFIED = 3
+CONV_OTHER_LEFT = 4
+CONV_OTHER_RIGHT = 5
+LAYOUT_ROW = 0       # row-wise
+LAYOUT_COL = 1       # column-wise (the transpose stored row-wise, flagged transposed)
+LAYOUT_DIAG = 2      # diagonal storage
+LAYOUT_DIAG_T = 3    # the transpose in diagonal storage, flagged transposed
 
 
 def _describe_encryption(d: List[int], field: int, enc: Ciphertensor[Ciphertext]):
@@ -115,6 +128,28 @@ def _encrypted_layout(descriptors: List[List[int]]) -> Tuple[bool, bool, bool]:
     if not layouts:
         return False, False, True
     return layouts[0][0], layouts[0][1], all(l == layouts[0] for l in layouts)
+
+
+def _any_diagonal_descriptor(descriptors: List[List[int]]) -> bool:
+    # Whether some partition holds a diagonal-encoded encryption (unified, or a semi-encrypted one's block)
+    for d in descriptors:
+        if d[D_UNIFIED + 3] or d[D_LEFT + 3] or d[D_RIGHT + 3]:
+            return True
+    return False
+
+
+# Empty lists that an element-wise operation without a counted switch reads (MPP._do_elem_wise_op), shared so that a sum
+# in the clear allocates nothing for them (mp.mpu.add_local). Never written: a plan or a conversion is a new list.
+_NO_PLANS = List[List[int]]()
+_NO_CONVERSIONS = List[Ciphertensor[Ciphertext]]()
+
+
+def _converted_or(converted: List[Ciphertensor[Ciphertext]], slot: int, held: Ciphertensor[Ciphertext]) -> Ciphertensor[Ciphertext]:
+    # An operand's encryption as the counted switch converted it (slot CONV_* of MPP._counted_conversions' list), else as
+    # held; converted is empty where nothing was switched (an element-wise operation allocates no slots then)
+    if converted and converted[slot]:
+        return converted[slot]
+    return held
 
 
 def _full_width(d: List[int]) -> int:
@@ -182,9 +217,8 @@ def _cut_rows_through_mpc(mpc, product: Ciphertensor[Ciphertext], ratios: List[i
             shares = products[q].to_sharetensor(mpc, mpc.default_mpc_modulus, source_pid=-1, S=Tuple[int, int], dtype=float)
             pieces.append(shares[:ratios[q]])
     stensor = pieces.unfence()
-    # In the layout chosen, whatever the ambient encoding (to_mpp encrypts in it, then transposes for column-wise)
-    with mpc.default_encoding(ENC_ROW):
-        rows = stensor.to_mpp(mpc, ratios.copy(), _tall(columns, ratios), dtype=float)
+    # In the layout chosen, whatever the ambient encoding (to_mpp encrypts row-wise, of the transpose for column-wise)
+    rows = stensor.to_mpp(mpc, ratios.copy(), _tall(columns, ratios), dtype=float)
     return rows._encryption_unified
 
 
@@ -1472,7 +1506,7 @@ class MPP[S, dtype]:
             return arr.T if self._transposed and not arr.is_empty() else arr  # (an empty array cannot be transposed)
 
         if static.len(S) == 1:
-            arr = arr_mat[0]
+            arr = arr_mat.flatten()  # all of it in order, a row or an [n, 1] block (M-MHE-16)
         else:
             arr = arr_mat
         return arr.T if self._transposed else arr
@@ -2000,8 +2034,40 @@ class MPP[S, dtype]:
             self._local_data = self._local_data.T.concat(other._local_data.T).T
             return self
 
-        assert self.has_unified_encryption() and other.is_local(), "Not implemented yet: MPP extend for arbitrary operands"
-        self._encryption_unified.iconcat(mpc, Ciphertensor[Ciphertext].enc(mpc, other._local_data.T).T, axis=1)
+        # Each compute party appends other's values to each stored row of its encryption, which masks where the rows
+        # cross a ciphertext (Ciphertensor._concat_rows), and the parties hold different numbers of rows, none included.
+        # So, as an MP getitem does (H-34), every compute party plans what it masks, holds one council, which refreshes
+        # that and raises any party's refusal at every compute party alike, and then concatenates with its refreshes off
+        # (M-MHE-25: a council per stored row left the parties out of step at unequal ratios).
+        masked = List[Ciphertext]()
+        status = IDX_OK
+        message = ""
+        value = Ciphertensor[Ciphertext]()
+        holds = not (self.is_empty() and other.is_empty())
+        try:
+            if holds:
+                assert self.has_unified_encryption() and other.is_local(), "Not implemented yet: MPP extend for arbitrary operands"
+                # other's partition in the storage of this one's encryption (which holds the partition: row-wise, or
+                # column-wise flagged transposed, as MPP.encrypt leaves it), so that their stored rows concatenate or
+                # their row lists join. Left to Ciphertensor.enc, the layout followed the partition's shape.
+                if self._encryption_unified._transposed:
+                    value = Ciphertensor[Ciphertext].enc(mpc, other._local_data.T, encoding=ENC_ROW)
+                    value._transposed = True
+                else:
+                    value = Ciphertensor[Ciphertext].enc(mpc, other._local_data, encoding=ENC_ROW)
+                # iconcat's refusals before the plan, so that one party's (other partitioned by other ratios) goes into
+                # the council's status (review c31-r2-3)
+                self._encryption_unified._check_concat(value, 1)
+                own_masked, value_masked = self._encryption_unified._concat_masked(mpc, value, 1)
+                masked.extend(own_masked)
+                masked.extend(value_masked)
+        except NotImplementedError as e:
+            status, message = IDX_NOT_IMPLEMENTED, e.message
+        except AssertionError as e:
+            status, message = IDX_VALUE_ERROR, e.message
+        _indexing_council(mpc, masked, status, message)
+        if holds:
+            self._encryption_unified.iconcat(mpc, value, axis=1, refresh=False)
 
         return self
     
@@ -2098,10 +2164,8 @@ class MPP[S, dtype]:
             return self
         stensor = self._to_sharetensor(self._partition_descriptors())
         lazy_stensor = stensor.T if self._transposed else stensor
-        # Row-wise, or column-wise for transposed, whatever the ambient encoding (to_mpp encrypts in it: diagonal-wise
-        # under ENC_DIAG, review c21-cr2-3)
-        with mpc.default_encoding(ENC_ROW):
-            new_mpp = lazy_stensor.to_mpp(mpc, self._ratios.copy(), transposed, dtype=dtype)
+        # Row-wise, or column-wise for transposed, whatever the ambient encoding (to_mpp pins it)
+        new_mpp = lazy_stensor.to_mpp(mpc, self._ratios.copy(), transposed, dtype=dtype)
         new_mpp._transposed = self._transposed
         return new_mpp
 
@@ -2383,7 +2447,10 @@ class MPP[S, dtype]:
                 allow_mpc_switch = mpc.default_allow_mpc_switch
                 mpc.default_allow_mpc_switch = False
                 if first.is_local() and other.is_local():
-                    enc = Ciphertensor[Ciphertext].enc(mpc, first._local_data.T @ other._local_data)
+                    # Row-wise for a wide or square product, column-wise for a tall one (below), whatever the ambient
+                    # encoding: the same layout at every compute party, which the split below reads
+                    product = first._local_data.T @ other._local_data
+                    enc = Ciphertensor[Ciphertext].enc(mpc, product, encoding=(ENC_ROW if product.shape[0] <= product.shape[1] else ENC_COL))
                 elif first.is_local():
                     enc = first._local_data.T @ other._encryption_unified
                 elif other.is_local():
@@ -2452,6 +2519,10 @@ class MPP[S, dtype]:
         may_be_diagonal = False
         cut = False
         first_descriptors, other_descriptors = _agree_on_partitions(first, other)
+        if _any_diagonal_descriptor(other_descriptors):
+            # Raised alike at every compute party (the descriptors are agreed; CP0 has returned): B's partitions are
+            # extended into one encryption, and Ciphertensor.extend does not stack diagonal storages (M-MHE-24), as in join
+            raise NotImplementedError("MPP: A @ B.T with B's partitions diagonal-encoded is not implemented yet (Ciphertensor.extend does not stack diagonal storages)")
         with first.partition_aligner(ALIGN_ENCRYPT, first_descriptors) as aligner:
             first_clear = MPP._descriptors_in_the_clear(aligner.descriptors)
             other_clear = MPP._descriptors_in_the_clear(other_descriptors)
@@ -2727,6 +2798,7 @@ class MPP[S, dtype]:
         # no round at equal ratios.
         descriptors = List[List[int]]()
         other_descriptors = List[List[int]]()
+        transpose_encryption = False
         if isinstance(_other, MPP):
             if transposition_mismatch:
                 # The operand goes whole, before anything is padded, through MPC into this one's orientation, and comes
@@ -2738,10 +2810,23 @@ class MPP[S, dtype]:
                 _other = other_stensor_t.to_mpp(mpc, _self._ratios, transpose_encryption=transpose_encryption, dtype=ac_type)
                 if MUL == 1:
                     other_descriptors = mpc.comms.collect(_partition_descriptor(_other))
-            elif MUL == 1:
+            elif MUL == 1 or not _self.cohort_is_aligned():
+                # A sum at unequal ratios: the two aligners below took a round each, and this one serves both
                 descriptors, other_descriptors = _agree_on_partitions(_self, _other)
         elif MUL == 1:
             descriptors = mpc.comms.collect(_partition_descriptor(_self))
+        
+        # A party whose two operands are encrypted in different layouts converts one of them through MPC inside the
+        # Ciphertensor operation (_check_other_operand_elem_wise), a round among the compute parties that only the
+        # parties that convert would enter. Where the descriptors are agreed, every compute party can tell what each of
+        # them converts (_conversion_plan); if that is not the same at every party, every compute party converts its
+        # part first, in one counted switch that they all join (_converted_counted), and the Ciphertensor operations
+        # then meet operands in the same layout (M-MHE-21). A sum at equal ratios agrees on nothing: no round on its
+        # path, and its operands must be in the same layouts wherever some party would convert (logged).
+        plans = _NO_PLANS
+        if isinstance(_other, MPP):
+            if static.len(S) == 2 and descriptors:
+                plans = MPP._conversion_plans(descriptors, other_descriptors, transposition_mismatch, transpose_encryption, not _self.cohort_is_aligned())
         
         # Unequal partitions are padded (MPPAligner, with the descriptors already agreed, else one round): an empty
         # partition takes the cohort's representations and runs the same code path as the others, which matters beyond
@@ -2756,8 +2841,16 @@ class MPP[S, dtype]:
         _encryption_unified = Ciphertensor[Ciphertext]()
         
         with _self.partition_aligner(ALIGN_ROWS, descriptors) as aligner, (_other.partition_aligner(ALIGN_ROWS, other_descriptors) if isinstance(_other, MPP) else EmptyWith()):
+            if _self.is_empty() and plans:
+                MPP._converted_counted(mpc, List[Ciphertensor[Ciphertext]](), plans)
             if not _self.is_empty():
                 other_broadcast = _other.local_broadcast(_self.shape)
+                # The operands' encryptions as converted for the counted switch (empty where not converted; none
+                # allocated without a plan: a sum in the clear stays as cheap as before, mp.mpu.add_local)
+                conv = _NO_CONVERSIONS
+                if isinstance(other_broadcast, MPP):
+                    if plans:
+                        conv = MPP._counted_conversions(mpc, plans, _self, other_broadcast)
 
                 if isinstance(other_broadcast, ndarray):
                     _local_data, _encryption_left, _encryption_right, _encryption_unified = _self._do_elem_wise_op_public(other_broadcast, elem_wise_op)
@@ -2768,12 +2861,12 @@ class MPP[S, dtype]:
                         assert _self.shape == other_broadcast.shape, f"MPP: Shapes mismatch in elem-wise operation. {_self.shape} != {other_broadcast.shape}"
 
                     if transposition_mismatch:
-                        other_encryption_unified = other_broadcast._encryption_unified
+                        other_encryption_unified = _converted_or(conv, CONV_OTHER_UNIFIED, other_broadcast._encryption_unified)
                         if _self.is_local():
                             _encryption_unified = elem_wise_op(mpc, _self._local_data, other_encryption_unified)
                         else:
                             _self.unify_encryption()
-                            _encryption_unified = elem_wise_op(mpc, _self._encryption_unified, other_encryption_unified)
+                            _encryption_unified = elem_wise_op(mpc, _converted_or(conv, CONV_SELF_UNIFIED, _self._encryption_unified), other_encryption_unified)
                     elif _self.is_local() and other_broadcast.is_local():
                         _local_data = elem_wise_op(mpc, _self._local_data, other_broadcast._local_data)
                     elif other_broadcast.is_local():
@@ -2783,20 +2876,20 @@ class MPP[S, dtype]:
                     elif _self.has_unified_encryption() and not other_broadcast.has_unified_encryption():
                         assert other_broadcast.is_semi_encrypted(), "MPP: Operand expected to be semi-encrypted"
                         other_broadcast.unify_encryption()
-                        _encryption_unified = elem_wise_op(mpc, _self._encryption_unified, other_broadcast._encryption_unified)
+                        _encryption_unified = elem_wise_op(mpc, _converted_or(conv, CONV_SELF_UNIFIED, _self._encryption_unified), _converted_or(conv, CONV_OTHER_UNIFIED, other_broadcast._encryption_unified))
                     elif not _self.has_unified_encryption() and other_broadcast.has_unified_encryption():
                         assert _self.is_semi_encrypted(), "MPP: Operand expected to be semi-encrypted"
                         _self.unify_encryption()
-                        _encryption_unified = elem_wise_op(mpc, _self._encryption_unified, other_broadcast._encryption_unified)
+                        _encryption_unified = elem_wise_op(mpc, _converted_or(conv, CONV_SELF_UNIFIED, _self._encryption_unified), _converted_or(conv, CONV_OTHER_UNIFIED, other_broadcast._encryption_unified))
                     else:
                         if _self.has_local_data() and other_broadcast.has_local_data():
                             _local_data = elem_wise_op(mpc, _self._local_data, other_broadcast._local_data)
                         if _self._encryption_left and other_broadcast._encryption_left:
-                            _encryption_left = elem_wise_op(mpc, _self._encryption_left, other_broadcast._encryption_left)
+                            _encryption_left = elem_wise_op(mpc, _converted_or(conv, CONV_SELF_LEFT, _self._encryption_left), _converted_or(conv, CONV_OTHER_LEFT, other_broadcast._encryption_left))
                         if _self._encryption_right and other_broadcast._encryption_right:
-                            _encryption_right = elem_wise_op(mpc, _self._encryption_right, other_broadcast._encryption_right)
+                            _encryption_right = elem_wise_op(mpc, _converted_or(conv, CONV_SELF_RIGHT, _self._encryption_right), _converted_or(conv, CONV_OTHER_RIGHT, other_broadcast._encryption_right))
                         if _self.has_unified_encryption() and other_broadcast.has_unified_encryption():
-                            _encryption_unified = elem_wise_op(mpc, _self._encryption_unified, other_broadcast._encryption_unified)
+                            _encryption_unified = elem_wise_op(mpc, _converted_or(conv, CONV_SELF_UNIFIED, _self._encryption_unified), _converted_or(conv, CONV_OTHER_UNIFIED, other_broadcast._encryption_unified))
                 else:
                     compile_error("Invalid operand type for MPP elem-wise operation")
         
@@ -2910,6 +3003,137 @@ class MPP[S, dtype]:
         # one block of the cohort's kind (_padded_kind), and runs the operation as a partition of that kind
         padded = _padded_kind(descriptors)
         return [padded if d[D_KIND] == MPP_EMPTY else d for d in descriptors]
+
+    @staticmethod
+    def _conversion_plans(descriptors: List[List[int]], other_descriptors: List[List[int]], mismatch: bool, mismatch_transposed: bool, padded: bool) -> List[List[int]]:
+        # What each compute party converts in an element-wise operation of two 2-dim MPPs (_conversion_plan), from the
+        # agreed descriptors as the aligner pads them; none if that is the same at every party: then the parties that
+        # convert are all of them, and the Ciphertensor operations' own conversions keep them in step
+        selfs = MPP._as_padded(descriptors) if padded else descriptors
+        others = (MPP._as_padded(other_descriptors) if padded else other_descriptors) if other_descriptors else List[List[int]]()
+        empty = [0 for _ in range(D_SIZE)]
+        plans = List[List[int]]()
+        for q in range(len(selfs)):
+            plans.append(MPP._conversion_plan(selfs[q], others[q] if others else empty, mismatch, mismatch_transposed))
+        if all(plan == plans[0] for plan in plans):
+            return List[List[int]]()
+        return plans
+
+    @staticmethod
+    def _conversion_plan(ds: List[int], do: List[int], mismatch: bool, mismatch_transposed: bool) -> List[int]:
+        # The conversions a compute party's Ciphertensor operations would make (_check_other_operand_elem_wise), picked
+        # from its partitions' descriptors as _elem_wise_steps picks the products of two encryptions (CONV_* * 4 +
+        # LAYOUT_*, in a fixed order). With mismatch the other operand came back from MPC unified, column-wise if
+        # mismatch_transposed, else row-wise (_encrypted_layout).
+        plan = List[int]()
+        if ds[D_KIND] == MPP_EMPTY or ds[D_KIND] == MPP_CLEAR:
+            return plan
+        if mismatch:
+            MPP._plan_pair(plan, MPP._unified_layout(ds), (mismatch_transposed, False), CONV_SELF_UNIFIED, CONV_OTHER_UNIFIED)
+            return plan
+        if do[D_KIND] == MPP_EMPTY or do[D_KIND] == MPP_CLEAR:
+            return plan
+        if bool(ds[D_UNIFIED]) != bool(do[D_UNIFIED]):
+            MPP._plan_pair(plan, MPP._unified_layout(ds), MPP._unified_layout(do), CONV_SELF_UNIFIED, CONV_OTHER_UNIFIED)
+            return plan
+        if ds[D_LEFT] and do[D_LEFT]:
+            MPP._plan_pair(plan, (bool(ds[D_LEFT + 2]), bool(ds[D_LEFT + 3])), (bool(do[D_LEFT + 2]), bool(do[D_LEFT + 3])), CONV_SELF_LEFT, CONV_OTHER_LEFT)
+        if ds[D_RIGHT] and do[D_RIGHT]:
+            MPP._plan_pair(plan, (bool(ds[D_RIGHT + 2]), bool(ds[D_RIGHT + 3])), (bool(do[D_RIGHT + 2]), bool(do[D_RIGHT + 3])), CONV_SELF_RIGHT, CONV_OTHER_RIGHT)
+        if ds[D_UNIFIED] and do[D_UNIFIED]:
+            MPP._plan_pair(plan, MPP._unified_layout(ds), MPP._unified_layout(do), CONV_SELF_UNIFIED, CONV_OTHER_UNIFIED)
+        return plan
+
+    @staticmethod
+    def _unified_layout(d: List[int]) -> Tuple[bool, bool]:
+        # The layout (_transposed, _diagonal_contiguous) of a partition's unified encryption: its own, or the one
+        # unify_encryption gives a semi-encrypted partition (its blocks', the right one's if it has both)
+        if d[D_UNIFIED]:
+            return bool(d[D_UNIFIED + 2]), bool(d[D_UNIFIED + 3])
+        field = D_RIGHT if d[D_RIGHT] else D_LEFT
+        return bool(d[field + 2]), bool(d[field + 3])
+
+    @staticmethod
+    def _plan_pair(plan: List[int], first: Tuple[bool, bool], other: Tuple[bool, bool], first_slot: int, other_slot: int):
+        # The conversions of one pair of operands as _check_other_operand_elem_wise makes them, each straight into the
+        # layout the pair ends in: a diagonal-encoded operand beside a non-diagonal one goes to row-wise storage if it is
+        # the first (and the other with it, if column-wise) or to the first one's storage if it is the other; else the
+        # other goes to the first one's (the transpose of two diagonal storages included, which the operation does by
+        # rotations)
+        first_t, first_d = first
+        other_t, other_d = other
+        if first_d == other_d:
+            if first_t != other_t:
+                if first_d:
+                    plan.append(other_slot * 4 + (LAYOUT_DIAG_T if first_t else LAYOUT_DIAG))
+                else:
+                    plan.append(other_slot * 4 + (LAYOUT_COL if first_t else LAYOUT_ROW))
+        elif other_d:
+            plan.append(other_slot * 4 + (LAYOUT_COL if first_t else LAYOUT_ROW))
+        else:
+            plan.append(first_slot * 4 + LAYOUT_ROW)
+            if other_t:
+                plan.append(other_slot * 4 + LAYOUT_ROW)
+
+    @staticmethod
+    def _counted_conversions(mpc, plans: List[List[int]], first, other) -> List[Ciphertensor[Ciphertext]]:
+        # This party's part of the counted switch: the encryptions its plan names (a semi-encrypted partition's unified
+        # one built on a copy, which leaves the operand as the operation's branch expects it), converted, by slot
+        conv = [Ciphertensor[Ciphertext]() for _ in range(6)]
+        tensors = List[Ciphertensor[Ciphertext]]()
+        for code in plans[mpc.pid - 1]:
+            slot = code // 4
+            mpp = first if slot < CONV_OTHER_UNIFIED else other
+            part = slot % 3
+            if part == 0:
+                if mpp.has_unified_encryption():
+                    tensors.append(mpp._encryption_unified)
+                else:
+                    unified = mpp.copy()
+                    unified.unify_encryption()
+                    tensors.append(unified._encryption_unified)
+            elif part == 1:
+                tensors.append(mpp._encryption_left)
+            else:
+                tensors.append(mpp._encryption_right)
+        converted = MPP._converted_counted(mpc, tensors, plans)
+        for k in range(len(converted)):
+            conv[plans[mpc.pid - 1][k] // 4] = converted[k]
+        return conv
+
+    @staticmethod
+    def _converted_counted(mpc, tensors: List[Ciphertensor[Ciphertext]], plans: List[List[int]]) -> List[Ciphertensor[Ciphertext]]:
+        # Layout conversions through MPC that the compute parties need in different numbers, in one switch that every
+        # compute party joins: plans[q - 1] lists CPq's (known at every party from agreed descriptors), and tensors are
+        # this party's, in its plan's order. One collect among the compute parties, then every party's tensors switched
+        # in turn at every compute party, each into its plan's layout; each party keeps its own results (per-party
+        # tensors). Compute parties only: the switches do not need CP0.
+        collected = mpc.comms.collect(tensors)
+        out = List[Ciphertensor[Ciphertext]]()
+        for q in range(1, mpc.comms.number_of_parties):
+            for k in range(len(plans[q - 1])):
+                stensor = collected[q - 1][k].to_sharetensor(mpc, modulus=mpc.default_mpc_modulus, source_pid=-1, S=Tuple[int, int], dtype=float)
+                converted = MPP._switched_into(mpc, stensor, plans[q - 1][k] % 4)
+                if q == mpc.pid:
+                    out.append(converted)
+        return out
+
+    @staticmethod
+    def _switched_into(mpc, stensor, layout: int) -> Ciphertensor[Ciphertext]:
+        # A matrix's shares encrypted back in a layout (LAYOUT_*): row-wise, column-wise, or the diagonal storage of the
+        # matrix (or of its transpose, flagged transposed), cyclic_diag's rows as enc's ENC_DIAG stores them. The shares'
+        # diagonal_contig keeps a tall matrix's shape, which is not its diagonal storage (L-082; review c31-r1-3). The
+        # diagonal layouts come from an operand already so stored, so the matrix fits diagonal storage.
+        if layout == LAYOUT_ROW:
+            return stensor.to_ciphertensor(mpc, encoding=ENC_ROW)
+        if layout == LAYOUT_COL:
+            out = stensor.T.to_ciphertensor(mpc, encoding=ENC_ROW)
+            out._transposed = True
+            return out
+        source = stensor.T if layout == LAYOUT_DIAG_T else stensor
+        out = source.to_ciphertensor(mpc, encoding=ENC_DIAG)
+        out._transposed = layout == LAYOUT_DIAG_T
+        return out
 
     @staticmethod
     def _shadow_product(mpc, ciphertext: bool):

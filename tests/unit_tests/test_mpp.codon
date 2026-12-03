@@ -4,7 +4,7 @@ from numpy import array, ones, zeros
 from numpy import ndarray
 from sequre.utils.arrays import empty_ndarray
 
-from sequre.constants import ENC_DIAG, ENC_ROW
+from sequre.constants import ENC_DIAG, ENC_ROW, ENC_COL
 from sequre.lattiseq.ckks import Ciphertext
 from sequre.mpc.env import MPCEnv
 from sequre.types.ciphertensor import Ciphertensor
@@ -22,7 +22,7 @@ from sequre.stdlib.learn.lin_reg import LinReg
 
 from multiparty_testing import (
     unequal_ratios, ratios_with_empty, own_rows, cohort_matrix, partition, column, assert_parties_in_step, encrypted_at,
-    holders, sum_ratios, with_columns)
+    holders, sum_ratios, with_columns, shared_storage)
 
 
 def test_mpp_getitem(mpp_a, raw_a):
@@ -475,6 +475,13 @@ def test_mpp_mixed_cohorts(mpc):
             elif i == 10: results.append(mixed_a ** 2)
             else: results.append(mixed_a @ public)
             assert_parties_in_step(mpc, f"MPP {names[i]}, {label}")
+        if mpc.pid:
+            # M-MHE-18: the aligner's placeholders (unequal ratios, an empty partition) met real ciphertexts in these
+            # operations: no two ciphertexts share polynomials among the operands and the results
+            tensors = [mixed_a._encryption_unified, mixed_b._encryption_unified]
+            for result in results:
+                tensors.extend([result._encryption_unified, result._encryption_left, result._encryption_right])
+            assert_eq(f"CP{mpc.pid}:\tMPP mixed cohort operations, {label}: no shared polynomials", shared_storage(tensors), 0)
         revealed = [result.reveal() for result in results]
         if mpc.pid:
             for i in range(len(names)):
@@ -489,8 +496,7 @@ def test_mpp_mixed_cohorts(mpc):
         multiplied = mixed_x * local_x.T
         assert_parties_in_step(mpc, f"MPP mixed X * X.T, {label}")
 
-        # A @ B.T in the clear leaves each party a block in the clear between encrypted ones, which differ by party. (K by
-        # an encrypted MPP would multiply K's column-wise blocks by a row-wise encryption, which deadlocks: M-MHE-21.)
+        # A @ B.T in the clear leaves each party a block in the clear between encrypted ones, which differ by party
         k = local_a @ local_b.T
         ab = a @ b.T
         k_scaled = k * 0.5
@@ -501,6 +507,29 @@ def test_mpp_mixed_cohorts(mpc):
         assert_parties_in_step(mpc, f"MPP K * MPP in the clear, {label}")
         k_squared = k * k
         assert_parties_in_step(mpc, f"MPP K * K, {label}")
+        # K by an MPP encrypted row-wise at one party only (a mixed cohort): that party meets K's column-wise blocks with
+        # an encryption and converts one of them, and every compute party joins the conversion (M-MHE-21). Products at
+        # any ratios; sums at unequal ones (a sum at equal ratios agrees on nothing, and its operands must be in the same
+        # layouts wherever a party would convert). With C encrypted at every party, every party converts alike.
+        c = cohort_matrix(mpc, rows, rows)
+        local_c = partition(mpc, c, ratios)
+        mixed_c = encrypted_at(mpc, local_c, parties[:1])
+        encrypted_c = encrypted_at(mpc, local_c, parties)
+        k_by_mixed = k * mixed_c
+        assert_parties_in_step(mpc, f"MPP K * C, C encrypted at one party, {label}")
+        mixed_by_k = mixed_c * k
+        assert_parties_in_step(mpc, f"MPP C * K, C encrypted at one party, {label}")
+        k_by_encrypted = k * encrypted_c
+        assert_parties_in_step(mpc, f"MPP K * C, C encrypted, {label}")
+        k_plus_encrypted = k + encrypted_c
+        assert_parties_in_step(mpc, f"MPP K + C, C encrypted, {label}")
+        unequal = not ratios.same()
+        # (at equal ratios C encrypted at every party instead, and the names say so: review c31-r1-2)
+        c_at = "one party" if unequal else "every party (equal ratios)"
+        k_plus_mixed = k + mixed_c if unequal else k + encrypted_c
+        assert_parties_in_step(mpc, f"MPP K + C, C encrypted at {c_at}, {label}")
+        mixed_minus_k = mixed_c - k if unequal else encrypted_c - k
+        assert_parties_in_step(mpc, f"MPP C - K, C encrypted at {c_at}, {label}")
 
         revealed_summed = summed.reveal()
         revealed_multiplied = multiplied.reveal()
@@ -508,13 +537,106 @@ def test_mpp_mixed_cohorts(mpc):
         revealed_k_minus = k_minus.reveal()
         revealed_k_clear = k_clear.reveal()
         revealed_k_squared = k_squared.reveal()
+        revealed_k_c = [k_by_mixed.reveal(), mixed_by_k.reveal(), k_by_encrypted.reveal(), k_plus_encrypted.reveal(), k_plus_mixed.reveal(), mixed_minus_k.reveal()]
         if mpc.pid:
+            names_k_c = ["K * C, C encrypted at one party", "C * K, C encrypted at one party", "K * C, C encrypted", "K + C, C encrypted", f"K + C, C encrypted at {c_at}", f"C - K, C encrypted at {c_at}"]
+            expected_k_c = [ab * c, ab * c, ab * c, ab + c, ab + c, c - ab]
+            for i in range(len(names_k_c)):
+                assert_eq_approx(f"CP{mpc.pid}:\tMPP {names_k_c[i]}, {label}", revealed_k_c[i], expected_k_c[i], error=0.05)
             assert_eq_approx(f"CP{mpc.pid}:\tMPP mixed X + X.T, {label}", revealed_summed, x + x.T, error=1e-3)
             assert_eq_approx(f"CP{mpc.pid}:\tMPP mixed X * X.T, {label}", revealed_multiplied, x * x.T, error=0.01)
             assert_eq_approx(f"CP{mpc.pid}:\tMPP K * 0.5, K = A @ B.T, {label}", revealed_k_scaled, ab * 0.5, error=0.01)
             assert_eq_approx(f"CP{mpc.pid}:\tMPP K - ndarray, {label}", revealed_k_minus, ab * 0.0, error=0.01)
             assert_eq_approx(f"CP{mpc.pid}:\tMPP K * MPP in the clear, {label}", revealed_k_clear, ab * ab, error=0.1)
             assert_eq_approx(f"CP{mpc.pid}:\tMPP K * K, {label}", revealed_k_squared, ab * ab, error=0.1)
+
+
+def test_mpp_vector_reveals(mpc):
+    """M-MHE-16: a vector reveals all its values in order, whatever its encryption's transposed flag: reveal_local of an
+    encrypted column (an encryption flagged transposed) and of mpp.T[0] of a row-wise encrypted MPP (an [n, 1] block)
+    gave the first of the party's values only, and an MPA holding a column of column-wise storage revealed one value of
+    its column, by reveal and by reveal_local. Every party in step afterwards."""
+    n_cp = mpc.comms.number_of_parties - 1
+    ratios = [2 for _ in range(n_cp)]
+    total = ratios.sum()
+    m = cohort_matrix(mpc, total, 3)
+    start, stop = own_rows(mpc, ratios)
+    values = column(m, 0)
+    own_values = array([values[i] for i in range(start, stop)])
+
+    column_mpp = MPP[Tuple[int], float](_mpc=mpc, _ratios=ratios, _local_data=values if mpc.pid == 0 else own_values, _transposed=True)
+    column_mpp.encrypt()
+    revealed_column = column_mpp.reveal_local()
+    assert_parties_in_step(mpc, "MPP reveal_local of an encrypted column")
+    block = partition(mpc, m, ratios)
+    block.encrypt()
+    first_row_of_t = block.T[0]
+    revealed_block = first_row_of_t.reveal_local()
+    assert_parties_in_step(mpc, "MPP reveal_local of an [n, 1] block")
+    if mpc.pid:
+        assert_eq_approx(f"CP{mpc.pid}:\tMPP reveal_local of an encrypted column gives the party's values", revealed_column, own_values, error=1e-3)
+        assert_eq_approx(f"CP{mpc.pid}:\tMPP reveal_local of mpp.T[0] (an [n, 1] block) gives the party's values", revealed_block, own_values, error=1e-3)
+
+    # An MPA whose encryption is a column of column-wise storage (flagged transposed): CP1's share the matrix, the others
+    # zeros
+    share = m if mpc.pid == 1 else m.zeros()
+    if mpc.pid:
+        stored = Ciphertensor[Ciphertext].enc(mpc, share, encoding=ENC_COL)
+        encryption = stored._getitem(mpc, (slice(0, total, 1), 0))
+    else:
+        encryption = Ciphertensor[Ciphertext]()
+    vector_mpa = MPA[Tuple[int], float]._from_parts(mpc, values if mpc.pid == 0 else empty_ndarray(float, 1), encryption, Ciphertensor[Ciphertext]())
+    revealed_mpa = vector_mpa.reveal()
+    assert_parties_in_step(mpc, "MPA reveal of a column of column-wise storage")
+    revealed_mpa_local = vector_mpa.reveal_local()
+    assert_parties_in_step(mpc, "MPA reveal_local of a column of column-wise storage")
+    if mpc.pid:
+        assert_eq_approx(f"CP{mpc.pid}:\tMPA reveal of a column of column-wise storage gives its values", revealed_mpa, values, error=1e-3)
+        assert_eq_approx(f"CP{mpc.pid}:\tMPA reveal_local of a column of column-wise storage gives the party's share", revealed_mpa_local, column(share, 0), error=1e-3)
+
+
+def test_mpp_ambient_partitions(mpc):
+    """M-MP-20: Sharetensor.to_mpp and MPP.via_mpc encode each partition row-wise (column-wise with
+    transpose_encryption) whatever the ambient encoding, so its flags describe its storage (under ENC_COL a row-wise flag
+    sat on column-wise storage, under ENC_DIAG on diagonal storage). M-MHE-20: partitions that diagonal storage cannot
+    hold (5 x 2), and to_mpa and MPA.via_mpc of a tall 7 x 3, keep their values under ENC_DIAG. M-MHE-13: MPA.rand of a
+    vector works under every ambient encoding (it raised at the compute parties while CP0 returned). Every party in step
+    afterwards."""
+    n_cp = mpc.comms.number_of_parties - 1
+    ratios = [5 for _ in range(n_cp)]
+    total = ratios.sum()
+    m = cohort_matrix(mpc, total, 2)
+    tall = cohort_matrix(mpc, 7, 3)
+    double = lambda stensor: secure_operator.add(mpc, stensor, stensor)
+    for ambient in ("", ENC_ROW, ENC_COL, ENC_DIAG):
+        with mpc.default_encoding(ambient):
+            label = f"ambient '{ambient}'"
+            shared = Sharetensor.enc(mpc, m)
+            for transposed in (False, True):
+                mpp = shared.to_mpp(mpc, ratios, transposed, dtype=float)
+                revealed = mpp.reveal()
+                if mpc.pid:
+                    encryption = mpp._encryption_unified
+                    assert_eq(f"CP{mpc.pid}:\tMPP to_mpp partitions {'column-wise' if transposed else 'row-wise'}, {label}: flags", [encryption._transposed, encryption._diagonal_contiguous], [transposed, False])
+                    assert_eq_approx(f"CP{mpc.pid}:\tMPP to_mpp {'column-wise' if transposed else 'row-wise'}, {label}", revealed, m, error=1e-3)
+            encrypted = partition(mpc, m, ratios)
+            encrypted.encrypt()
+            doubled = encrypted.via_mpc(double)
+            revealed = doubled.reveal()
+            if mpc.pid:
+                encryption = doubled._encryption_unified
+                assert_eq(f"CP{mpc.pid}:\tMPP via_mpc partitions row-wise, {label}: flags", [encryption._transposed, encryption._diagonal_contiguous], [False, False])
+                assert_eq_approx(f"CP{mpc.pid}:\tMPP via_mpc, {label}", revealed, m * 2.0, error=1e-3)
+            mpa = Sharetensor.enc(mpc, tall).to_mpa(mpc, dtype=float)
+            revealed_mpa = mpa.reveal()
+            revealed_via = mpa.via_mpc(double).reveal()
+            ones_mpa = MPA[Tuple[int], float].rand((5,), "ones", mpc)
+            revealed_ones = ones_mpa.reveal()
+            assert_parties_in_step(mpc, f"MPP and MPA from MPC, {label}")
+            if mpc.pid:
+                assert_eq_approx(f"CP{mpc.pid}:\tMPA to_mpa of a tall 7 x 3, {label}", revealed_mpa, tall, error=1e-3)
+                assert_eq_approx(f"CP{mpc.pid}:\tMPA via_mpc of a tall 7 x 3, {label}", revealed_via, tall * 2.0, error=1e-3)
+                assert_eq_approx(f"CP{mpc.pid}:\tMPA rand of a vector, {label}", revealed_ones, ones((5,)), error=1e-3)
 
 
 def test_mpp_mixed_products(mpc):
@@ -771,8 +893,8 @@ def test_mpp_sum_vectors(mpc):
 
 
 def diagonal_partition(mpc, matrix, ratios: List[int]) -> MPP[Tuple[int, int], float]:
-    # Each compute party's rows encrypted diagonal-wise, as the switch from MPC leaves them under
-    # default_encoding(ENC_DIAG) (CP0 keeps a placeholder)
+    # Each compute party's rows encrypted diagonal-wise, built by hand (switches from MPC give row-wise partitions under
+    # every ambient encoding, M-MP-20; CP0 keeps a placeholder)
     start, stop = own_rows(mpc, ratios)
     if mpc.pid == 0:
         return MPP[Tuple[int, int], float](_mpc=mpc, _ratios=ratios, _local_data=matrix.zeros())
@@ -780,8 +902,44 @@ def diagonal_partition(mpc, matrix, ratios: List[int]) -> MPP[Tuple[int, int], f
     return MPP[Tuple[int, int], float](_mpc=mpc, _ratios=ratios, _encryption_unified=encryption)
 
 
+def _diagonal_transposed_at(mpc, matrix, ratios: List[int], at: int) -> MPP[Tuple[int, int], float]:
+    # Each compute party's rows encrypted diagonal-wise by hand, at CPat as the diagonals of their transpose flagged
+    # transposed (the same matrix in the other diagonal layout); CP0 keeps a placeholder
+    start, stop = own_rows(mpc, ratios)
+    if mpc.pid == 0:
+        return MPP[Tuple[int, int], float](_mpc=mpc, _ratios=ratios, _local_data=matrix.zeros())
+    own = matrix[start:stop].copy()
+    if mpc.pid == at:
+        encryption = Ciphertensor[Ciphertext].enc(mpc, own.T.copy(), encoding=ENC_DIAG).T
+    else:
+        encryption = Ciphertensor[Ciphertext].enc(mpc, own, encoding=ENC_DIAG)
+    return MPP[Tuple[int, int], float](_mpc=mpc, _ratios=ratios, _encryption_unified=encryption)
+
+
+def test_mpp_diagonal_conversions(mpc):
+    """M-MHE-21 (review c31-r1-3): a product of two diagonal-encoded partitions (built by hand) whose transposed flags
+    differ at one compute party only. That party converts one operand into the other's diagonal layout, in the counted
+    switch that every compute party joins; where the converted matrix is tall, its diagonal storage is [cols, rows] (the
+    switch stored [rows, cols], and the party's product then raised alone). Partitions 4 x 8 and 4 x 2, both orders
+    (each shape has a tall case). Every party in step after each product."""
+    n_cp = mpc.comms.number_of_parties - 1
+    ratios = [4 for _ in range(n_cp)]
+    for cols in (8, 2):
+        e = cohort_matrix(mpc, ratios.sum(), cols)
+        f = cohort_matrix(mpc, ratios.sum(), cols)
+        for first_e in (True, False):
+            x = diagonal_partition(mpc, e, ratios)
+            y = _diagonal_transposed_at(mpc, f, ratios, n_cp)
+            label = f"{'E * F' if first_e else 'F * E'}, 4 x {cols} partitions, F flagged transposed at CP{n_cp}"
+            product = x * y if first_e else y * x
+            assert_parties_in_step(mpc, f"MPP diagonal operands {label}")
+            revealed = product.reveal()
+            if mpc.pid:
+                assert_eq_approx(f"CP{mpc.pid}:\tMPP diagonal operands {label}", revealed, e * f, error=0.01)
+
+
 def test_mpp_sum_encodings(mpc):
-    """Sums of diagonal-encoded partitions (what MPC switches return under default_encoding(ENC_DIAG)): column sums of
+    """Sums of diagonal-encoded partitions (built by hand: MPC switches return row-wise ones): column sums of
     wide and skinny storages (a skinny one folds its diagonals with masked products), also at unequal ratios with both
     kinds at once, where the other parties make up the folds' refreshes; row sums of them, and their join, raise at every
     compute party (a diagonal storage cannot be summed along its rows, nor stacked; CP0 returns its placeholder). Partial sums of partitions in the
@@ -2120,6 +2278,9 @@ def test_mpp[TP](mpc: MPCEnv[TP], modulus: TP):
     test_mpp_cohort_comparisons(mpc)
     test_mpp_cohort_products(mpc)
     test_mpp_mixed_cohorts(mpc)
+    test_mpp_vector_reveals(mpc)
+    test_mpp_ambient_partitions(mpc)
+    test_mpp_diagonal_conversions(mpc)
     test_mpp_mixed_products(mpc)
     test_mpp_sums(mpc)
     test_mpp_sum_vectors(mpc)

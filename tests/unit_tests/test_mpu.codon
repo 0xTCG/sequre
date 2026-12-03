@@ -195,10 +195,12 @@ def test_mpu_mixed_cohorts(mpc):
     n_cp = mpc.comms.number_of_parties - 1
     for ratios in (unequal_ratios(n_cp), ratios_with_empty(n_cp)):
         rows = ratios.sum()
-        # Wide partitions (more columns than rows): an MPA encrypts a share in the clear row-wise only when it is wide,
-        # and the sum of encryptions in two layouts deadlocks (M-MHE-21)
-        a = cohort_matrix(mpc, rows, 8)
-        b = cohort_matrix(mpc, rows, 8)
+        # Tall partitions: an MPA encrypts a share in the clear column-wise then (enc's default), against the partitions'
+        # row-wise encryptions; every compute party converts alike here, so these ran in step before cluster 31 too (the
+        # avoidance was stale; the mixed conversions of M-MHE-21 are test_mpp_mixed_cohorts')
+        cols = 2
+        a = cohort_matrix(mpc, rows, cols)
+        b = cohort_matrix(mpc, rows, cols)
         start, stop = own_rows(mpc, ratios)
         parties = holders(ratios)
         mixed = MPU(mpc, a[start:stop] if mpc.pid else a, "partition")
@@ -206,9 +208,9 @@ def test_mpu_mixed_cohorts(mpc):
             mixed.encrypt()
         other = MPU(mpc, b[start:stop] if mpc.pid else b, "partition")
         # Additive operands that CP1 holds in full and the others as zeros
-        w = cohort_matrix(mpc, 8, 2) * 0.25
+        w = cohort_matrix(mpc, cols, 2) * 0.25
         bs = cohort_matrix(mpc, rows, 3) * 0.25
-        vs = cohort_matrix(mpc, 2, 8) * 0.25
+        vs = cohort_matrix(mpc, 2, cols) * 0.25
         mpa_w = MPU(mpc, w if mpc.pid == 1 else w.zeros(), "additive")
         mpa_bs = MPU(mpc, bs if mpc.pid == 1 else bs.zeros(), "additive")
         mpa_vs = MPU(mpc, vs if mpc.pid == 1 else vs.zeros(), "additive")
@@ -227,12 +229,12 @@ def test_mpu_mixed_cohorts(mpc):
         assert_parties_in_step(mpc, f"MPU mixed * MPA, {label}")
 
         # An MPA holding its shares encrypted only (encrypt() would keep the plain ones beside the encryption, and the sum
-        # would leave one of the two stale: M-MP-02), row-wise as MPP.encrypt() encrypts the partitions (a tall share
-        # encrypted by default is column-wise, and an element-wise op across layouts deadlocks: M-MHE-21)
+        # would leave one of the two stale: M-MP-02), each in enc's default layout (tall: column-wise, against the
+        # partitions' row-wise encryptions)
         share = a if mpc.pid == 1 else a.zeros()
         encrypted_mpa = MPA[Tuple[int, int], float]._from_parts(
             mpc, share if mpc.pid == 0 else empty_ndarray(float, 2),
-            Ciphertensor[Ciphertext].enc(mpc, share, encoding=ENC_ROW) if mpc.pid else Ciphertensor[Ciphertext](),
+            Ciphertensor[Ciphertext].enc(mpc, share) if mpc.pid else Ciphertensor[Ciphertext](),
             Ciphertensor[Ciphertext]())
         summed = MPU[Tuple[int, int], float](_mpp=MPP[Tuple[int, int], float](mpc), _mpa=encrypted_mpa) + mixed
         assert_parties_in_step(mpc, f"MPU encrypted MPA + mixed, {label}")
@@ -257,6 +259,68 @@ def test_mpu_mixed_cohorts(mpc):
             assert_eq_approx(f"CP{mpc.pid}:\tMPU encrypted MPA + mixed, {label}", revealed[5], a + a, error=0.01)
             assert_eq_approx(f"CP{mpc.pid}:\tMPU plain MPA + mixed, {label}", revealed[6], a + a, error=0.01)
             assert_eq_approx(f"CP{mpc.pid}:\tMPU plain MPA - mixed, {label}", revealed[7], a - a, error=0.01)
+
+
+def test_mpu_extend_councils(mpc):
+    """M-MHE-25: X.T.extend(Y.T) with X encrypted and Y in the clear appends Y's values to each stored row of each
+    party's encryption, across a ciphertext boundary (slots - 3 columns and 10 more), at unequal ratios and with a party
+    that holds no rows: every compute party holds one council for the call, whatever its rows (a council per stored row
+    left the parties out of step, and the party without rows held none). With X encrypted after the transpose
+    (column-wise storage) Y's values join as stored rows. Every party in step afterwards."""
+    n_cp = mpc.comms.number_of_parties - 1
+    slots = mpc.mhe.crypto_params.params.slots()
+    for ratios in (unequal_ratios(n_cp), ratios_with_empty(n_cp)):
+        total = ratios.sum()
+        start, stop = own_rows(mpc, ratios)
+        for encrypted_transposed in (False, True):
+            # X encrypted before the transpose (each partition stored row-wise: its rows concatenate, across a
+            # ciphertext), or after it (stored column-wise, a ciphertext per column: the row lists join, so narrow
+            # widths do); the latter raised at the parent
+            w1, w2 = (5, 3) if encrypted_transposed else (slots - 3, 10)
+            x = cohort_matrix(mpc, total, w1)
+            y = cohort_matrix(mpc, total, w2)
+            xt = MPU(mpc, x[start:stop] if mpc.pid else x, "partition")
+            if encrypted_transposed:
+                xt = xt.T
+                xt.encrypt()
+            else:
+                xt.encrypt()
+                xt = xt.T
+            yt = MPU(mpc, y[start:stop] if mpc.pid else y, "partition").T
+            label = f"X encrypted {'column-wise' if encrypted_transposed else 'row-wise'}, ratios {ratios}"
+            xt.extend(yt)
+            assert_parties_in_step(mpc, f"MPU X.T.extend(Y.T), {label}")
+            revealed = xt.reveal()
+            if mpc.pid:
+                want = zeros((w1 + w2, total))
+                for i in range(total):
+                    for j in range(w1 + w2):
+                        want[j, i] = x[i, j] if j < w1 else y[i, j - w1]
+                assert_eq_approx(f"CP{mpc.pid}:\tMPU X.T.extend(Y.T), {label}", revealed, want, error=1e-3)
+    # Y partitioned by other ratios than X (a program error), across a ciphertext boundary: refused at every compute
+    # party before the masks' plan, which read Y's rows by X's (review c31-r2-3: a party with more rows raised an
+    # IndexError alone and the others waited in the council); with four parties the middle party's rows match, and it
+    # raises all the same. Every party in step afterwards.
+    ratios = unequal_ratios(n_cp)
+    other_ratios = ratios[::-1]
+    total = ratios.sum()
+    start, stop = own_rows(mpc, ratios)
+    other_start, other_stop = own_rows(mpc, other_ratios)
+    x = cohort_matrix(mpc, total, slots - 3)
+    y = cohort_matrix(mpc, total, 10)
+    xt = MPU(mpc, x[start:stop] if mpc.pid else x, "partition")
+    xt.encrypt()
+    xt = xt.T
+    yt = MPU(mpc, y[other_start:other_stop] if mpc.pid else y, "partition").T
+    label = f"MPU X.T.extend(Y.T), X ratios {ratios}, Y ratios {other_ratios}"
+    raised = False
+    try:
+        xt.extend(yt)
+    except ValueError:
+        raised = True
+    if mpc.pid:
+        assert_eq(f"CP{mpc.pid}:\t{label}: refused at every compute party", raised, True)
+    assert_parties_in_step(mpc, label)
 
 
 def test_mpu_reveal_local(mpc):
@@ -340,7 +404,7 @@ def test_mpu_sums(mpc):
     nonlinear function of a mixed cohort's column sums. The join (MPU * MPA): K = A @ B.T; a transposed MPP encrypted
     column-wise at an offset without a rotation key of its own (H-18), fully and mixed (L-226); the join of a column
     encrypted at CP1, and of one whose parts carry different flags (L-226's 1-dim case). An MPU neural net's bias gradient under default_encoding(ENC_DIAG): column sums of the
-    diagonal-encoded partitions a nonlinear function returns. Every party in step after each."""
+    partitions a nonlinear function returns. Every party in step after each."""
     n_cp = mpc.comms.number_of_parties - 1
     cols = 4
     for ratios in sum_ratios(n_cp):
@@ -492,7 +556,8 @@ def test_mpu_sums(mpc):
     assert_parties_in_step(mpc, "MPP row sums joined")
 
     # An MPU neural net's pattern under default_encoding(ENC_DIAG): a nonlinear function of encrypted partitions (via MPC,
-    # which returns them diagonal-encoded, here wide 2 x 4 and skinny 4 x 2), then the column sums (a bias gradient)
+    # which returns them row-wise whatever the ambient encoding, M-MP-20; here 2 x 4 and 4 x 2), then the column sums (a
+    # bias gradient)
     for per, width in ((2, 4), (4, 2)):
         ratios = [per for _ in range(n_cp)]
         rows = ratios.sum()
@@ -1553,6 +1618,7 @@ def test_mpu[TP](mpc: MPCEnv[TP], modulus: TP):
     test_mpu_matmul_operations(mpu_a, mpu_b, raw_a, raw_b)
     test_mpu_comparisons(mpc)
     test_mpu_mixed_cohorts(mpc)
+    test_mpu_extend_councils(mpc)
     test_mpu_reveal_local(mpc)
     test_mpu_sums(mpc)
     test_mpu_pad_with_value(mpc)

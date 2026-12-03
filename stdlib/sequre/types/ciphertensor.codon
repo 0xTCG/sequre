@@ -427,13 +427,8 @@ class Ciphertensor[ctype]:
     def enc_at(mpc, data, padding: int, encoding: str, targets: List[Tuple[int, float]]) -> Ciphertensor[ctype]:
         # enc, each ciphertext or plaintext at the level and scale targets gives for it in storage order (_target_at; a
         # public operand of an addition at its receiving ciphertexts', Ciphertensor._encoding_targets); empty targets:
-        # the top level and the default scale throughout
-        if not encoding:
-            encoding = mpc.default_ciphertensor_encoding
-        
-        if not encoding:
-            encoding = ENC_ROW if data.shape[0] <= data.shape[-1] else ENC_COL
-        
+        # the top level and the default scale throughout. Without an encoding: a vector row-wise, its only layout; a
+        # matrix in the ambient encoding (_ambient_encoding)
         if isinstance(data, ndarray):
             _data = data
         elif isinstance(data, list):
@@ -445,8 +440,12 @@ class Ciphertensor[ctype]:
             return Ciphertensor[ctype](slots=mpc.mhe.crypto_params.params.slots())
         
         if static.len(_data.shape) != 2:
-            assert encoding == ENC_ROW, "Ciphertensor: 1-dimensional tensors can be encoded only row-wise"
+            assert not encoding or encoding == ENC_ROW, "Ciphertensor: 1-dimensional tensors can be encoded only row-wise"
             return Ciphertensor[ctype].enc_row_wise_at(mpc, _data, padding, targets)
+        
+        if not encoding:
+            # From the converted data: a list of arrays has the shape of its outer list only (L-332)
+            encoding = Ciphertensor._ambient_encoding(mpc, _data.shape[0], _data.shape[1])
         
         if encoding == ENC_ROW:
             return Ciphertensor[ctype].enc_row_wise_at(mpc, _data, padding, targets)
@@ -605,6 +604,8 @@ class Ciphertensor[ctype]:
         return Ciphertensor[Ciphertext].zeros(mpc, self.shape)
     
     def set(self, other: Ciphertensor[ctype]):
+        # A move: self takes other's ciphertexts, not copies of them, so other must not be used afterwards (pass
+        # other.copy() to keep it). The library's callers pass new tensors nobody else holds.
         self._data = other._data
         self.shape = other.shape
         self.slots = other.slots
@@ -630,8 +631,20 @@ class Ciphertensor[ctype]:
             - a compute party's PID (1, 2, ...): that party's tensor is decrypted for every compute party
             - -1: the tensor is the same ciphertexts at every compute party (an aggregate, or a collected tensor); every
               compute party gets it, each decrypting its own copy
+        With a compute party as the source, its tensor travels whole, its shape and layout flags with its ciphertexts,
+        so every compute party gets the source's tensor, whatever it holds itself (empty, or another shape: L-334).
+        CP0 takes no part: it gets its own tensor's shape, which decode gives as zeros (M-MHE-10).
         """
         assert isinstance(ctype, Ciphertext), "Ciphertensor: data already decrypted"
+        if source_pid > 0 and mpc.pid:
+            source = mpc.comms.broadcast_from(self, source_pid)
+            return Ciphertensor[Plaintext](
+                _data=mpc.mhe.decrypt(source._data, -1),  # the same ciphertexts at every compute party now
+                shape=source.shape.copy(),
+                slots=source.slots,
+                _transposed=source._transposed,
+                _diagonal_contiguous=source._diagonal_contiguous,
+                _skinny=source._skinny)
         return Ciphertensor[Plaintext](
             _data=mpc.mhe.decrypt(self._data, source_pid),
             shape=self.shape.copy(),
@@ -663,9 +676,14 @@ class Ciphertensor[ctype]:
         elif self._diagonal_contiguous:
             arr = arr.diagonal_contig(antidiagonal=True)
         
-        return arr.T if self._transposed else arr
+        # A vector has one layout: its row whatever the flag (M-MHE-16)
+        return arr.T if self._transposed and self.ndim == 2 else arr
     
     def reveal[T=float](self, mpc, source_pid: int = -2) -> ndarray[T, 2]:
+        # CP0 gets zeros of its tensor's shape (M-MHE-10). With a compute party as the source, every party reveals the
+        # source's tensor (decrypt), an empty tensor's holder included, and an empty source gives the empty result
+        if isinstance(ctype, Ciphertext) and source_pid > 0:
+            return self.decrypt(mpc, source_pid).decode(mpc, T=T)
         if not bool(self):
             if isinstance(ctype, Ciphertext) and source_pid == -2:
                 mpc.mhe.decrypt(List[Ciphertext](), -2)  # every compute party takes part, an empty tensor included
@@ -792,33 +810,37 @@ class Ciphertensor[ctype]:
         mpc.mhe.crypto_params.encoder.encode(values.to_complex(), plaintext, params.log_slots)
         return mpc.mhe.trivial_cipher(plaintext)
     
-    def extend(self, mpc, other: Ciphertensor[ctype]) -> Ciphertensor[ctype]:
+    def extend(self, mpc, other: Ciphertensor[ctype], refresh: bool = True) -> Ciphertensor[ctype]:
+        # other's rows after self's (a vector's values after self's), in place. Rows of column-wise storage concatenate
+        # stored rows (_concat_rows: one council per call where they cross a ciphertext); with refresh off the caller
+        # refreshed what _concat_masked lists. CP0 does no HE: placeholders of the new shape (L-338).
         assert not (self._diagonal_contiguous ^ other._diagonal_contiguous), "Not implemented yet: extending diagonal-contiguous by non-diagonal-contiguous ciphertensors is not implemented yet"
         assert not (self._transposed ^ other._transposed), "Not implemented yet: extending transposed by non-transposed ciphertensor is not implemented yet"
+        
+        if self._diagonal_contiguous and not Ciphertensor._stacks_diagonally(self, other):
+            # Refused before any work, from the parts' shapes and flags (M-MHE-24): joining the stored rows gave values
+            # in the wrong cells
+            raise NotImplementedError(f"Ciphertensor: extending diagonal-encoded matrices (stored {self.shape} and {other.shape}, transposed {self._transposed}) is not implemented yet: the diagonal storage of the stacked matrix is not the parts' joined")
         
         self_actual_shape = self.actual_shape
         other_actual_shape = other.actual_shape
 
         self._is_broadcast = self._is_broadcast and other._is_broadcast
         if self.ndim == 1:
-            self.iconcat(mpc, other, axis=0)
+            self.iconcat(mpc, other, axis=0, refresh=refresh)
             return self
         
         if self._diagonal_contiguous:
-            assert self_actual_shape[0] == other_actual_shape[0], "Ciphertensor: shapes missmatch on extending diagonal-contiguous matrices"
-            if self._transposed:
-                assert not self._skinny, "Not implemented yet: extending fat diagonal-contiguous matrix is not implemented yet"
-            else:
-                assert self._skinny or self_actual_shape[0] == self_actual_shape[1], "Not implemented yet: extending fat diagonal-contiguous matrix is not implemented yet"
-
-            self._iconcat_axis_1_raw(mpc, other)
+            # Parts that stack by their stored rows (_stacks_diagonally)
+            self._iconcat_axis_1_raw(mpc, other, refresh)
             self.shape[1] += other.shape[1]
         else:
             assert self_actual_shape[1:] == other_actual_shape[1:], "Ciphertensor: invalid shapes for extend"
             if self._transposed:
-                self._iconcat_axis_1_raw(mpc, other)
+                self._iconcat_axis_1_raw(mpc, other, refresh)
                 self.shape[1] += other.shape[1]
             else:
+                # other's ciphertexts themselves, not copies (L-342: an in-place operation on the result reaches other)
                 self._data.extend(other._data)
                 self.shape[0] += other.shape[0]
 
@@ -827,36 +849,64 @@ class Ciphertensor[ctype]:
         self._reset_chunk_size()
         return self
     
-    def iconcat(self, mpc, other: Ciphertensor[ctype], axis: int) -> Ciphertensor[ctype]:
-        assert not self._diagonal_contiguous and not other._diagonal_contiguous, "Not implemented yet: concatenating non-diagonal-contiguous ciphertensors is not implemented yet"
-        assert not (self._transposed ^ other._transposed), "Not implemented yet: concatenating transposed by non-transposed ciphertensor is not implemented yet"
-        assert axis < self.ndim, "Ciphertensor: axis larger than ciphertensor dimension"
-        assert self.ndim == other.ndim, "Ciphertensor: incompatible dimensions for concatenation"
-        assert self.slots == other.slots, "Ciphertensor: incompatible slots for concatenation"
+    def iconcat(self, mpc, other: Ciphertensor[ctype], axis: int, refresh: bool = True) -> Ciphertensor[ctype]:
+        # other after self along axis, in place: along the stored rows a list extend, across them each stored row
+        # concatenated (_concat_rows: one council per call where they cross a ciphertext); with refresh off the caller
+        # refreshed what _concat_masked lists. CP0 does no HE: placeholders of the new shape (L-338).
+        self._check_concat(other, axis)
         
         self._is_broadcast = self._is_broadcast and other._is_broadcast
         if self.ndim == 1:
-            self._data = Ciphertensor._concat_1_dim_raw(mpc, self, other)._data
+            self._data = Ciphertensor._concat_1_dim_raw(mpc, self, other, refresh)._data
         else:
             if self._transposed:
                 axis ^= 1
             
-            assert self.shape[axis ^ 1] == other.shape[axis ^ 1], "Ciphertensor: incompatible shapes for concatenation along provided axis"
-            
             if axis == 0:
-                self._data.extend(other._data)
+                self._data.extend(other._data)  # other's ciphertexts themselves, not copies (L-342)
             else:
-                self._iconcat_axis_1_raw(mpc, other)
+                self._iconcat_axis_1_raw(mpc, other, refresh)
 
         self.shape[axis] += other.shape[axis]
         self._reset_chunk_size()  # as in extend (M-MHE-04)
         return self
     
-    def concat(self, mpc, other: Ciphertensor[ctype], axis: int) -> Ciphertensor[ctype]:
-        return self.copy().iconcat(mpc, other, axis)
+    def concat(self, mpc, other: Ciphertensor[ctype], axis: int, refresh: bool = True) -> Ciphertensor[ctype]:
+        return self.copy().iconcat(mpc, other, axis, refresh)
+
+    def _check_concat(self, other: Ciphertensor[ctype], axis: int):
+        # iconcat's refusals (AssertionError), before any HE: layouts, dimensions, slots and the shapes across axis. A
+        # caller that plans a concatenation's masks (_concat_masked) checks first, as _concat_masked reads other's rows
+        # by self's (review c31-r2-3).
+        assert not self._diagonal_contiguous and not other._diagonal_contiguous, "Not implemented yet: concatenating non-diagonal-contiguous ciphertensors is not implemented yet"
+        assert not (self._transposed ^ other._transposed), "Not implemented yet: concatenating transposed by non-transposed ciphertensor is not implemented yet"
+        assert axis < self.ndim, "Ciphertensor: axis larger than ciphertensor dimension"
+        assert self.ndim == other.ndim, "Ciphertensor: incompatible dimensions for concatenation"
+        assert self.slots == other.slots, "Ciphertensor: incompatible slots for concatenation"
+        if self.ndim > 1:
+            stored_axis = axis ^ 1 if self._transposed else axis
+            assert self.shape[stored_axis ^ 1] == other.shape[stored_axis ^ 1], "Ciphertensor: incompatible shapes for concatenation along provided axis"
+
+    def _concat_masked(self, mpc, other: Ciphertensor[ctype], axis: int) -> Tuple[List[Ciphertext], List[Ciphertext]]:
+        # The ciphertexts of self and of other that self.iconcat(mpc, other, axis) masks (refreshing them first, each in
+        # its tensor's mode), for a caller that refreshes them in a council of its own and concatenates with refresh off;
+        # none where the call masks nothing (along the stored rows, or not across a ciphertext)
+        slots = mpc.mhe.crypto_params.params.slots()
+        if self.ndim == 1:
+            return Ciphertensor._concat_rows_masked(slots, [self._data], self.shape[0], [other._data], other.shape[0])
+        stored_axis = axis ^ 1 if self._transposed else axis
+        if stored_axis == 0:
+            return List[Ciphertext](), List[Ciphertext]()
+        return Ciphertensor._concat_rows_masked(slots, self._stored_rows(), self.shape[1], other._stored_rows(), other.shape[1])
     
     def resize(self, mpc, shape: list[int]) -> Ciphertensor[ctype]:
         assert self.ndim == 1 and len(shape) == 1, "Not implemented yet: Can resize only 1-dim to 1-dim ciphertensors"
+        if mpc.pid == 0:
+            # No HE at CP0: the placeholder of the new shape (L-338)
+            return Ciphertensor[ctype](
+                _data=[ctype.nil_ideal() for _ in range(Ciphertensor._count_ciphers(shape, self.slots))],
+                shape=shape.copy(),
+                slots=self.slots)
         
         other_cipher_shape = (shape[-1] + self.slots - 1) // self.slots
         if self.shape == shape or (self.shape[-1] < shape[-1] and self.cipher_shape[-1] == other_cipher_shape):
@@ -867,7 +917,7 @@ class Ciphertensor[ctype]:
         elif self.shape[-1] < shape[-1]:
             return self.concat(mpc, Ciphertensor[ctype].zeros(mpc, [shape[-1] - self.shape[-1]]), axis=0)
         else:
-            mask = Ciphertensor[Plaintext].enc(mpc, [(1.0 if i < shape[-1] else 0.0) for i in range(self.shape[-1])])
+            mask = Ciphertensor[Plaintext].enc(mpc, [(1.0 if i < shape[-1] else 0.0) for i in range(self.shape[-1])], encoding=ENC_ROW)
             resized = self.mul(mpc, mask)
 
             return Ciphertensor[ctype](
@@ -1090,7 +1140,7 @@ class Ciphertensor[ctype]:
 
         if isinstance(ctype, Plaintext):
             # TODO: Read dtype (T) from self (add dtype static to Ciphertensor class)
-            return Ciphertensor[Plaintext].enc(mpc, self.decode(mpc, T=float).shift_like_cipher(step, self.slots, self.shape[0]))
+            return Ciphertensor[Plaintext].enc(mpc, self.decode(mpc, T=float).shift_like_cipher(step, self.slots, self.shape[0]), encoding=ENC_ROW)
 
         shape = self.shape.copy()
         shape[-1] = (self.cipher_shape[-1] + 1) * self.slots
@@ -1194,7 +1244,7 @@ class Ciphertensor[ctype]:
         assert mpc.pid, "Not implemented yet: pad at CP0"
         if isinstance(ctype, Plaintext):
             # TODO: Read dtype (T) from self (add dtype static to Ciphertensor class)
-            return Ciphertensor[Plaintext].enc(mpc, self.decode(mpc, T=float).pad(new_size))
+            return Ciphertensor[Plaintext].enc(mpc, self.decode(mpc, T=float).pad(new_size), encoding=ENC_ROW)
         
         assert self.ndim == 1, "Ciphertensor: only 1-dimensional ciphertensors can be padded"
         assert new_size >= self.shape[0], f"Ciphertensor: cannot pad {self.shape[0]} values to {new_size}"
@@ -1230,7 +1280,7 @@ class Ciphertensor[ctype]:
         if isinstance(ctype, Plaintext):
             # TODO: Read dtype (T) from other (add dtype static to Ciphertensor class)
             _sum: float = self.decode(mpc, T=float).sum()
-            cipher = Ciphertensor[Plaintext].enc(mpc, [_sum for _ in range(size)])
+            cipher = Ciphertensor[Plaintext].enc(mpc, [_sum for _ in range(size)], encoding=ENC_ROW)
         else:
             cipher = Ciphertensor[ctype](
                 _data=mpc.mhe.reduce_add(self._data, self.shape[-1], keep_dims, self._is_broadcast),
@@ -1493,14 +1543,16 @@ class Ciphertensor[ctype]:
         if not self._transposed and not self._diagonal_contiguous:
             return self
         
+        # Row-wise whatever the ambient encoding: the callers go on to assume it (M-MHE-32, L-335). set is a move here:
+        # the new tensor is nobody else's
         if isinstance(ctype, Plaintext):
             # TODO: Read dtype from self (add dtype static to Ciphertensor class)
-            self.set(Ciphertensor[Plaintext].enc(mpc, self.decode(mpc, T=float)))
+            self.set(Ciphertensor[Plaintext].enc(mpc, self.decode(mpc, T=float), encoding=ENC_ROW))
             return self
         
         # A broadcast tensor is converted once, mirrored, and stays broadcast (set keeps the flag). Compute parties only,
         # as every caller is: the flag decides, with no round with CP0
-        self.set(self.via_mpc(mpc, lambda stensor: stensor, mirrored=self._is_broadcast, agree_with_cp0=False, S=Tuple[int, int]))
+        self.set(self.via_mpc(mpc, lambda stensor: stensor, mirrored=self._is_broadcast, agree_with_cp0=False, encoding=ENC_ROW, S=Tuple[int, int]))
         return self
     
     def get_actual(self, mpc) -> Ciphertensor[ctype]:
@@ -1514,14 +1566,15 @@ class Ciphertensor[ctype]:
         if not self._transposed and not self._diagonal_contiguous:
             return self.copy()
         
+        # Row-wise whatever the ambient encoding: the callers go on to assume it (M-MHE-32, L-335)
         if isinstance(ctype, Plaintext):
             # TODO: Read dtype from self (add dtype static to Ciphertensor class)
-            return Ciphertensor[Plaintext].enc(mpc, self.decode(mpc, T=float))
+            return Ciphertensor[Plaintext].enc(mpc, self.decode(mpc, T=float), encoding=ENC_ROW)
 
         # The same values, row-wise: through MPC, as iget_actual converts in place. A diagonal-encoded tensor flagged
         # transposed went to diagonal_transpose, which gives its transpose (self.T), still diagonal-encoded: the
         # element-wise coercion then combined the wrong entries (H-55: W - X.T @ D with X.T @ D's shares so stored)
-        return self._converted(mpc, lambda stensor: stensor)
+        return self._converted(mpc, lambda stensor: stensor, ENC_ROW)
     
     def actual_transpose(self, mpc) -> Ciphertensor[ctype]:
         if self.ndim < 2:
@@ -1539,15 +1592,17 @@ class Ciphertensor[ctype]:
         if self._diagonal_contiguous:
             return self.diagonal_transpose(mpc)
         
-        return self._converted(mpc, lambda stensor: stensor.T)
+        # The transpose stored row-wise, whatever the ambient encoding (M-MHE-32)
+        return self._converted(mpc, lambda stensor: stensor.T, ENC_ROW)
 
-    def _converted(self, mpc, foo) -> Ciphertensor[ctype]:
-        # A layout conversion through MPC (foo on the shares). A broadcast tensor (the same ciphertexts at every compute
-        # party) is converted once, mirrored, into one result the same at every party, which stays broadcast; via_mpc's
-        # default mode converted every party's copy and each party kept its own (N - 1 conversions, copies apart:
-        # M-MHE-26). Per-party tensors convert each party's own, as before. Compute parties only, as every caller is:
-        # the flag decides, with no round with CP0.
-        out = self.via_mpc(mpc, foo, mirrored=self._is_broadcast, agree_with_cp0=False, S=Tuple[int, int])
+    def _converted(self, mpc, foo, encoding: str) -> Ciphertensor[ctype]:
+        # A layout conversion through MPC (foo on the shares), its result encrypted back in the layout encoding names,
+        # which the caller goes on to assume (the ambient encoding does not apply: M-MHE-32). A broadcast tensor (the
+        # same ciphertexts at every compute party) is converted once, mirrored, into one result the same at every party,
+        # which stays broadcast; via_mpc's default mode converted every party's copy and each party kept its own (N - 1
+        # conversions, copies apart: M-MHE-26). Per-party tensors convert each party's own, as before. Compute parties
+        # only, as every caller is: the flag decides, with no round with CP0.
+        out = self.via_mpc(mpc, foo, mirrored=self._is_broadcast, agree_with_cp0=False, encoding=encoding, S=Tuple[int, int])
         out._is_broadcast = self._is_broadcast
         return out
 
@@ -1585,7 +1640,8 @@ class Ciphertensor[ctype]:
             # TODO: Read dtype from self (add dtype static to Ciphertensor class)
             return Ciphertensor[Plaintext].enc(mpc, actual_plain, encoding=ENC_DIAG)
         
-        diag_ct = self._converted(mpc, lambda stensor: stensor.diagonal_contig())
+        # The diagonals come back as the rows of a matrix, stored row-wise: diagonal storage
+        diag_ct = self._converted(mpc, lambda stensor: stensor.diagonal_contig(), ENC_ROW)
         diag_ct._diagonal_contiguous = True
         
         m, n = self.actual_shape
@@ -1593,40 +1649,71 @@ class Ciphertensor[ctype]:
 
         return diag_ct
     
-    def via_mpc[S](self, mpc, foo, *args, mirrored=False, exclude_parties=Set[int](), agree_with_cp0: bool = True):
+    def via_mpc[S](self, mpc, foo, *args, mirrored=False, exclude_parties=Set[int](), agree_with_cp0: bool = True, encoding: str = ""):
         # foo runs on shares (its MPC protocol may need CP0, which deals randomness). The default mode switches every
         # compute party's tensor in turn (N - 1 switches) and gives each party its own result back; mirrored switches a
         # tensor that every compute party holds alike (an aggregate) once, into a result the same at every party. In the
         # default mode a tensor flagged broadcast takes the mirrored way, as its copies, switched apart, came back as
         # different ciphertexts that a decryption with source -1 cannot combine (L-274). CP0 runs the MPC side but cannot
         # see the flag, so the hub sends it to every party, CP0 included, in one small round (the user's choice,
-        # 2026-11-18); every party calls via_mpc then. A caller at the compute parties alone passes agree_with_cp0=False,
-        # and mirrored as it knows it. With exclude_parties there is no round, and each party's tensor is switched apart
-        # (no caller passes it).
+        # 2026-11-18); every party calls via_mpc then, a compute party with an empty tensor included. In the default mode
+        # the same round carries every compute party's slot (empty or not, shape, layout flags: _slot_descriptor), and CP0
+        # runs foo on a placeholder of each non-empty slot's shape and layout, as often as the compute parties do; an
+        # empty slot is skipped at every party, and its holder gets an empty result (M-MHE-22). CP0 learns the shapes of
+        # the parties' tensors, which the MP types' ratios and placeholders tell it already. The compute parties collect
+        # their tensors before that round unless the tensor is broadcast, which it is at every compute party alike (the
+        # caller's promise: a tensor flagged broadcast is the same ciphertexts at every compute party, and so is its flag;
+        # debug builds check the flags, which the parent took from the hub alone, and raise at every party, CP0 told in
+        # the hub's round: reviews c31-r1-4, c31-r2-1). A caller at the
+        # compute parties alone passes agree_with_cp0=False, and mirrored as it knows it: nothing goes to CP0. With
+        # exclude_parties (PIDs) the excluded parties' tensors are not switched, the others' are per party whatever their
+        # flag, and the hub's round carries the slots to CP0 as in the default mode (L-074; no caller passes it). The
+        # result is encrypted back in the layout encoding names; without one it is the program's own matrix, in the
+        # ambient encoding (Sharetensor.to_ciphertensor).
+        ctensors = List[Ciphertensor[ctype]]()
+        slot_descriptors = List[List[int]]()
         if not mirrored and agree_with_cp0 and not exclude_parties:
-            mirrored = Ciphertensor._hub_flag(mpc, self._is_broadcast)
+            differing = List[int]()
+            if __debug__:
+                if mpc.pid:
+                    differing = Ciphertensor._differing_broadcast_flags(mpc, self._is_broadcast)
+            if mpc.pid and not self._is_broadcast and not differing:
+                ctensors = mpc.comms.collect(self)
+            mirrored, slot_descriptors = Ciphertensor._hub_flag_and_slots(mpc, self._is_broadcast, ctensors, differing)
+        elif not mirrored and agree_with_cp0:
+            ctensors = Ciphertensor._collected(mpc, self, exclude_parties)
+            _, slot_descriptors = Ciphertensor._hub_flag_and_slots(mpc, False, ctensors, List[int]())
+        elif not mirrored:
+            ctensors = Ciphertensor._collected(mpc, self, exclude_parties)
         if mirrored:
             # The same ciphertexts at every compute party (an aggregate): converted once. CP0's conversion is a
             # placeholder with the result's shape and layout flags, as in the default mode.
             stensor = self.to_sharetensor(mpc, modulus=mpc.default_mpc_modulus, source_pid=-1, S=S, dtype=float)
             mpc_output = foo(stensor, *args)
-            out = mpc_output.to_ciphertensor(mpc)
+            out = mpc_output.to_ciphertensor(mpc, encoding=encoding)
             # Switched back for every compute party (target -1): the same ciphertexts at every party
             out._is_broadcast = True
             return out
 
-        ctensors = mpc.comms.collect(self, exclude_parties=exclude_parties)
         processed_ctensors = {}
 
-        for i in range(mpc.comms.number_of_parties - 1):
-            if i in exclude_parties or (mpc.pid and not ctensors[i]):
+        for q in range(1, mpc.comms.number_of_parties):
+            if q in exclude_parties:
                 continue
-
-            ctensor = ctensors[i] if mpc.pid else self
-            # Collected from its holder: the same ciphertexts at every compute party
-            stensor = ctensor.to_sharetensor(mpc, modulus=mpc.default_mpc_modulus, source_pid=-1, S=S, dtype=float)
+            if mpc.pid:
+                if not ctensors[q - 1]:
+                    continue
+                # Collected from its holder: the same ciphertexts at every compute party
+                stensor = ctensors[q - 1].to_sharetensor(mpc, modulus=mpc.default_mpc_modulus, source_pid=-1, S=S, dtype=float)
+            elif slot_descriptors:
+                if not slot_descriptors[q - 1][0]:
+                    continue
+                stensor = Ciphertensor._slot_placeholder(slot_descriptors[q - 1]).to_sharetensor(
+                    mpc, modulus=mpc.default_mpc_modulus, source_pid=-1, S=S, dtype=float)
+            else:
+                stensor = self.to_sharetensor(mpc, modulus=mpc.default_mpc_modulus, source_pid=-1, S=S, dtype=float)
             stensor = foo(stensor, *args)
-            processed_ctensors[i + 1] = stensor.to_ciphertensor(mpc)
+            processed_ctensors[q] = stensor.to_ciphertensor(mpc, encoding=encoding)
         
         if mpc.pid == 0:
             # CP0's conversions are placeholders with the result's shape and layout flags: return one, not the
@@ -1637,17 +1724,82 @@ class Ciphertensor[ctype]:
 
         if mpc.pid in exclude_parties:
             return self
+        if mpc.pid not in processed_ctensors:
+            return Ciphertensor[ctype](slots=self.slots)  # an empty tensor: nothing to switch
 
         return processed_ctensors[mpc.pid]
 
     @staticmethod
-    def _hub_flag(mpc, flag: bool) -> bool:
-        # The hub's flag, sent to every other party, CP0 included (one round): every party calls it
+    def _differing_broadcast_flags(mpc, flag: bool) -> List[int]:
+        # Debug builds only, compute parties only: via_mpc's default mode takes a tensor flagged broadcast without the
+        # collect, so every compute party must see the same flag. Every compute party's flag, in one collect among them,
+        # if they differ (the same at every compute party; the caller then skips its collect and the hub's round tells
+        # CP0, so that every party raises alike: reviews c31-r1-4, c31-r2-1); empty if they agree
+        flags = mpc.comms.collect(int(flag))
+        for q in range(1, len(flags)):
+            if flags[q] != flags[0]:
+                return flags
+        return List[int]()
+
+    @staticmethod
+    def _hub_flag_and_slots(mpc, flag: bool, ctensors: List[Ciphertensor[ctype]], differing: List[int]) -> Tuple[bool, List[List[int]]]:
+        # The hub's flag and, if it is not set, the descriptors of the collected tensors (ctensors, at the hub), sent to
+        # every other party, CP0 included (one round): every party calls it. Broadcast flags that differ between the
+        # compute parties (differing, every compute party's, from _differing_broadcast_flags) go instead, after a 2, and
+        # every party raises.
         hub = mpc.comms.hub_pid
+        message = List[List[int]]()
         if mpc.pid == hub:
-            mpc.comms.send_to_all_from(int(flag), hub, include_trusted_dealer=True)
-            return flag
-        return bool(mpc.comms.receive_as_jar(hub, int))
+            if differing:
+                message.append([2] + differing)
+            else:
+                message.append([int(flag)])
+                if not flag:
+                    for ctensor in ctensors:
+                        message.append(ctensor._slot_descriptor())
+            mpc.comms.send_to_all_from(message, hub, include_trusted_dealer=True)
+        else:
+            message = mpc.comms.receive_as_jar(hub, List[List[int]])
+        if message[0][0] == 2:
+            flags = message[0][1:]
+            q = 1
+            while flags[q] == flags[0]:
+                q += 1
+            raise ValueError(f"Ciphertensor: via_mpc of a tensor flagged broadcast at some compute parties only (CP1 {bool(flags[0])}, CP{q + 1} {bool(flags[q])}): a broadcast tensor is the same at every compute party, its flag included")
+        return bool(message[0][0]), message[1:]
+
+    def _slot_descriptor(self) -> List[int]:
+        # What CP0 needs to stand in for this tensor in a switch to MPC: whether it holds data, its dimension, its stored
+        # shape (up to two entries), its layout flags and its slots
+        shape = [self.shape[k] if k < len(self.shape) else 0 for k in range(2)]
+        return [int(bool(self)), len(self.shape), shape[0], shape[1], int(self._transposed),
+                int(self._diagonal_contiguous), int(self._skinny), self.slots]
+
+    @staticmethod
+    def _slot_placeholder(d: List[int]) -> Ciphertensor[Ciphertext]:
+        # A placeholder for the tensor that _slot_descriptor described (CP0's stand-in in a switch)
+        placeholder = Ciphertensor[Ciphertext].placeholder([d[2], d[3]][:d[1]], d[7])
+        placeholder._transposed = bool(d[4])
+        placeholder._diagonal_contiguous = bool(d[5])
+        placeholder._skinny = bool(d[6])
+        return placeholder
+
+    @staticmethod
+    def _collected(mpc, tensor: Ciphertensor[ctype], exclude_parties: Set[int]) -> List[Ciphertensor[ctype]]:
+        # Every compute party's tensor in PID order (CPq's at q - 1), an empty one for an excluded PID, which collect
+        # leaves out of its list (L-074: the indices were compared with PIDs); [] at CP0
+        collected = mpc.comms.collect(tensor, exclude_parties=exclude_parties)
+        if mpc.pid == 0 or not exclude_parties:
+            return collected
+        full = List[Ciphertensor[ctype]](mpc.comms.number_of_parties - 1)
+        k = 0
+        for q in range(1, mpc.comms.number_of_parties):
+            if q in exclude_parties:
+                full.append(Ciphertensor[ctype](slots=tensor.slots))
+            else:
+                full.append(collected[k])
+                k += 1
+        return full
 
     def get_matmul_cost(self, other) -> float:
         # The cost of the route matmul takes (inf where it raises), from public shapes and flags only
@@ -1758,6 +1910,29 @@ class Ciphertensor[ctype]:
         # The diagonal storage (cyclic_diag rows) of a rows x cols matrix holds every cell exactly once: always for a
         # wide matrix, and for a tall one when its column count divides its row count.
         return rows <= cols or rows % cols == 0
+
+    @staticmethod
+    def _stacks_diagonally(first: Ciphertensor[ctype], other: Ciphertensor[ctype]) -> bool:
+        # Whether extend stacks two diagonal-encoded matrices by joining their stored rows: both flagged transposed (each
+        # stores the diagonals of its transpose, so the stacked matrix's transpose is the parts' transposes side by side),
+        # stored wide or square (not skinny) with as many stored rows, and the first one's stored width a multiple of
+        # that count, so that each diagonal of the second one continues the first one's. In every other case the
+        # diagonal storage of the stacked matrix is not the parts' joined (M-MHE-24).
+        return (first.ndim == 2 and other.ndim == 2 and first._transposed and other._transposed
+                and not first._skinny and not other._skinny and first.shape[0] == other.shape[0]
+                and first.shape[1] % first.shape[0] == 0)
+
+    @staticmethod
+    def _ambient_encoding(mpc, rows: int, cols: int) -> str:
+        # The layout of a rows x cols matrix that a program encrypts without naming one: the ambient encoding
+        # (mpc.default_encoding), unless it is diagonal and diagonal storage cannot hold the matrix (M-MHE-20); with
+        # none, row-wise for a wide or square matrix and column-wise for a tall one
+        encoding = mpc.default_ciphertensor_encoding
+        if encoding == ENC_DIAG and not Ciphertensor._diagonal_storage_ok(rows, cols):
+            encoding = ""
+        if not encoding:
+            encoding = ENC_ROW if rows <= cols else ENC_COL
+        return encoding
 
     @staticmethod
     def _tnt_supported(n: int, q: int, slots: int) -> bool:
@@ -2653,6 +2828,11 @@ class Ciphertensor[ctype]:
                 targets.append((ct.level(), ct.scale))
         return targets
 
+    # Element-wise operations of two ciphertext tensors in different layouts convert one of them through MPC here (a
+    # round among the compute parties: via_mpc with agree_with_cp0 off). So, as getitem needs the same kind of range at
+    # every party (the comment block above _flatten), a direct call needs its per-party operands in the same layouts at
+    # every compute party, or none converting: the parties that convert would enter the round alone. The MP types count
+    # the conversions where their descriptors are agreed (MPP._conversion_plan, M-MHE-21); the rest is L-340.
     def _check_other_operand_elem_wise(self, mpc, other, at_scales: bool = False):
         # The other operand of an element-wise operation in self's storage. A public one (an array, a list or a number) is
         # encoded at the top level and the default scale, or with at_scales (an addition or subtraction) at each
@@ -2670,7 +2850,7 @@ class Ciphertensor[ctype]:
                     elif self._transposed and other.ndim == 2:
                         # Straight into self's column-wise storage: one conversion through MPC (get_actual's to row-wise
                         # storage and then actual_transpose's took two)
-                        pt = other._converted(mpc, lambda stensor: stensor.T)
+                        pt = other._converted(mpc, lambda stensor: stensor.T, ENC_ROW)
                         pt._transposed = True
                     else:
                         pt = other.get_actual(mpc)
@@ -2721,56 +2901,139 @@ class Ciphertensor[ctype]:
         self._chunk_size = 1 if len(self.shape) <= 1 else Ciphertensor._count(self.cipher_shape[1:])
 
     @staticmethod
-    def _concat_1_dim_raw(mpc, first: Ciphertensor[ctype], other: Ciphertensor[ctype]) -> Ciphertensor[ctype]:
+    def _concat_1_dim_raw(mpc, first: Ciphertensor[ctype], other: Ciphertensor[ctype], refresh: bool = True) -> Ciphertensor[ctype]:
         assert first.ndim == other.ndim == 1, "Ciphertensor: invalid dimensions form 1-dimensional concat"
-        slots = first.slots
-        offset = first.shape[0] % slots
-        _data = []
-        
-        _data.extend(first._data.copy())
-        if offset == 0:
-            _data.extend(other._data)
-        elif other.shape[0] + offset < slots:
-            # other fits in the room left in first's last ciphertext: rotated right by offset into it. _rotate_slots has a
-            # key for every step (one key switch where a direct rotation by slots - offset had one, the power-of-two
-            # keys otherwise); the direct rotation had keys only for some offsets (H-18)
-            # TODO: Potential problem if first has non-zero data beyond first.shape[0]
-            rotated = [other._data[0].copy()]
-            Ciphertensor._rotate_slots(mpc, rotated, -offset)
-            mpc.mhe.iadd([_data[-1]], rotated)
-        else:
-            rotated_other = other.shift(mpc, slots - offset)
-            mask = mpc.mhe.enc_vector([(1.0 if i < offset else 0.0) for i in range(slots)], T=Plaintext)
-            mpc.mhe.imul([_data[-1]], mask, first._is_broadcast)
-            # TODO: mpc.mhe.iadd is buggy (possibly due to different scales/levels of the operands)
-            mpc.mhe.iadd([_data[-1]], [rotated_other._data[0]])
-            _data.extend(rotated_other._data[1:])
-
-            # The shift appends a ciphertext; it is all zeros when the values in other's last ciphertext, all of the
-            # slots when its length is a multiple of them (M-MHE-01), fit in the room left after offset
-            if (other.shape[0] - 1) % slots + 1 <= slots - offset:
-                _data.pop()
-
+        _data = Ciphertensor._concat_rows(
+            mpc, [first._data], first.shape[0], [other._data], other.shape[0],
+            first._is_broadcast, other._is_broadcast, refresh)[0]
         return Ciphertensor[ctype](
             _data=_data,
             shape=[first.shape[0] + other.shape[0]],
-            slots=slots,
+            slots=first.slots,
             _transposed=False,
             _diagonal_contiguous=False,
             _skinny=False,
             _is_broadcast=first._is_broadcast and other._is_broadcast)
     
-    def _iconcat_axis_1_raw(self, mpc, other):
+    def _iconcat_axis_1_raw(self, mpc, other, refresh: bool = True):
         assert self.shape[0] == other.shape[0], "Ciphertensor: shapes missmatch while concatenating along axis 1"
-        
-        _data = []
-        for i in range(self.shape[0]):
-            self_row = self._get_rows_raw(i)
-            other_row = other._get_rows_raw(i)
-            _data.extend(Ciphertensor._concat_1_dim_raw(mpc, self_row, other_row)._data)
-        
-        self._data = _data
-    
+        self._data = Ciphertensor._flatten(Ciphertensor._concat_rows(
+            mpc, self._stored_rows(), self.shape[1], other._stored_rows(), other.shape[1],
+            self._is_broadcast, other._is_broadcast, refresh))
+
+    def _stored_rows(self) -> List[List[Ciphertext]]:
+        # The ciphertexts of each stored row (a vector's one row)
+        if self.ndim < 2:
+            return [self._data]
+        chunk = Ciphertensor._count_ciphers([self.shape[1]], self.slots)
+        return [self._data[r * chunk:(r + 1) * chunk] for r in range(self.shape[0])]
+
+    @staticmethod
+    def _concat_kind(slots: int, n1: int, n2: int) -> int:
+        # How rows of n1 and n2 values concatenate (_concat_rows), from the lengths alone: 0 along a ciphertext boundary
+        # (n1 a multiple of the slots), 1 into the room left in the first row's last ciphertext, 2 across it (moves)
+        offset = n1 % slots
+        if offset == 0:
+            return 0
+        if n2 + offset < slots:
+            return 1
+        return 2
+
+    @staticmethod
+    def _concat_moves(n1: int, n2: int) -> List[Tuple[int, int, int, int]]:
+        return [(0, 0, n1, 0), (1, 0, n2, n1)]
+
+    @staticmethod
+    def _concat_rows_masked(slots: int, first_rows: List[List[Ciphertext]], n1: int, other_rows: List[List[Ciphertext]], n2: int) -> Tuple[List[Ciphertext], List[Ciphertext]]:
+        # The ciphertexts of first's rows and of other's that _concat_rows masks (and refreshes first), apart: each is
+        # refreshed in its own tensor's mode
+        first_masked = List[Ciphertext]()
+        other_masked = List[Ciphertext]()
+        if Ciphertensor._concat_kind(slots, n1, n2) != 2:
+            return first_masked, other_masked
+        dst_len = (n1 + n2 + slots - 1) // slots
+        by_t = Ciphertensor._move_groups(slots, 2, Ciphertensor._concat_moves(n1, n2), dst_len)
+        masked = Ciphertensor._dest_masked(slots, 2, by_t, List[bool]())
+        for r in range(len(first_rows)):
+            seen = Set[int]()
+            for t in range(dst_len):
+                if not masked[t]:
+                    continue
+                for g in by_t[t]:
+                    for piece in g[1]:
+                        c = first_rows[r][piece[1]] if piece[0] == 0 else other_rows[r][piece[1]]
+                        if id(c) not in seen:
+                            seen.add(id(c))
+                            if piece[0] == 0:
+                                first_masked.append(c)
+                            else:
+                                other_masked.append(c)
+        return first_masked, other_masked
+
+    @staticmethod
+    def _concat_rows(mpc, first_rows: List[List[Ciphertext]], n1: int, other_rows: List[List[Ciphertext]], n2: int, first_broadcast: bool, other_broadcast: bool, refresh: bool = True) -> List[List[Ciphertext]]:
+        # Each stored row of first (n1 values) followed by the same stored row of other (n2 values), every row at once.
+        # A first row that ends on a ciphertext boundary takes other's ciphertexts after its own; other's values that fit
+        # into the room left in first's last ciphertext are rotated right into it (one rotation; _rotate_slots has a key
+        # for every step). Otherwise the rows are moves of slot ranges, [0, n1) of first's row to 0 and [0, n2) of
+        # other's to n1 (_move_rows: first's last ciphertext and other's ciphertexts masked, one level each), with one
+        # refresh council for every row (M-MHE-25: a shift and a mask per row took four), held whatever the number of
+        # rows, none included, so that parties holding different numbers of rows stay in step. Each source is refreshed
+        # in its own tensor's mode (a broadcast one without a council). The kind is decided by the lengths alone
+        # (_concat_kind): a direct call needs lengths of the same kind at every compute party, as getitem needs the same
+        # kind of range (the MP callers' lengths are public). With refresh off the caller refreshed what
+        # _concat_rows_masked lists, in a council of its own.
+        # CP0 does no HE: placeholders of the result's ciphertexts.
+        slots = mpc.mhe.crypto_params.params.slots()
+        kind = Ciphertensor._concat_kind(slots, n1, n2)
+        dst_len = (n1 + n2 + slots - 1) // slots
+        out = List[List[Ciphertext]](len(first_rows))
+        if mpc.pid == 0:
+            for _ in range(len(first_rows)):
+                out.append([Ciphertext.nil_ideal() for _ in range(dst_len)])
+            return out
+        if kind == 0:
+            for r in range(len(first_rows)):
+                row = first_rows[r].copy()
+                row.extend(other_rows[r])  # other's ciphertexts themselves, not copies, as before (L-342)
+                out.append(row)
+            return out
+        if kind == 1:
+            # The slots past first's last value must hold zeros, as everywhere (L-085: they are not masked here)
+            for r in range(len(first_rows)):
+                row = first_rows[r].copy()
+                if other_rows[r]:
+                    rotated = [other_rows[r][0].copy()]
+                    Ciphertensor._rotate_slots(mpc, rotated, -(n1 % slots))
+                    mpc.mhe.iadd([row[-1]], rotated)
+                out.append(row)
+            return out
+        if refresh:
+            first_masked, other_masked = Ciphertensor._concat_rows_masked(slots, first_rows, n1, other_rows, n2)
+            Ciphertensor._refresh_council(mpc, first_masked, first_broadcast, other_masked, other_broadcast)
+        sources = [[first_rows[r], other_rows[r]] for r in range(len(first_rows))]
+        return Ciphertensor._move_rows(mpc, sources, 2, Ciphertensor._concat_moves(n1, n2), dst_len, first_broadcast and other_broadcast, refresh=False)
+
+    @staticmethod
+    def _refresh_council(mpc, first: List[Ciphertext], first_broadcast: bool, other: List[Ciphertext], other_broadcast: bool):
+        # One refresh council for the per-party ciphertexts of first and other, held even when there are none (the
+        # parties need only hold the same number of councils), and a broadcast tensor's ciphertexts refreshed in the
+        # broadcast mode (the same at every party: no council)
+        params = mpc.mhe.crypto_params.params
+        per_party = List[Ciphertext]()
+        if first_broadcast:
+            mpc.mhe.rescale(first, params.default_scale)
+            mpc.mhe.bootstrap(first, True)
+        else:
+            per_party.extend(first)
+        if other_broadcast:
+            mpc.mhe.rescale(other, params.default_scale)
+            mpc.mhe.bootstrap(other, True)
+        else:
+            per_party.extend(other)
+        if not (first_broadcast and other_broadcast):
+            mpc.mhe.refresh_council(per_party)
+
     # Slices, slice assignments and rotations move ranges of slot positions between ciphertext lists (a vector, or one
     # stored row). A move (source, a, b, d) takes positions [a, b) of a source row to position d of a fresh row. A
     # destination ciphertext that is one whole, full source ciphertext and nothing else is a copy of it and keeps its

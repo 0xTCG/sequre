@@ -41,7 +41,7 @@ MPCMHE[TP]
 1. **Secret key**: Each CP generates an independent `sk_shard`. CP0 holds a zero polynomial.
 2. **Public key**: `_collective_pub_key_gen` — each party produces a CKG share from its `sk_shard` + common reference polynomial (CRP). Shares are aggregated to form a single `pk`.
 3. **Relinearization key**: `_collective_relin_key_gen` — similar round with RKG shares.
-4. **Rotation keys**: `_collective_rot_key_gen` — one RTG round per rotation index. Results are cached in debug mode (`_internal_mhe_rtks_*`).
+4. **Rotation keys**: `_collective_rot_key_gen` — one RTG round per rotation index.
 5. **Refresh protocol**: Initialized for later collective bootstrapping.
 
 ```python

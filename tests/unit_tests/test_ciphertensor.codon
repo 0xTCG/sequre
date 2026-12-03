@@ -13,6 +13,11 @@ from sequre.utils.testing import assert_eq, assert_neq, assert_eq_approx, same_a
 from sequre.utils.utils import zeros, random_floats
 from sequre.constants import ENC_DIAG, ENC_ROW, ENC_COL
 
+from sequre.types.sharetensor import Sharetensor
+
+from multiparty_testing import assert_parties_in_step, shared_storage, placeholders_intact
+from sharetensor_contract import check_contract
+
 
 def test_ciphertensor_send_receive(mpc):
     gen = mpc.mhe.crypto_params.encryptor.prng.gen
@@ -1115,6 +1120,475 @@ def test_ciphertensor_concat_offsets(mpc):
             assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor pad_with_value {rows} x 100 + {size} columns", stats.min_precision.l2 > 10, True)
 
 
+def _concat_operand(mpc, values: list[list[float]], encoding: str, cols: int) -> Ciphertensor[ckks.Ciphertext]:
+    # values (rows x cols) stored as rows x cols: row-wise, the matrix itself; column-wise (ENC_COL), its transpose, the
+    # logical cols x rows matrix. No rows: an empty tensor of 0 stored rows. Placeholders of the shape at CP0.
+    slots = mpc.mhe.crypto_params.params.slots()
+    if mpc.pid == 0 or not values:
+        tensor = Ciphertensor[ckks.Ciphertext].placeholder([len(values), cols], slots) if mpc.pid == 0 else Ciphertensor[ckks.Ciphertext](shape=[0, cols], slots=slots)
+        tensor._transposed = encoding == ENC_COL
+        return tensor
+    if encoding == ENC_COL:
+        columns = [[values[i][j] for i in range(len(values))] for j in range(cols)]
+        return Ciphertensor[ckks.Ciphertext].enc(mpc, columns, encoding=ENC_COL)
+    return Ciphertensor[ckks.Ciphertext].enc(mpc, values, encoding=ENC_ROW)
+
+
+def test_ciphertensor_concat_councils(mpc):
+    """M-MHE-25: a concatenation whose stored rows cross a ciphertext boundary refreshes the ciphertexts it masks in one
+    council per call (a shift and a mask per row took four councils a row), held at every compute party whatever its
+    rows, none included, so parties holding different numbers of rows stay in step. CP0 makes the same calls and gets
+    placeholders of the new shape without HE work (L-338)."""
+    slots = mpc.mhe.crypto_params.params.slots()
+    n1, n2 = slots - 3, 10
+    rows = [2, 0, 3][(mpc.pid - 1) % 3] if mpc.pid else 2
+    with mpc.randomness.global_stream():
+        first = random_floats((3, n1))
+        other = random_floats((3, n2))
+    own_first = [first[i] for i in range(rows)]
+    own_other = [other[i] for i in range(rows)]
+    expected = list[list[float]]()
+    for i in range(rows):
+        row = first[i].copy()
+        row.extend(other[i])
+        expected.append(row)
+    for encoding in (ENC_ROW, ENC_COL):
+        column_wise = encoding == ENC_COL
+        a = _concat_operand(mpc, own_first, encoding, n1)
+        b = _concat_operand(mpc, own_other, encoding, n2)
+        # Along the stored rows: axis 1 of a row-wise matrix, axis 0 of a column-wise one
+        axis = 0 if column_wise else 1
+        label = f"{'column-wise' if column_wise else 'row-wise'}, {rows} stored rows of {n1} + {n2}"
+        joined = a.concat(mpc, b, axis=axis)
+        extended = a.copy()
+        extended.iconcat(mpc, b, axis=axis)
+        assert_parties_in_step(mpc, f"Sequre MHE ciphertensor concat across a ciphertext, {label}")
+        want_shape = [n1 + n2, rows] if column_wise else [rows, n1 + n2]
+        assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor concat across a ciphertext, {label}: shape", joined.actual_shape, want_shape)
+        assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor iconcat across a ciphertext, {label}: shape", extended.actual_shape, want_shape)
+        if mpc.pid == 0:
+            placeholders = all(ct._nil_ideal for ct in joined._data) and len(joined._data) == rows * ((n1 + n2 + slots - 1) // slots)
+            assert_eq(f"CP0:\tSequre MHE ciphertensor concat across a ciphertext, {label}: placeholders", placeholders, True)
+        else:
+            # A reveal is a collective decryption: every compute party joins it, one without rows included
+            got = joined.reveal(mpc, T=float)
+            got_in_place = extended.reveal(mpc, T=float)
+        if mpc.pid and rows:
+            assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor concat across a ciphertext, {label}", got.T if column_wise else got, array(expected), error=1e-3)
+            assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor iconcat across a ciphertext, {label}", got_in_place.T if column_wise else got_in_place, array(expected), error=1e-3)
+
+    # Vectors of different lengths at each party, every one crossing (the same kind of concatenation at each)
+    length = n1 + (mpc.pid - 1) * slots if mpc.pid else n1
+    with mpc.randomness.global_stream():
+        long_values = random_floats((n1 + 3 * slots,))
+        tail = random_floats((n2,))
+    head = long_values[:length]
+    if mpc.pid:
+        joined = Ciphertensor[ckks.Ciphertext].enc(mpc, head).concat(mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, tail), axis=0)
+    else:
+        joined = Ciphertensor[ckks.Ciphertext].placeholder([length], slots).concat(mpc, Ciphertensor[ckks.Ciphertext].placeholder([n2], slots), axis=0)
+    assert_parties_in_step(mpc, "Sequre MHE ciphertensor vector concat across a ciphertext at lengths that differ")
+    assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor vector concat across a ciphertext at lengths that differ: shape", joined.shape, [length + n2])
+    if mpc.pid:
+        expected_vector = head.copy()
+        expected_vector.extend(tail)
+        assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor vector concat across a ciphertext at lengths that differ", joined.reveal(mpc, T=float).flatten(), array(expected_vector), error=1e-3)
+    # resize at CP0 too: placeholders of the new shape
+    resized = joined.resize(mpc, [length + n2 - 5])
+    assert_parties_in_step(mpc, "Sequre MHE ciphertensor resize")
+    assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor resize: shape", resized.shape, [length + n2 - 5])
+    if mpc.pid == 0:
+        assert_eq("CP0:\tSequre MHE ciphertensor resize: placeholders", all(ct._nil_ideal for ct in resized._data), True)
+
+
+def _shifted(values: list[list[float]], q: int) -> list[list[float]]:
+    return [[v + float(q) for v in row] for row in values]
+
+
+def test_ciphertensor_reveal_sources(mpc):
+    """M-MHE-10: CP0's reveal gives zeros of its tensor's shape, whatever the source (it raised on an empty plaintext).
+    L-334: with a compute party as the source, every compute party reveals the source's tensor, whose shape and layout
+    flags travel with its ciphertexts, a party holding an empty tensor or another shape included (it returned early, or
+    decoded the source's values into its own shape), and an empty source gives the empty result at every compute party.
+    M-MHE-16: a vector reveals as one row whatever its transposed flag. Every party in step after each reveal."""
+    slots = mpc.mhe.crypto_params.params.slots()
+    n_cp = mpc.comms.number_of_parties - 1
+    with mpc.randomness.global_stream():
+        values = random_floats((2, 3))
+    zeros_2_3 = array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+
+    own = Ciphertensor[ckks.Ciphertext].enc(mpc, _shifted(values, mpc.pid)) if mpc.pid else Ciphertensor[ckks.Ciphertext].placeholder([2, 3], slots)
+    got = own.reveal(mpc)
+    assert_parties_in_step(mpc, "Sequre MHE ciphertensor reveal, own tensors")
+    assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor reveal of each party's own tensor (zeros at CP0)", got, zeros_2_3 if mpc.pid == 0 else array(_shifted(values, mpc.pid)), error=1e-3)
+
+    for source in range(1, n_cp + 1):
+        # The source holds its 2 x 3 tensor, the next party an empty one, any other a 1 x 2 one
+        if mpc.pid == 0:
+            held = Ciphertensor[ckks.Ciphertext].placeholder([2, 3], slots)
+        elif mpc.pid == source:
+            held = Ciphertensor[ckks.Ciphertext].enc(mpc, _shifted(values, source), encoding=ENC_COL)
+        elif mpc.pid == source % n_cp + 1:
+            held = Ciphertensor[ckks.Ciphertext](slots=slots)
+        else:
+            held = Ciphertensor[ckks.Ciphertext].enc(mpc, [[9.0, 9.0]])
+        got = held.reveal(mpc, source_pid=source)
+        assert_parties_in_step(mpc, f"Sequre MHE ciphertensor reveal with CP{source} as the source")
+        assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor reveal with CP{source} (column-wise) as the source, others empty or of another shape", got, zeros_2_3 if mpc.pid == 0 else array(_shifted(values, source)), error=1e-3)
+
+    # An empty source: the empty result at every compute party
+    if mpc.pid == 0:
+        held = Ciphertensor[ckks.Ciphertext](slots=slots)
+    elif mpc.pid == 1:
+        held = Ciphertensor[ckks.Ciphertext](slots=slots)
+    else:
+        held = Ciphertensor[ckks.Ciphertext].enc(mpc, _shifted(values, mpc.pid))
+    got = held.reveal(mpc, source_pid=1)
+    assert_parties_in_step(mpc, "Sequre MHE ciphertensor reveal with an empty source")
+    assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor reveal with an empty source is empty", got.size, 0)
+
+    # A vector reveals as one row, with or without the flag
+    if mpc.pid:
+        vector = Ciphertensor[ckks.Ciphertext].enc(mpc, [1.0, 2.0, 3.0])
+        flagged = vector.copy()
+        flagged._transposed = True
+        assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor a vector reveals as one row", vector.reveal(mpc, T=float), array([[1.0, 2.0, 3.0]]), error=1e-3)
+        assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor a vector flagged transposed reveals as one row", flagged.reveal(mpc, T=float), array([[1.0, 2.0, 3.0]]), error=1e-3)
+
+
+LAYOUT_NAMES = ["R", "C", "D", "DT"]
+
+
+def _transposed_list(values: list[list[float]]) -> list[list[float]]:
+    return [[values[i][j] for i in range(len(values))] for j in range(len(values[0]))]
+
+
+def _in_layout[ctype](mpc, values: list[list[float]], layout: int) -> Ciphertensor[ctype]:
+    # values encrypted (or encoded) in a layout: row-wise, column-wise, diagonal, or the transpose's diagonal storage
+    # flagged transposed (DT)
+    if layout == 0:
+        return Ciphertensor[ctype].enc(mpc, values, encoding=ENC_ROW)
+    if layout == 1:
+        return Ciphertensor[ctype].enc(mpc, values, encoding=ENC_COL)
+    if layout == 2:
+        return Ciphertensor[ctype].enc(mpc, values, encoding=ENC_DIAG)
+    return Ciphertensor[ctype].enc(mpc, _transposed_list(values), encoding=ENC_DIAG).T
+
+
+def _layout_of(ct) -> List[bool]:
+    return [ct._transposed, ct._diagonal_contiguous, ct._skinny]
+
+
+def test_ciphertensor_layout_pairs(mpc):
+    """M-MHE-07 (fixed by H-55), M-MHE-32, L-335: an element-wise sum, difference and product of operands in any two
+    layouts (row-wise, column-wise, diagonal, diagonal flagged transposed), a ciphertext or a plaintext second operand, a
+    wide, a tall and a square shape, under no ambient encoding and under each of ENC_ROW, ENC_COL and ENC_DIAG: the
+    values against the arrays', the second operand unchanged (values and flags). The coercion's conversions name the
+    layout they go on to assume, so the ambient encoding changes nothing here (the conversions through MPC took it, and
+    under ENC_DIAG or ENC_COL their results misdescribed their storage). With no ambient encoding each pair runs at
+    every shape, one op each, by turn; under each ambient encoding each pair once, at one shape and one op by turn (the
+    ambient encoding can reach only the conversion, which every op and shape shares; half the runtime)."""
+    with mpc.randomness.global_stream():  # at every party, CP0 included: the global stream stays in step
+        wide = random_floats((3, 6))
+        tall = random_floats((6, 3))
+        square = random_floats((4, 4))
+        other_wide = random_floats((3, 6))
+        other_tall = random_floats((6, 3))
+        other_square = random_floats((4, 4))
+    if mpc.pid == 0:
+        return
+    shapes = [(wide, other_wide), (tall, other_tall), (square, other_square)]
+    ops = ["+", "-", "*"]
+    ambients = ["", ENC_ROW, ENC_COL, ENC_DIAG]
+    for t in range(len(ambients)):
+        ambient = ambients[t]
+        with mpc.default_encoding(ambient):
+            for k in range(len(shapes)):
+                x, y = shapes[k]
+                for first in range(4):
+                    for second in range(4):
+                        if ambient and (4 * first + second + t) % 3 != k:
+                            continue
+                        op = ops[(4 * first + second + k) % 3]
+                        want = [[(x[i][j] + y[i][j] if op == "+" else (x[i][j] - y[i][j] if op == "-" else x[i][j] * y[i][j])) for j in range(len(x[0]))] for i in range(len(x))]
+                        label = f"{LAYOUT_NAMES[first]} {op} {LAYOUT_NAMES[second]}, {len(x)} x {len(x[0])}, ambient '{ambient}'"
+                        a = _in_layout(mpc, x, first, ctype=ckks.Ciphertext)
+                        b = _in_layout(mpc, y, second, ctype=ckks.Ciphertext)
+                        b_flags = _layout_of(b)
+                        result = a.add(mpc, b) if op == "+" else (a.sub(mpc, b) if op == "-" else a.mul(mpc, b))
+                        assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor layout pair {label}, ciphertexts", result.reveal(mpc, T=float), array(want), error=1e-2)
+                        assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor layout pair {label}: second operand's flags", _layout_of(b), b_flags)
+                        assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor layout pair {label}: second operand unchanged", b.reveal(mpc, T=float), array(y), error=1e-3)
+                        a = _in_layout(mpc, x, first, ctype=ckks.Ciphertext)
+                        bp = _in_layout(mpc, y, second, ctype=ckks.Plaintext)
+                        bp_flags = _layout_of(bp)
+                        result = a.add(mpc, bp) if op == "+" else (a.sub(mpc, bp) if op == "-" else a.mul(mpc, bp))
+                        assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor layout pair {label}, plaintext second", result.reveal(mpc, T=float), array(want), error=1e-2)
+                        assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor layout pair {label}, plaintext second: its flags", _layout_of(bp), bp_flags)
+
+
+def test_ciphertensor_ambient_encoding(mpc):
+    """The ambient encoding is the default layout of a program's own matrix, read where one is encrypted without an
+    encoding, and nowhere else. M-MHE-13: vectors are encoded row-wise whatever it is (enc and enc_public of a vector
+    asserted under ENC_COL and ENC_DIAG, and resize's mask and the plaintext reduce_add with them); an explicit encoding
+    other than ENC_ROW for a vector still raises. M-MHE-20 (enc's part): under ENC_DIAG a matrix that diagonal storage
+    cannot hold gets the layout it gets with no default (column-wise for a tall one). L-332: a list of arrays takes its
+    matrix's shape default (a list of 3 arrays of 2 went row-wise, where the same data as an array goes column-wise).
+    M-MHE-32: a column-wise tensor's get_actual is row-wise under every ambient encoding."""
+    if mpc.pid == 0:
+        return
+    vector = [1.0, 2.0, 3.0, 4.0, 5.0]
+    tall = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0], [9.0, 10.0]]
+    arrays = [array([1.0, 2.0]), array([3.0, 4.0]), array([5.0, 6.0])]
+    for ambient in ("", ENC_ROW, ENC_COL, ENC_DIAG):
+        with mpc.default_encoding(ambient):
+            label = f"ambient '{ambient}'"
+            ct = Ciphertensor[ckks.Ciphertext].enc(mpc, vector)
+            pt = Ciphertensor[ckks.Plaintext].enc(mpc, array(vector))
+            public = Ciphertensor[ckks.Ciphertext].enc_public(mpc, vector)
+            for name, flags in (("enc", _layout_of(ct)), ("enc of a plaintext", _layout_of(pt)), ("enc_public", _layout_of(public))):
+                assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor {name} of a vector is row-wise, {label}", flags, [False, False, False])
+            assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor enc of a vector, {label}", ct.reveal(mpc, T=float), array([vector]), error=1e-3)
+            assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor resize of a vector (its mask), {label}", ct.resize(mpc, [3]).reveal(mpc, T=float), array([[1.0, 2.0, 3.0]]), error=1e-3)
+            assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor reduce_add of a plaintext vector, {label}", pt.reduce_add(mpc).decode(mpc, T=float), array([[15.0, 15.0, 15.0, 15.0, 15.0]]), error=1e-3)
+
+            t = Ciphertensor[ckks.Ciphertext].enc(mpc, tall)
+            want_flags = [False, False, False] if ambient == ENC_ROW else [True, False, False]
+            assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor enc of a tall 5 x 2 that diagonal storage cannot hold: layout, {label}", _layout_of(t), want_flags)
+            assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor enc of a tall 5 x 2, {label}", t.reveal(mpc, T=float), array(tall), error=1e-3)
+            actual = Ciphertensor[ckks.Ciphertext].enc(mpc, tall, encoding=ENC_COL).get_actual(mpc)
+            assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor get_actual of a column-wise tensor is row-wise, {label}", _layout_of(actual), [False, False, False])
+            assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor get_actual of a column-wise tensor, {label}", actual.reveal(mpc, T=float), array(tall), error=1e-3)
+
+            from_arrays = Ciphertensor[ckks.Ciphertext].enc(mpc, arrays)
+            from_array = Ciphertensor[ckks.Ciphertext].enc(mpc, array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]))
+            assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor a list of arrays takes its matrix's layout, {label}", _layout_of(from_arrays), _layout_of(from_array))
+
+    raised = False
+    try:
+        Ciphertensor[ckks.Ciphertext].enc(mpc, vector, encoding=ENC_COL)
+    except AssertionError:
+        raised = True
+    assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor a vector with an explicit column-wise encoding raises", raised, True)
+
+
+def test_ciphertensor_from_shares(mpc):
+    """M-MHE-20: Sharetensor.to_ciphertensor under an ambient ENC_DIAG stored the cyclic diagonals of any matrix, which
+    diagonal storage cannot hold for a tall one whose column count does not divide its row count (a 5 x 2 came back with
+    [0][1] holding [0][0]'s value, a 7 x 3 lost three cells): such a matrix is now row-wise, its layout with no default,
+    and an explicit ENC_DIAG for it raises at every party that calls, before the switch. The flags describe the storage
+    under every ambient encoding, a vector is row-wise, and the Sharetensor keeps its contract (the call leaves it as it
+    was). Every party in step afterwards."""
+    shapes = [(5, 2), (7, 3), (4, 2), (2, 5)]
+    for ambient in ("", ENC_ROW, ENC_COL, ENC_DIAG):
+        with mpc.default_encoding(ambient):
+            for rows, cols in shapes:
+                with mpc.randomness.global_stream():
+                    values = random_floats((rows, cols))
+                label = f"{rows} x {cols}, ambient '{ambient}'"
+                st = Sharetensor.enc(mpc, values)
+                ct = st.to_ciphertensor(mpc)
+                holdable = rows <= cols or rows % cols == 0
+                want = [False, False, False]
+                if ambient == ENC_COL:
+                    want = [True, False, False]
+                elif ambient == ENC_DIAG and holdable:
+                    want = [False, True, cols < rows]
+                assert_eq(f"CP{mpc.pid}:\tSequre MHE Sharetensor.to_ciphertensor of a {label}: layout", _layout_of(ct), want)
+                if mpc.pid:
+                    assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE Sharetensor.to_ciphertensor of a {label}", ct.reveal(mpc, T=float), array(values), error=1e-3)
+                check_contract(mpc, f"Sequre MHE Sharetensor.to_ciphertensor of a {label}: the source afterwards", st, values)
+                if not holdable:
+                    raised = False
+                    try:
+                        st.to_ciphertensor(mpc, encoding=ENC_DIAG)
+                    except ValueError:
+                        raised = True
+                    assert_eq(f"CP{mpc.pid}:\tSequre MHE Sharetensor.to_ciphertensor of a {label} with ENC_DIAG raises", raised, True)
+            vector = Sharetensor.enc(mpc, [1.0, 2.0, 3.0])
+            assert_eq(f"CP{mpc.pid}:\tSequre MHE Sharetensor.to_ciphertensor of a vector is row-wise, ambient '{ambient}'", _layout_of(vector.to_ciphertensor(mpc)), [False, False, False])
+    assert_parties_in_step(mpc, "Sequre MHE Sharetensor.to_ciphertensor")
+
+
+def _squares(values: list[list[float]]) -> list[list[float]]:
+    return [[v * v for v in row] for row in values]
+
+
+def test_ciphertensor_via_mpc_slots(mpc):
+    """M-MHE-22: via_mpc's default mode with per-party tensors. Every party calls it, a compute party holding an empty
+    tensor included (each compute party in turn), with tensors of different shapes and layouts; CP0 runs the function
+    (here a product, whose triple it deals) on a placeholder of each non-empty slot's shape and layout, which the hub
+    sends it in the round that carries its flag (CP0 ran every slot on its own tensor's shape: "List: shapes mismatch").
+    Each compute party gets its own result, an empty one for its empty tensor. L-074: exclude_parties takes PIDs (the
+    compacted list collect returns was indexed by PID). Every party in step after each call."""
+    slots = mpc.mhe.crypto_params.params.slots()
+    n_cp = mpc.comms.number_of_parties - 1
+    with mpc.randomness.global_stream():
+        values = random_floats((n_cp + 1, 3))
+    square = lambda stensor: secure_operator.mul(mpc, stensor, stensor)
+    for empty_pid in range(0, n_cp + 1):
+        # CPq holds q + 1 rows (shifted by q), column-wise at an odd q; empty_pid an empty tensor (0: none)
+        rows = mpc.pid + 1
+        own = _shifted([values[i] for i in range(rows)], mpc.pid)
+        if mpc.pid == 0:
+            held = Ciphertensor[ckks.Ciphertext].placeholder([2, 3], slots)
+        elif mpc.pid == empty_pid:
+            held = Ciphertensor[ckks.Ciphertext](slots=slots)
+        else:
+            held = Ciphertensor[ckks.Ciphertext].enc(mpc, own, encoding=(ENC_COL if mpc.pid % 2 else ENC_ROW))
+        out = held.via_mpc(mpc, square, S=Tuple[int, int])
+        label = f"CP{empty_pid} empty" if empty_pid else "none empty"
+        assert_parties_in_step(mpc, f"Sequre MHE ciphertensor via_mpc of per-party tensors, {label}")
+        revealed = out.reveal(mpc, T=float) if mpc.pid else array([[0.0]])  # collective: every compute party joins
+        if mpc.pid and mpc.pid == empty_pid:
+            assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor via_mpc of an empty tensor is empty, {label}", bool(out), False)
+        elif mpc.pid:
+            assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor via_mpc of per-party tensors of different shapes, {label}", revealed, array(_squares(own)), error=1e-2)
+
+    # exclude_parties: CP2's tensor is not switched, every other compute party's is (each tensor and CP0's 2 x 3)
+    own = _shifted([values[0], values[1]], mpc.pid)
+    held = Ciphertensor[ckks.Ciphertext].enc(mpc, own) if mpc.pid else Ciphertensor[ckks.Ciphertext].placeholder([2, 3], slots)
+    out = held.via_mpc(mpc, square, exclude_parties={2}, S=Tuple[int, int])
+    assert_parties_in_step(mpc, "Sequre MHE ciphertensor via_mpc with CP2 excluded")
+    if mpc.pid:
+        assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor via_mpc with CP2 excluded", out.reveal(mpc, T=float), array(own if mpc.pid == 2 else _squares(own)), error=1e-2)
+
+    # exclude_parties with an empty tensor at another party (the last): CP0 learns the slots in the hub's round and
+    # skips the empty one as the compute parties do (it ran foo on its own tensor for every slot not excluded, a dealt
+    # product nobody took, which the next product read: review c31-r1-5); then a dealt product at every party
+    if mpc.pid == 0:
+        held = Ciphertensor[ckks.Ciphertext].placeholder([2, 3], slots)
+    elif mpc.pid == n_cp:
+        held = Ciphertensor[ckks.Ciphertext](slots=slots)
+    else:
+        held = Ciphertensor[ckks.Ciphertext].enc(mpc, own)
+    out = held.via_mpc(mpc, square, exclude_parties={1}, S=Tuple[int, int])
+    shared = Sharetensor.enc(mpc, values)
+    product = secure_operator.mul(mpc, shared, shared)
+    assert_parties_in_step(mpc, f"Sequre MHE ciphertensor via_mpc with CP1 excluded and CP{n_cp} empty, then a product")
+    revealed_product = product.reveal(mpc)
+    revealed = out.reveal(mpc, T=float) if mpc.pid else array([[0.0]])  # collective: every compute party joins
+    if mpc.pid == n_cp:
+        assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor via_mpc with CP1 excluded: the empty tensor stays empty", bool(out), False)
+    elif mpc.pid:
+        assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor via_mpc with CP1 excluded and CP{n_cp} empty", revealed, array(own if mpc.pid == 1 else _squares(own)), error=1e-2)
+        assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE a product after via_mpc with CP1 excluded and CP{n_cp} empty", revealed_product, array(_squares(values)), error=1e-2)
+
+
+def test_ciphertensor_via_mpc_broadcast_flags(mpc):
+    """Reviews c31-r1-4, c31-r2-1: via_mpc's default mode of a tensor flagged broadcast at some compute parties only
+    (the hub alone, or another party alone) breaks the caller's promise that a broadcast tensor is the same at every
+    compute party, its flag included. Debug builds refuse it at every party, CP0 included, told in the hub's round
+    (which carries the flags then, instead of the slots; CP0 waited there and crashed when the compute parties raised),
+    before any switch. Every party in step afterwards, and a call with the flags alike passes. Release builds do not
+    check."""
+    if not __debug__:
+        return
+    slots = mpc.mhe.crypto_params.params.slots()
+    with mpc.randomness.global_stream():  # at every party: the global stream stays in step
+        values = random_floats((2, 3))
+    square = lambda stensor: secure_operator.mul(mpc, stensor, stensor)
+    for flagged_at in (mpc.comms.hub_pid, mpc.comms.hub_pid % (mpc.comms.number_of_parties - 1) + 1):
+        label = f"Sequre MHE ciphertensor via_mpc of a tensor flagged broadcast at CP{flagged_at} only"
+        if mpc.pid == 0:
+            held = Ciphertensor[ckks.Ciphertext].placeholder([2, 3], slots)
+        else:
+            held = Ciphertensor[ckks.Ciphertext].enc(mpc, values)
+            held._is_broadcast = mpc.pid == flagged_at
+        message = ""
+        try:
+            held.via_mpc(mpc, square, S=Tuple[int, int])
+        except ValueError as e:
+            message = e.message
+        assert_eq(f"CP{mpc.pid}:\t{label}: refused at every party, CP0 included", message.startswith("Ciphertensor: via_mpc of a tensor flagged broadcast at some compute parties only"), True)
+        assert_parties_in_step(mpc, label)
+    if mpc.pid == 0:
+        held = Ciphertensor[ckks.Ciphertext].placeholder([2, 3], slots)
+    else:
+        held = Ciphertensor[ckks.Ciphertext].enc(mpc, values)
+    out = held.via_mpc(mpc, square, S=Tuple[int, int])
+    assert_parties_in_step(mpc, "Sequre MHE ciphertensor via_mpc after the refusals")
+    if mpc.pid:
+        assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor via_mpc after the refusals", out.reveal(mpc, T=float), array(_squares(values)), error=1e-2)
+
+
+def _extend_refused(mpc, a: Ciphertensor[ckks.Ciphertext], b: Ciphertensor[ckks.Ciphertext]) -> bool:
+    refused = False
+    data = [c for c in a._data]  # the same ciphertexts (list.copy() is deep in Sequre)
+    try:
+        a.extend(mpc, b)
+    except NotImplementedError:
+        refused = len(a._data) == len(data) and all(a._data[i] is data[i] for i in range(len(data)))  # before any work
+    return refused
+
+
+def test_ciphertensor_extend_diagonal(mpc):
+    """M-MHE-24: extend of diagonal storages. Parts flagged transposed (the transposes of wide diagonal storages, n x m)
+    whose first part's width n divides stack by their stored rows, and are right; every other
+    diagonal case raises NotImplementedError before any work (the square branch and the untransposed parts gave values
+    in the wrong cells, and parts of other row counts failed an assertion)."""
+    with mpc.randomness.global_stream():  # at every party, CP0 included: the global stream stays in step
+        x1 = random_floats((4, 2))
+        x2 = random_floats((6, 2))
+        x3 = random_floats((3, 2))
+        sq1 = random_floats((3, 3))
+        sq2 = random_floats((3, 3))
+    if mpc.pid == 0:
+        return
+    stacked = Ciphertensor[ckks.Ciphertext].enc(mpc, _transposed_list(x1), encoding=ENC_DIAG).T
+    stacked.extend(mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, _transposed_list(x2), encoding=ENC_DIAG).T)
+    want = x1.copy()
+    want.extend(x2)
+    assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor extend of diagonal storages flagged transposed (4 x 2 and 6 x 2)", stacked.reveal(mpc, T=float), array(want), error=1e-3)
+    # The second part's stored width need not divide: its diagonals continue the first's (cyclic_diag's row index is
+    # (j + idx) mod n)
+    stacked = Ciphertensor[ckks.Ciphertext].enc(mpc, _transposed_list(x1), encoding=ENC_DIAG).T
+    stacked.extend(mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, _transposed_list(x3), encoding=ENC_DIAG).T)
+    want = x1.copy()
+    want.extend(x3)
+    assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor extend of diagonal storages flagged transposed (4 x 2 and 3 x 2)", stacked.reveal(mpc, T=float), array(want), error=1e-3)
+    assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor extend of a square diagonal storage is refused before any work",
+              _extend_refused(mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, sq1, encoding=ENC_DIAG), Ciphertensor[ckks.Ciphertext].enc(mpc, sq2, encoding=ENC_DIAG)), True)
+    assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor extend of untransposed diagonal storages is refused before any work",
+              _extend_refused(mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, _transposed_list(x1), encoding=ENC_DIAG), Ciphertensor[ckks.Ciphertext].enc(mpc, _transposed_list(x2), encoding=ENC_DIAG)), True)
+    assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor extend of a transposed diagonal storage whose stored rows do not divide its width is refused",
+              _extend_refused(mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, _transposed_list(x3), encoding=ENC_DIAG).T, Ciphertensor[ckks.Ciphertext].enc(mpc, _transposed_list(x2), encoding=ENC_DIAG).T), True)
+
+
+def test_ciphertensor_placeholder_storage(mpc):
+    """M-MHE-18: Ciphertensor operations that meet placeholders (nil-ideal ciphertexts) leave no two ciphertexts sharing
+    polynomials, change no operand that is not their output, and leave the placeholders placeholders: a sum, a
+    difference and a product with a placeholder tensor on either side, a negation, a rotation, and set (a move: pass a
+    copy to keep the value)."""
+    if mpc.pid == 0:
+        return
+    slots = mpc.mhe.crypto_params.params.slots()
+    values = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+    for op in ("+", "-", "*"):
+        real = Ciphertensor[ckks.Ciphertext].enc(mpc, values)
+        placeholder = Ciphertensor[ckks.Ciphertext].placeholder([2, 3], slots)
+        forward = real.add(mpc, placeholder) if op == "+" else (real.sub(mpc, placeholder) if op == "-" else real.mul(mpc, placeholder))
+        backward = placeholder.add(mpc, real) if op == "+" else (placeholder.sub(mpc, real) if op == "-" else placeholder.mul(mpc, real))
+        tensors = [real, placeholder, forward, backward]
+        assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor {op} with a placeholder: no shared polynomials", shared_storage(tensors), 0)
+        assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor {op} with a placeholder: the placeholder stays one", placeholders_intact(placeholder), True)
+        assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor {op} with a placeholder: the operand unchanged", real.reveal(mpc, T=float), array(values), error=1e-3)
+        if op != "*":
+            # A write into the result reaches no operand
+            mpc.mhe.iadd(forward._data, forward._data)
+            assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor {op} with a placeholder: a write into the result leaves the operand", real.reveal(mpc, T=float), array(values), error=1e-3)
+    placeholder = Ciphertensor[ckks.Ciphertext].placeholder([2, 3], slots)
+    negated = placeholder.neg(mpc)
+    rotated = placeholder.rotate(mpc, 1)
+    assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor negation and rotation of a placeholder: fresh placeholders", placeholders_intact(negated) and placeholders_intact(rotated) and placeholders_intact(placeholder) and all(negated._data[i] is not placeholder._data[i] for i in range(len(negated._data))), True)
+    target = Ciphertensor[ckks.Ciphertext].placeholder([2, 3], slots)
+    kept = Ciphertensor[ckks.Ciphertext].enc(mpc, values)
+    target.set(kept.copy())
+    mpc.mhe.iadd(target._data, target._data)
+    assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor set of a copy: no shared polynomials", shared_storage([target, kept]), 0)
+    assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor set of a copy leaves the original", kept.reveal(mpc, T=float), array(values), error=1e-3)
+
+
 def test_ciphertensor_pad_with_value(mpc):
     """H-16: pad_with_value along both axes of a wide (row-wise) and a tall (column-wise) tensor. Axis 0 built the
     axis-1 appendix (a missing else), the appendix took the stored shape rather than the logical one, and it was
@@ -1818,6 +2292,15 @@ def test_ciphertensor(mpc):
     test_ciphertensor_lazy_rescaling(mpc, 7 ,7)
     test_ciphertensor_arithmetics(mpc)
     test_ciphertensor_concat_offsets(mpc)
+    test_ciphertensor_concat_councils(mpc)
+    test_ciphertensor_reveal_sources(mpc)
+    test_ciphertensor_layout_pairs(mpc)
+    test_ciphertensor_ambient_encoding(mpc)
+    test_ciphertensor_from_shares(mpc)
+    test_ciphertensor_via_mpc_slots(mpc)
+    test_ciphertensor_via_mpc_broadcast_flags(mpc)
+    test_ciphertensor_extend_diagonal(mpc)
+    test_ciphertensor_placeholder_storage(mpc)
     test_ciphertensor_pad_with_value(mpc)
     test_ciphertensor_extend_chunks(mpc)
     test_ciphertensor_sum_slots(mpc)

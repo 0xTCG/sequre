@@ -59,7 +59,6 @@ from sequre.lattiseq.drlwe import \
 from sequre.lattiseq.utils import new_prng
 from sequre.lattiseq.exact_encoder import ExactEncoder, new_exact_encoder
 from sequre.utils.utils import zeros_vec, ones_vec, one_hot_vector, random_floats
-from sequre.utils.io import is_cached, read_cache, store_cache
 from sequre.utils.unset import unset
 from sequre.constants import LATTISEQ_SIGMA_SMUDGE, LATTISEQ_DEFAULT_SIGMA, LATTISEQ_ROTATION_KEYS_COUNT, mpc_uint, MPC_NBIT_F, \
     MPC_NBIT_K, MPC_MODULUS_BITS, MPC_MERSENNE_OFFSET, MPC_FIELD_SIZE, MPC_RING_SIZE, MHE_MPC_SWITCH_LAMBDA, \
@@ -219,16 +218,10 @@ class MPCMHE[TP]:
         print(f"CP{self.pid}:\tMHE generating relinearization key ...")
         rlk = self._collective_relin_key_gen(params, sk_shard, self.crp_gen)
         
-        rot_keys_cache_path = f"_internal_mhe_rtks_{self.comms.number_of_parties}_CPs"
-        if DEBUG and is_cached(rot_keys_cache_path, self.pid):
-            print(f"CP{self.pid}:\tReading MHE rotation keys from cache ... ")
-            rtks = read_cache(rot_keys_cache_path, self.pid)
-        else:
-            print(f"CP{self.pid}:\tMHE generating rotation keys ... ")
-            rtks = self._collective_rot_key_gen(
-                params, sk_shard, self.crp_gen,
-                generate_rot_keys(params.slots(), LATTISEQ_ROTATION_KEYS_COUNT))
-            if DEBUG: store_cache(rtks, rot_keys_cache_path, self.pid)
+        print(f"CP{self.pid}:\tMHE generating rotation keys ... ")
+        rtks = self._collective_rot_key_gen(
+            params, sk_shard, self.crp_gen,
+            generate_rot_keys(params.slots(), LATTISEQ_ROTATION_KEYS_COUNT))
 
         self.crypto_params.initialize(sk_shard, pk, rlk, rtks, prec)
         self.refresh_protocol = new_refresh_protocol(params, self.bootstrap_log_bound, LATTISEQ_DEFAULT_SIGMA)
@@ -277,6 +270,9 @@ class MPCMHE[TP]:
         if self.pid == 0:
             return new_additive_share_bigint(parameters, parameters.log_slots)
 
+        # The hub's ciphertext at every compute party. broadcast_from gives the hub its own object back: the hub copies
+        # it before the drop below, so that the caller's ciphertext keeps its level (M-MHE-09); the other compute
+        # parties received a copy of their own and drop it in place (review c31-r2-5)
         ct = self.comms.broadcast_from(ct, hub_pid)
 
         level_start = ct.level()
@@ -286,10 +282,16 @@ class MPCMHE[TP]:
                 self.bootstrap_min_level < parameters.max_level()
                 ), f"E2S: Not enough levels to ensure correctness and 128 security.\n\tCurrent cipher level {level_start}.\n\tMin required level {self.bootstrap_min_level}.\n\tMax possible level for the selected parameters: {parameters.max_level()}\n"
         
-        self.crypto_params.evaluator.drop_level(ct, ct.level() - self.bootstrap_min_level - 1)
+        # Dropped to one level above the bootstrap level; a ciphertext at the bootstrap level as it is (a drop by -1
+        # added a zero RNS row to it)
+        if ct.level() > self.bootstrap_min_level + 1:
+            if self.pid == hub_pid:
+                ct = self.crypto_params.evaluator.drop_level_new(ct, ct.level() - self.bootstrap_min_level - 1)
+            else:
+                self.crypto_params.evaluator.drop_level(ct, ct.level() - self.bootstrap_min_level - 1)
 
         e2s_protocol = new_e2s_protocol(parameters, 3.2)
-        public_e2s_share = e2s_protocol.allocate_share(level_start)
+        public_e2s_share = e2s_protocol.allocate_share(ct.level())
         secret_share = new_additive_share_bigint(parameters, parameters.log_slots)
         
         e2s_protocol.gen_share(
@@ -314,6 +316,11 @@ class MPCMHE[TP]:
     def additive_plaintext_to_cipher(self, secret_share: AdditiveShareBigint, hub_pid: int) -> Ciphertext:
         parameters = self.crypto_params.params
         cipher_level = parameters.max_level()
+
+        # CP0 holds no share and takes no part: it gets what the compute parties other than the hub get, a zero
+        # ciphertext, before anything is sent or read from the common reference (M-MHE-08)
+        if self.pid == 0:
+            return new_ciphertext(parameters, 1, cipher_level, parameters.default_scale)
 
         assert (self.bootstrap_safe and
                 self.bootstrap_min_level <= cipher_level and
@@ -354,7 +361,8 @@ class MPCMHE[TP]:
               the same, or ones collected from their holder); every compute party gets the plaintexts, each decrypting
               its own copy. The hub's copy is no longer sent first (it healed copies that per-party refreshes had left
               apart, which M-MHE-26 removed); debug builds check that the copies are the same.
-        CP0 holds no key share and takes no part: it gets an empty plaintext per ciphertext of its own x.
+        CP0 holds no key share and takes no part: it gets an empty plaintext per ciphertext of its own x, which decode
+        gives as zeros.
         """
         assert source_pid != 0, "MPCMHE: CP0 holds no ciphertexts to decrypt (source_pid 0)"
         assert source_pid > -3, f"MPCMHE: Invalid source PID: {source_pid}"
@@ -432,9 +440,14 @@ class MPCMHE[TP]:
         return out
     
     def decode[dtype](self, enc: list[Plaintext]) -> list[dtype]:
+        # A plaintext without a polynomial (CP0's decryption, a nil-ideal plaintext) decodes to zeros (M-MHE-10)
         data_decoded = []
+        slots = self.crypto_params.params.slots()
 
         for plaintext in enc:
+            if not plaintext.value:
+                data_decoded.extend([dtype(0) for _ in range(slots)])
+                continue
             val = self.crypto_params.encoder.decode(plaintext, self.crypto_params.params.log_slots)
             if isinstance(dtype, int):
                 data_decoded.extend([int(float(c).round_half_away()) for c in val])

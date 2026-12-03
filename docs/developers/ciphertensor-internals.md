@@ -48,9 +48,7 @@ The `enc` static method selects between three strategies:
 @staticmethod
 def enc(mpc, data, padding=0, encoding=""):
     if not encoding:
-        encoding = mpc.default_ciphertensor_encoding
-    if not encoding:
-        encoding = ENC_ROW if data.shape[0] <= data.shape[-1] else ENC_COL
+        encoding = Ciphertensor._ambient_encoding(mpc, data.shape[0], data.shape[-1])
     ...
 ```
 

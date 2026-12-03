@@ -810,6 +810,93 @@ def test_constants_out_of_place(params, encoder, encryptor, decryptor, evaluator
     assert_eq(f"Lattiseq add_const_new, sub_const_new and add_const out of place are right ({e_add:.1e}, {e_sub:.1e}, {e_out:.1e}) and leave their input ({e_input:.1e})", max(max(e_add, e_sub), max(e_out, e_input)) < 1e-5, True)
 
 
+def shared_polynomials(cts: List[ckks.Ciphertext]) -> int:
+    # How many polynomial buffers two distinct ciphertexts among cts share (the same ciphertext listed twice shares
+    # nothing with itself)
+    owners = Dict[int, int]()
+    shared = 0
+    for ct in cts:
+        for poly in ct.value:
+            if poly._ndarray.size == 0:
+                continue
+            address = int(poly._ndarray._data.as_byte())
+            if address in owners and owners[address] != id(ct):
+                shared += 1
+            owners[address] = id(ct)
+    return shared
+
+
+def fresh_nil(ct) -> bool:
+    return ct._nil_ideal and len(ct.value) == 0
+
+
+def test_nil_ideal_storage(params, encoder, encryptor, decryptor, evaluator):
+    """M-MHE-18: no two ciphertexts share polynomials after an operation with a placeholder, and no operation changes a
+    ciphertext that is not its output. nil_ideal() gives a fresh placeholder each call (there was one global for each
+    type, which an operation writing into it changed for every holder); an addition into or with a placeholder copies
+    the other operand's polynomials (it took its list); the _new forms return a copy or a fresh placeholder, never an
+    input; to_nil_ideal gives the ciphertext an empty list of its own."""
+    n = params.slots()
+    v = scale_test_values(n, 10)
+    w = scale_test_values(n, 11)
+    top = params.max_level()
+    d = params.default_scale
+    a = encrypt_at(params, encoder, encryptor, v, top, d)
+    pt = ckks.new_plaintext(params, top, d)
+    encoder.encode(w, pt, params.log_slots)
+    doubled = [complex(2.0 * x.real, 0.0) for x in v]
+
+    def a_unchanged() -> bool:
+        return max_relative_error(encoder.decode(decryptor.decrypt_new(a), params.log_slots), v) < 1e-5
+
+    first = ckks.Ciphertext.nil_ideal()
+    second = ckks.Ciphertext.nil_ideal()
+    plain_first = ckks.Plaintext.nil_ideal()
+    plain_second = ckks.Plaintext.nil_ideal()
+    assert_eq("Lattiseq nil_ideal() gives a fresh placeholder each call", first is not second and plain_first is not plain_second and fresh_nil(first) and fresh_nil(second) and plain_first._nil_ideal and plain_first.value._ndarray.size == 0, True)
+
+    # Into a placeholder: the receiver takes a copy, and a later write into it leaves the operand as it was
+    out = ckks.Ciphertext.nil_ideal()
+    evaluator.add(out, a, out)
+    copied = shared_polynomials([a, out]) == 0 and not out._nil_ideal
+    evaluator.add(out, out, out)
+    right = max_relative_error(encoder.decode(decryptor.decrypt_new(out), params.log_slots), doubled) < 1e-5
+    assert_eq("Lattiseq add into a placeholder copies the operand's polynomials, and a write into the result leaves the operand", copied and right and a_unchanged() and fresh_nil(ckks.Ciphertext.nil_ideal()), True)
+
+    # With a placeholder as the second operand, into another ciphertext
+    out = encrypt_at(params, encoder, encryptor, w, top, d)
+    evaluator.add(a, ckks.Ciphertext.nil_ideal(), out)
+    copied = shared_polynomials([a, out]) == 0
+    evaluator.add(out, out, out)
+    assert_eq("Lattiseq add of a placeholder copies the other operand's polynomials", copied and a_unchanged(), True)
+    out = encrypt_at(params, encoder, encryptor, w, top, d)
+    evaluator.sub(a, ckks.Ciphertext.nil_ideal(), out)
+    copied = shared_polynomials([a, out]) == 0
+    evaluator.add(out, out, out)
+    assert_eq("Lattiseq sub of a placeholder copies the other operand's polynomials", copied and a_unchanged(), True)
+
+    # A plaintext into a placeholder
+    out = ckks.Ciphertext.nil_ideal()
+    evaluator.add(out, pt, out)
+    assert_eq("Lattiseq add of a plaintext into a placeholder copies the plaintext's polynomial", len(out.value) > 0 and int(out.value[0]._ndarray._data.as_byte()) != int(pt.value._ndarray._data.as_byte()), True)
+
+    # The _new forms: a copy or a fresh placeholder, never an input
+    nil = ckks.Ciphertext.nil_ideal()
+    results = [evaluator.add_new(nil, a), evaluator.add_new(a, nil), evaluator.sub_new(a, nil)]
+    for r in results:
+        evaluator.add(r, r, r)
+    news = [evaluator.neg_new(nil), evaluator.rotate_new(nil, 1), evaluator.drop_level_new(nil, 1), evaluator.add_const_new(nil, 0.0)]
+    fresh = all(r is not nil and fresh_nil(r) for r in news) and len(set([id(r) for r in news])) == len(news)
+    assert_eq("Lattiseq add_new and sub_new with a placeholder return a copy, and the unary _new forms a fresh placeholder", all(r is not a for r in results) and shared_polynomials([a, results[0], results[1], results[2]]) == 0 and a_unchanged() and fresh and fresh_nil(nil), True)
+
+    # to_nil_ideal: a new empty list, not one another ciphertext holds
+    x = encrypt_at(params, encoder, encryptor, w, top, d)
+    y = encrypt_at(params, encoder, encryptor, w, top, d)
+    x.to_nil_ideal()
+    y.to_nil_ideal()
+    assert_eq("Lattiseq to_nil_ideal gives the ciphertext an empty list of its own", fresh_nil(x) and fresh_nil(y) and x.value is not y.value, True)
+
+
 def crt_wrong_coefficients(literal, level: int) -> int:
     # poly_to_bigint_lvl of a polynomial with residues near the top of each modulus (every other coefficient: the
     # worst case for the CRT sum) and random ones, checked residue by residue
@@ -967,6 +1054,7 @@ def test_he():
     test_add_scale_matching(params, encoder, encryptor, decryptor, evaluator)
     test_check_binary_ntt(params, encoder, encryptor, evaluator)
     test_constants_out_of_place(params, encoder, encryptor, decryptor, evaluator)
+    test_nil_ideal_storage(params, encoder, encryptor, decryptor, evaluator)
     test_crt_long_chains()
     test_crt_every_level()
     test_e2s_bound()
