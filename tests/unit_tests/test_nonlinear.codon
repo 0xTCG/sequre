@@ -8,7 +8,9 @@ from sequre.constants import *
 from numpy import array
 from sequre.lattiseq.ckks import Ciphertext
 from sequre.types.sharetensor import Sharetensor
-from sequre.types.ciphertensor import Ciphertensor
+from sequre.types.ciphertensor import Ciphertensor, VIA_MPC_EACH, VIA_MPC_ELEMENT_WISE, VIA_MPC_ROW_WISE
+from sequre.stdlib.learn.neural_net.loss import clipped_log
+from sharetensor_contract import check_contract
 from sequre.types.multiparty_aggregate import MPA
 from sequre.types.multiparty_union import MPU
 from sequre.types.utils import double_to_fp, fp_to_double
@@ -18,6 +20,8 @@ from sequre.decor import (
     linspace, cheb2poly, poly_eval, taylor_coeffs, fourier_coeffs, decor_error_bound, trig_error_bound, via_decor,
     via_taylor, via_fourier, ring_gt, decor_gt, decor_mul_inv)
 import sequre.stdlib.nonlinear as nl
+import secure_operator
+from sequre.utils.utils import random_floats
 
 from multiparty_testing import unequal_ratios, own_rows, partition, encrypted_at, assert_parties_in_step
 
@@ -673,6 +677,151 @@ def test_auto(mpc, modulus: mpc_uint):
     _refuses(mpc, f"nonlinear sigmoid (auto) on (-30, 30) in plaintext", lambda: nl.sigmoid(mpc, [0.5], interval=(-30.0, 30.0)))
 
 
+def _own_matrix(mpc, values: List[List[float]], rows: int, cols: int, lo: float, hi: float) -> List[List[float]]:
+    # This party's rows x cols block of values (shifted by its PID), mapped into [lo, hi]
+    out = List[List[float]](rows)
+    for i in range(rows):
+        out.append([lo + (hi - lo) * values[(i + mpc.pid) % len(values)][(j + mpc.pid) % len(values[0])] for j in range(cols)])
+    return out
+
+
+def _joined_against_each(mpc, label: str, held: Ciphertensor[Ciphertext], probe: Sharetensor, foo, each_call, joined_call, want, error: float, saved: int):
+    # The joined call (the library's) against foo per party (VIA_MPC_EACH) on the same tensor: each party's result
+    # against the other and against plaintext, the layouts alike; the per-party loop opens `saved` more runs of foo than
+    # the joined call (the switches open nothing: foo's openings measured on a Sharetensor probe); every party in step
+    # A fresh probe at every call: a Sharetensor keeps the Beaver partition a product computed on it, so a later run of
+    # foo on the same probe opens one fewer (clipped_log's clip: 133 openings, then 132)
+    fresh = Sharetensor(probe.share.copy(), probe.modulus)
+    fresh.fp = True
+    r0 = mpc.stats.rounds
+    foo(fresh)
+    foo_openings = mpc.stats.rounds - r0
+    r0 = mpc.stats.rounds
+    joined = joined_call(held)
+    joined_openings = mpc.stats.rounds - r0
+    r0 = mpc.stats.rounds
+    each = each_call(held)
+    each_openings = mpc.stats.rounds - r0
+    assert_parties_in_step(mpc, label)
+    revealed_joined = joined.reveal(mpc, T=float) if mpc.pid else array([[0.0]])  # collective: every compute party joins
+    revealed_each = each.reveal(mpc, T=float) if mpc.pid else array([[0.0]])
+    if mpc.pid and held:
+        assert_eq(f"CP{mpc.pid}:\t{label}: the joined result's layout as the per-party one's", (joined._transposed, joined._diagonal_contiguous), (each._transposed, each._diagonal_contiguous))
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}: joined against per party", revealed_joined, revealed_each, error=error)
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed_joined, want, error=error)
+    elif mpc.pid:
+        assert_eq(f"CP{mpc.pid}:\t{label}: an empty tensor's result is empty", bool(joined) or bool(each), False)
+    if mpc.pid:
+        assert_eq(f"CP{mpc.pid}:\t{label}: openings per party {each_openings}, joined {joined_openings}, foo {foo_openings}", (each_openings - joined_openings, foo_openings > 0), (saved * foo_openings, True))
+
+
+def test_joined_shares_contract(mpc):
+    """M-MHE-23: the shares via_mpc joins for an element-wise or a row-wise function, and its cut of the result back into
+    each slot's part, keep the Sharetensor contract: fixed point, the joined values in order, no partition; every part
+    holds its slot's values and shape. Three slots of 2 x 3, 1 x 3 and 3 x 3 (flattened and concatenated, or rows
+    stacked), and vectors of 2, 5 and 1 entries."""
+    blocks = [[[0.5, -1.0, 0.25], [1.5, 0.0, -0.75]], [[2.0, -2.0, 0.125]], [[0.0, 1.0, -1.0], [0.5, 0.5, 0.5], [-0.25, 0.75, 1.25]]]
+    pieces = [Sharetensor.enc(mpc, block) for block in blocks]
+    for piece in pieces:
+        piece.fp = True
+    flat = Ciphertensor._join_shares(pieces, True)
+    check_contract(mpc, "via_mpc's element-wise join of three matrices", flat, [v for block in blocks for row in block for v in row])
+    stacked = Ciphertensor._join_shares(pieces, False)
+    check_contract(mpc, "via_mpc's row-wise join of three matrices", stacked, [row for block in blocks for row in block])
+    for k, part in enumerate(Ciphertensor._split_shares(flat, pieces, True, S=Tuple[int, int])):
+        check_contract(mpc, f"via_mpc's cut of an element-wise result, slot {k}", part, blocks[k])
+        assert_eq(f"CP{mpc.pid}:\tvia_mpc's cut of an element-wise result, slot {k}: its shape", part.shape, [len(blocks[k]), 3])
+    for k, part in enumerate(Ciphertensor._split_shares(stacked, pieces, False, S=Tuple[int, int])):
+        check_contract(mpc, f"via_mpc's cut of a row-wise result, slot {k}", part, blocks[k])
+    vectors = [[0.5, -0.5], [1.0, 2.0, -3.0, 0.25, 0.0], [-1.5]]
+    vector_pieces = [Sharetensor.enc(mpc, vector) for vector in vectors]
+    for piece in vector_pieces:
+        piece.fp = True
+    joined = Ciphertensor._join_shares(vector_pieces, True)
+    check_contract(mpc, "via_mpc's element-wise join of three vectors", joined, [v for vector in vectors for v in vector])
+    for k, part in enumerate(Ciphertensor._split_shares(joined, vector_pieces, True, S=Tuple[int])):
+        check_contract(mpc, f"via_mpc's cut of an element-wise vector result, slot {k}", part, vectors[k])
+    assert_parties_in_step(mpc, "via_mpc's joins and cuts")
+
+
+def test_ciphertensor_joined(mpc):
+    """M-MHE-23: via_mpc runs an element-wise or a row-wise function once, on every compute party's shares joined
+    (flattened and concatenated, or rows stacked), and switches each result back to its owner alone. Each library caller
+    against the per-party loop (VIA_MPC_EACH) on the same per-party tensors: Decor's sigmoid, a polynomial, a clipped
+    approximation, the clipped log of the losses (element-wise), softmax of a matrix and a product by a public matrix
+    through MPC (row-wise). The tensors differ between the parties: row counts (CPq q + 1 rows), layouts (column-wise at
+    odd PIDs), column counts under an element-wise function, and each compute party in turn holds an empty tensor; under
+    a row-wise function column counts that differ take the loop. The joined call opens one run of the function, the loop
+    one per tensor held. Every party in step after each call."""
+    slots = mpc.mhe.crypto_params.params.slots()
+    n_cp = mpc.comms.number_of_parties - 1
+    with mpc.randomness.global_stream():
+        values = [[float(int(v * 1000.0)) / 1000.0 for v in row] for row in random_floats((n_cp + 2, 8), scale=1)]
+        public = array(random_floats((4, 3), scale=1))
+    coeffs = [0.5, -0.25, 0.125]
+    probe = Sharetensor.enc(mpc, [[0.25, 0.5, 0.75, 0.5], [0.5, 0.25, 0.5, 0.75]])
+    probe.fp = True
+    sigmoid_fn = lambda st: nl.sigmoid(mpc, st, method=METHOD_DECOR)
+    polynomial_fn = lambda st: nl.polynomial(mpc, st, coeffs, (-2.0, 2.0))
+    approx_fn = lambda st: nl.approx(mpc, st, math.exp, (-1.0, 1.0), clip=True)
+    log_fn = lambda st: clipped_log(mpc, st, 0.05)
+    softmax_fn = lambda st: nl.softmax(mpc, st)
+    product_fn = lambda st: secure_operator.matmul(mpc, st, public)
+    for empty_pid in range(0, n_cp + 1):
+        holders = n_cp - (1 if empty_pid else 0)
+        for same_columns in (True, False):
+            cols = 4 if same_columns else 3 + mpc.pid
+            own = _own_matrix(mpc, values, mpc.pid + 1, cols, -2.0, 2.0)
+            unit = _own_matrix(mpc, values, mpc.pid + 1, cols, 0.1, 0.9)
+            held = Ciphertensor[Ciphertext].placeholder([2, cols], slots)
+            held_unit = Ciphertensor[Ciphertext].placeholder([2, cols], slots)
+            if mpc.pid == empty_pid and mpc.pid:
+                held = Ciphertensor[Ciphertext](slots=slots)
+                held_unit = Ciphertensor[Ciphertext](slots=slots)
+            elif mpc.pid:
+                held = Ciphertensor[Ciphertext].enc(mpc, own, encoding=(ENC_COL if mpc.pid % 2 else ENC_ROW))
+                held_unit = Ciphertensor[Ciphertext].enc(mpc, unit, encoding=(ENC_COL if mpc.pid % 2 else ENC_ROW))
+            case = f"{'CP' + str(empty_pid) + ' empty' if empty_pid else 'none empty'}, {'the same' if same_columns else 'different'} column counts"
+            _joined_against_each(mpc, f"nonlinear sigmoid (Decor) of per-party Ciphertensors, {case}", held, probe, sigmoid_fn,
+                                 lambda x: x.via_mpc(mpc, lambda st: nl.sigmoid(mpc, st, method=METHOD_DECOR), S=Tuple[int, int]),
+                                 lambda x: nl.sigmoid(mpc, x, method=METHOD_DECOR),
+                                 array([[1.0 / (1.0 + math.exp(-v)) for v in row] for row in own]), 1e-2, holders - 1)
+            _joined_against_each(mpc, f"nonlinear polynomial of per-party Ciphertensors, {case}", held, probe, polynomial_fn,
+                                 lambda x: x.via_mpc(mpc, lambda st: nl.polynomial(mpc, st, coeffs, (-2.0, 2.0)), S=Tuple[int, int]),
+                                 lambda x: nl.polynomial(mpc, x, coeffs, (-2.0, 2.0)),
+                                 array([[coeffs[0] + coeffs[1] * v + coeffs[2] * v * v for v in row] for row in own]), 1e-2, holders - 1)
+            _joined_against_each(mpc, f"nonlinear approx (clipped) of per-party Ciphertensors, {case}", held, probe, approx_fn,
+                                 lambda x: x.via_mpc(mpc, lambda st: nl.approx(mpc, st, math.exp, (-1.0, 1.0), clip=True), S=Tuple[int, int]),
+                                 lambda x: nl.approx(mpc, x, math.exp, (-1.0, 1.0), clip=True),
+                                 array([[math.exp(min(max(v, -1.0), 1.0)) for v in row] for row in own]), 2e-2, holders - 1)
+            _joined_against_each(mpc, f"clipped_log of per-party Ciphertensors, {case}", held_unit, probe, log_fn,
+                                 lambda x: x.via_mpc(mpc, lambda st: clipped_log(mpc, st, 0.05), S=Tuple[int, int]),
+                                 lambda x: clipped_log(mpc, x, 0.05),
+                                 array([[math.log(v) for v in row] for row in unit]), 1e-2, holders - 1)
+            # Row-wise: joined where the column counts agree, the loop otherwise
+            _joined_against_each(mpc, f"nonlinear softmax of per-party Ciphertensors, {case}", held, probe, softmax_fn,
+                                 lambda x: x.via_mpc(mpc, lambda st: nl.softmax(mpc, st), S=Tuple[int, int]),
+                                 lambda x: nl.softmax(mpc, x),
+                                 array([[math.exp(v) / sum([math.exp(w) for w in row]) for v in row] for row in own]), 1e-2,
+                                 holders - 1 if same_columns else 0)
+            if same_columns:
+                _joined_against_each(mpc, f"a product by a public matrix through MPC of per-party Ciphertensors, {case}", held, probe, product_fn,
+                                     lambda x: x.via_mpc(mpc, lambda st: secure_operator.matmul(mpc, st, public), S=Tuple[int, int], encoding=ENC_ROW),
+                                     lambda x: x.via_mpc(mpc, lambda st: secure_operator.matmul(mpc, st, public), S=Tuple[int, int], encoding=ENC_ROW, joined=VIA_MPC_ROW_WISE),
+                                     array(own) @ public, 1e-2, holders - 1)
+    # Vectors of different lengths, element-wise
+    vec = [values[0][j % 8] * 4.0 - 2.0 for j in range(mpc.pid + 3)]
+    held1 = Ciphertensor[Ciphertext].enc(mpc, vec) if mpc.pid else Ciphertensor[Ciphertext].placeholder([3], slots)
+    joined1 = nl.sigmoid(mpc, held1, method=METHOD_DECOR)
+    each1 = held1.via_mpc(mpc, sigmoid_fn, S=Tuple[int])
+    assert_parties_in_step(mpc, "nonlinear sigmoid (Decor) of per-party vectors of different lengths")
+    got = joined1.reveal(mpc).flatten().tolist()  # collective: every compute party joins
+    got_each = each1.reveal(mpc).flatten().tolist()
+    if mpc.pid:
+        assert_eq_approx(f"CP{mpc.pid}:\tnonlinear sigmoid (Decor) of per-party vectors of different lengths: joined against per party", got[:len(vec)], got_each[:len(vec)], error=1e-2)
+        assert_eq_approx(f"CP{mpc.pid}:\tnonlinear sigmoid (Decor) of per-party vectors of different lengths", got[:len(vec)], [1.0 / (1.0 + math.exp(-v)) for v in vec], error=1e-2)
+
+
 def test_nonlinear(mpc):
     print(f"CP{mpc.pid}:\tTesting sequre.stdlib.nonlinear ...\n")
     for modulus in (MPC_RING_SIZE, MPC_FIELD_SIZE):
@@ -684,4 +833,6 @@ def test_nonlinear(mpc):
     test_multiparty(mpc)
     test_softmax_multiparty(mpc)
     test_ciphertensor(mpc)
+    test_joined_shares_contract(mpc)
+    test_ciphertensor_joined(mpc)
     print(f"CP{mpc.pid}:\tsequre.stdlib.nonlinear tests passed.\n")

@@ -52,7 +52,7 @@ ct = Ciphertensor[Ciphertext].enc_row_wise(mpc, my_array, padding=16)
 | `.cipher_shape` | `list[int]` | Shape in ciphertext counts (last dim packed by slots) |
 | `.size` | `int` | Total element count |
 | `.ndim` | `int` | Number of dimensions |
-| `.T` | `Ciphertensor` | Lazy transpose (metadata flip only) |
+| `.T` | `Ciphertensor` | Transpose (flips a flag; the ciphertexts are copied) |
 | `.level()` | `int` | Current noise-growth level |
 
 ## Arithmetic

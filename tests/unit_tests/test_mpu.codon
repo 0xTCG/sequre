@@ -4,12 +4,12 @@ from sequre.utils.arrays import empty_ndarray
 
 from sequre.attributes import sequre
 from sequre.mpc.env import MPCEnv
-from sequre.constants import ENC_ROW, ENC_DIAG
+from sequre.constants import ENC_ROW, ENC_DIAG, HE_ENC_COST_ESTIMATE
 from sequre.types.internal import Internal as sq
 from sequre.lattiseq.ckks import Ciphertext
 from sequre.types.ciphertensor import Ciphertensor
 from sequre.types.multiparty_aggregate import MPA
-from sequre.types.multiparty_partition import MPP
+from sequre.types.multiparty_partition import MPP, ROW_T_V1, ROW_T_CONVERTED, _cheapest
 from sequre.types.multiparty_union import MPU
 from sequre.utils.testing import assert_eq, assert_eq_approx, same_at_every_party
 from sequre.utils.utils import random_floats
@@ -17,11 +17,12 @@ from sequre.utils.utils import random_floats
 import math
 
 import sequre.stdlib.nonlinear as nl
+from sequre.stdlib.learn.lin_reg import LinReg
 from sequre.stdlib.builtin import clip as nl_clip
 
 from multiparty_testing import (
     unequal_ratios, ratios_with_empty, own_rows, cohort_matrix, assert_parties_in_step, holders, decryption_bytes,
-    own_ciphertexts, sum_ratios, column, with_columns)
+    own_ciphertexts, sum_ratios, column, with_columns, common_ciphertexts)
 
 
 def test_mpu_getitem(mpu_a, raw_a):
@@ -691,6 +692,168 @@ def partitioned_as(mpc, matrix, ratios: List[int], kind: int) -> MPU:
     if kind == 1 or (kind == 2 and mpc.pid == 1):
         x._mpp.encrypt()
     return x
+
+
+def _partition_in(mpc, matrix, ratios: List[int], column_wise: bool) -> MPU:
+    # Each compute party's rows of matrix as a partitioned MPU, encrypted row-wise or column-wise
+    start, stop = own_rows(mpc, ratios)
+    x = MPP(mpc, matrix[start:stop] if mpc.pid else matrix, ratios)
+    if column_wise:
+        t = x.T
+        t.encrypt()
+        x = t.T
+    else:
+        x.encrypt()
+    return MPU(_mpp=x, _mpa=MPA[Tuple[int, int], float](mpc))
+
+
+def _encryption_flags(mpc, x: MPU) -> List[int]:
+    # This party's partition's encryption layout (_transposed, _diagonal_contiguous); [-2] for none
+    if mpc.pid == 0 or not x._mpp.has_unified_encryption():
+        return [-2]
+    return [int(x._mpp._encryption_unified._transposed), int(x._mpp._encryption_unified._diagonal_contiguous)]
+
+
+def test_mpu_row_t_routes(mpc):
+    """M-MHE-30 (the user's decision, 2026-12-05): an aggregate's product by MPP.T (MPU._matmul_mpa_mpp_t, PCA's
+    p @ data.T) and A.T @ B per party (MPU._matmul_mpp_t_mpp, with both factors' partitions column-wise) took V1 by the
+    flags alone. They now take the route of the lowest estimate, the same at every compute party: a 3 x 3 aggregate by
+    the transpose of partitions of 8 rows takes a converted route (B converted, then V2), with fewer bootstraps than
+    V1's (one a cell, every party's at every party); a row-wise 16 x 6 aggregate by partitions of 8 rows takes the
+    route with both factors converted, its result's partitions column-wise as V1's and the route through MPC's (review c32-r1-4:
+    they came back row-wise where the aggregate had as many rows as a partition or more); A.T @ B keeps V1 where it is
+    cheap (tall partitions) and converts B where V2 wins (partitions of 2 rows, 16 columns). Inside allow_mpc_switch()
+    the aggregate's product goes through MPC where its public estimate wins. Values against plaintext, the operands'
+    layouts as they were, every party in step."""
+    n_cp = mpc.comms.number_of_parties - 1
+    a = cohort_matrix(mpc, 3, 3) * 0.25
+    for ratios in ([8 for _ in range(n_cp)], [3 + 5 * q for q in range(n_cp)]):
+        b = cohort_matrix(mpc, ratios.sum(), 3) * 0.25
+        label = f"MPU aggregate @ MPP.T, ratios {ratios}"
+        m = additive_as(mpc, a, 3)
+        x = _partition_in(mpc, b, ratios, False)
+        route = _cheapest(MPU[Tuple[int, int], float]._mpa_mpp_t_costs(mpc, 3, 3, ratios))
+        boots = mpc.mhe.stats.secure_bootstrap_count
+        product = m @ x.T
+        boots = mpc.mhe.stats.secure_bootstrap_count - boots
+        revealed = product.reveal()
+        assert_parties_in_step(mpc, label)
+        assert_eq(f"CP{mpc.pid}:\t{label}: not V1", route != ROW_T_V1, True)
+        if mpc.pid:
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, a @ b.T, error=0.01)
+            assert_eq(f"CP{mpc.pid}:\t{label}: the aggregate's layout as it was", (m._mpa._aggregate._transposed, m._mpa._aggregate._diagonal_contiguous), (False, False))
+            assert_eq(f"CP{mpc.pid}:\t{label}: the partition's layout as it was", _encryption_flags(mpc, x), [0, 0])
+            v1_boots = n_cp * 3 * max(ratios)
+            assert_eq(f"CP{mpc.pid}:\t{label}: {boots} bootstraps, fewer than V1's {v1_boots}", boots < v1_boots, True)
+
+    # Through MPC inside allow_mpc_switch(), back with the result's partitions column-wise (V1's layout)
+    ratios = [8 for _ in range(n_cp)]
+    b = cohort_matrix(mpc, ratios.sum(), 3) * 0.25
+    m = additive_as(mpc, a, 3)
+    x = _partition_in(mpc, b, ratios, False)
+    with mpc.allow_mpc_switch():
+        wins = MPU[Tuple[int, int], float]._mpa_mpp_t_via_mpc_wins(mpc, m._mpa, x._mpp.T)
+        boots = mpc.mhe.stats.secure_bootstrap_count
+        product = m @ x.T
+        boots = mpc.mhe.stats.secure_bootstrap_count - boots
+    revealed = product.reveal()
+    label = f"MPU aggregate @ MPP.T through MPC inside allow_mpc_switch, ratios {ratios}"
+    assert_parties_in_step(mpc, label)
+    assert_eq(f"CP{mpc.pid}:\t{label}: the public estimate picks MPC", wins, True)
+    if mpc.pid:
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, a @ b.T, error=0.01)
+        assert_eq(f"CP{mpc.pid}:\t{label}: no bootstrap", boots, 0)
+        assert_eq(f"CP{mpc.pid}:\t{label}: the result's partition column-wise", _encryption_flags(mpc, product), [1, 0])
+
+    # Both factors converted where the aggregate has as many rows as a partition or more: the result's partitions
+    # column-wise on that route as on V1 and the route through MPC (review c32-r1-4)
+    ratios = [8 for _ in range(n_cp)]
+    a16 = cohort_matrix(mpc, 16, 6) * 0.25
+    b16 = cohort_matrix(mpc, ratios.sum(), 6) * 0.25
+    route = _cheapest(MPU[Tuple[int, int], float]._mpa_mpp_t_costs(mpc, 16, 6, ratios))
+    for switch in (False, True):
+        # Aggregated row-wise (a tall aggregate is column-wise by Ciphertensor.enc's rule, and its product takes TNT by
+        # the flags, as before)
+        m = additive_as(mpc, a16, 0)
+        with mpc.default_encoding(ENC_ROW):
+            m._mpa.aggregate()
+        x = _partition_in(mpc, b16, ratios, False)
+        if mpc.pid:
+            assert_eq(f"CP{mpc.pid}:\tMPU aggregate 16 x 6: aggregated row-wise", m._mpa._aggregate._transposed, False)
+        if switch:
+            with mpc.allow_mpc_switch():
+                product = m @ x.T
+        else:
+            product = m @ x.T
+        revealed = product.reveal()
+        label = f"MPU aggregate 16 x 6 @ MPP.T, ratios {ratios}{' inside allow_mpc_switch' if switch else ''}"
+        assert_parties_in_step(mpc, label)
+        assert_eq(f"CP{mpc.pid}:\t{label}: both factors converted outside the block", route, ROW_T_CONVERTED)
+        if mpc.pid:
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, a16 @ b16.T, error=0.01)
+            assert_eq(f"CP{mpc.pid}:\t{label}: the result's partition column-wise", _encryption_flags(mpc, product), [1, 0])
+
+    # A.T @ B per party, both factors' partitions column-wise: V1 kept for tall partitions, B converted for wide ones
+    for rows, cols, converts in ((8, 3, False), (2, 16, True)):
+        ratios = [rows for _ in range(n_cp)]
+        z = cohort_matrix(mpc, ratios.sum(), cols) * 0.25
+        x = _partition_in(mpc, z, ratios, True)
+        label = f"MPU A.T @ B per party, partitions {rows} x {cols} column-wise"
+        switched = mpc.mhe.stats.secure_mhe_mpc_switch_count
+        product = x.T @ x
+        switched = mpc.mhe.stats.secure_mhe_mpc_switch_count - switched
+        revealed = product.reveal()
+        assert_parties_in_step(mpc, label)
+        if mpc.pid:
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, z.T @ z, error=0.02)
+            assert_eq(f"CP{mpc.pid}:\t{label}: {'B converted' if converts else 'V1 kept'} ({switched} ciphertexts switched)", switched > 0, converts)
+            assert_eq(f"CP{mpc.pid}:\t{label}: the partitions' layout as it was", _encryption_flags(mpc, x), [1, 0])
+
+    # The estimates follow the routes taken, the same at every party, CP0 included (review c32-r2-2: they priced V1)
+    slots = mpc.mhe.crypto_params.params.slots()
+    ratios = [8 for _ in range(n_cp)]
+    b = cohort_matrix(mpc, ratios.sum(), 3) * 0.25
+    m = additive_as(mpc, a, 3)
+    x = _partition_in(mpc, b, ratios, False)
+    want = min(MPU[Tuple[int, int], float]._mpa_mpp_t_costs(mpc, 3, 3, ratios)) + HE_ENC_COST_ESTIMATE * Ciphertensor._count_ciphers([3, 3], slots)
+    costs = mpc.comms.collect(m.get_matmul_cost(x.T), True)
+    assert_eq_approx(f"CP{mpc.pid}:\tMPU aggregate 3 x 3 @ MPP.T estimate, ratios {ratios}: the chosen route's at every party", costs, [want for _ in costs], error=1e-9)
+    for rows, cols, converts in ((8, 3, False), (2, 16, True)):
+        ratios = [rows for _ in range(n_cp)]
+        z = cohort_matrix(mpc, ratios.sum(), cols) * 0.25
+        x = _partition_in(mpc, z, ratios, True)
+        xt = x.T
+        own = xt._mpp._encryption_unified._transposed_view().get_matmul_cost(x._mpp._encryption_unified, n_cp) if mpc.pid else 0.0
+        v1 = max(mpc.comms.collect(own, True)[1:])
+        want = MPU[Tuple[int, int], float]._mpp_t_mpp_costs(mpc, cols, cols, ratios)[1] if converts else v1
+        costs = mpc.comms.collect(xt.get_matmul_cost(x), True)
+        label = f"MPU A.T @ B estimate, partitions {rows} x {cols} column-wise: {'B converted' if converts else 'V1'}"
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}, at every party", costs, [want for _ in costs], error=1e-9)
+        if converts:
+            assert_eq(f"CP{mpc.pid}:\t{label}: below V1's", want < v1, True)
+
+
+def test_mpu_closed_form_linreg(mpc):
+    """Review c32-r1-1: LinReg's closed form (below three features: inv(X.T @ X) @ X.T @ y) on MPUs whose partitions are
+    encrypted, with no default encoding. X.T @ X holds diagonal-encoded per-party products and inv goes through
+    MPA.via_mpc; with the diagonal storage kept for the inverse, the next product raised at the compute parties
+    ("M3 v10") while CP0 went on alone. A diagonal-encoded source now counts as none (Ciphertensor.enc's layout,
+    row-wise for the square inverse). One and two features, the coefficients against plaintext LinReg, every party in
+    step."""
+    n_cp = mpc.comms.number_of_parties - 1
+    ratios = [4 for _ in range(n_cp)]
+    for feats in (1, 2):
+        lx = cohort_matrix(mpc, ratios.sum(), feats) * 0.25
+        w_true = cohort_matrix(mpc, feats, 1) * 0.25
+        ly = lx @ w_true + 0.5
+        w0 = ones((feats + 1, 1))
+        ref_w = LinReg(w0).fit(mpc, X=lx, y=ly, step=0.001, epochs=1).coef_
+        model = LinReg(additive_as(mpc, w0, 0)).fit(mpc, X=_partition_in(mpc, lx, ratios, False), y=_partition_in(mpc, ly, ratios, False), step=0.001, epochs=1)
+        revealed_w = model.coef_.reveal()
+        label = f"LinReg's closed form on MPUs, {feats} feature{'s' if feats > 1 else ''}, partitions encrypted"
+        assert_parties_in_step(mpc, label)
+        if mpc.pid:
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed_w, ref_w, error=1e-2)
 
 
 def test_mpu_add_mpa_mpp(mpc):
@@ -1582,6 +1745,42 @@ def test_mpu_element_assignment(mpc):
     assert_parties_in_step(mpc, "additive MPU, v[0] += sqrt(x . x)")
 
 
+def test_mpu_transposed_views(mpc):
+    """M-MHE-17: MPA.T and MPU.T stay copies (the user's decision, 2026-12-05); the library reads transposed operands
+    through views. MPA @ MPP (taken as (MPP.T @ MPA.T).T) and ndarray @ MPU: values, the operands as they were; the
+    estimate of MPA @ MPP the same as through copies."""
+    n_cp = mpc.comms.number_of_parties - 1
+    for ratios in ([4 for _ in range(n_cp)], unequal_ratios(n_cp)):
+        total = ratios.sum()
+        a_value = cohort_matrix(mpc, 3, total) * 0.5
+        x = cohort_matrix(mpc, total, 2)
+        pm = cohort_matrix(mpc, 2, total) * 0.5
+        ua = additive_as(mpc, a_value, 3)
+        ux = partitioned_as(mpc, x, ratios, 1)
+        label = f"MPU MPA @ MPP, the MPP encrypted at {ratios}"
+        if mpc.pid:
+            assert_eq(f"CP{mpc.pid}:\tMPA.T a copy: no ciphertext of the aggregate shared", common_ciphertexts(ua._mpa._aggregate, ua.T._mpa._aggregate), 0)
+        expected_cost = MPU[Tuple[int, int], float]._get_matmul_mpp_mpa_cost(ux._mpp.T, ua._mpa.T)
+        cost = MPU[Tuple[int, int], float]._get_matmul_mpa_mpp_cost(ua._mpa, ux._mpp)
+        assert_eq(f"CP{mpc.pid}:\t{label}: the estimate as through copies", cost, expected_cost)
+        revealed = (ua @ ux).reveal()
+        revealed_a = ua.reveal()
+        revealed_x = ux.reveal()
+        if mpc.pid:
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, a_value @ x, error=2e-2)
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}: the MPA as it was", revealed_a, a_value, error=1e-3)
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}: the MPP as it was", revealed_x, x, error=1e-3)
+        assert_parties_in_step(mpc, label)
+
+        label = f"MPU P @ X (ndarray @ MPU), X encrypted at {ratios}"
+        revealed = (pm @ ux).reveal()
+        revealed_x = ux.reveal()
+        if mpc.pid:
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, pm @ x, error=2e-2)
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}: X as it was", revealed_x, x, error=1e-3)
+        assert_parties_in_step(mpc, label)
+
+
 def test_mpu[TP](mpc: MPCEnv[TP], modulus: TP):
     mpc.comms.sync_parties()
     alg_struct = "ring" if modulus.popcnt() == 1 else "field"
@@ -1640,5 +1839,8 @@ def test_mpu[TP](mpc: MPCEnv[TP], modulus: TP):
     test_mpu_shares_after_aggregate(mpc)
     test_mpu_join_across_ciphertexts(mpc)
     test_mpu_clear_products_refresh_once(mpc)
+    test_mpu_transposed_views(mpc)
+    test_mpu_row_t_routes(mpc)
+    test_mpu_closed_form_linreg(mpc)
 
     print(f'CP{mpc.pid}:\tSequre MHE MPU tests on {alg_struct} passed.\n')

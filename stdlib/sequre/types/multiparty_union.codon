@@ -10,12 +10,17 @@ from sequre.attributes import sequre
 from sequre.mpc.env import MPCEnv
 from sequre.lattiseq.ckks import Ciphertext
 from sequre.types.ciphertensor import Ciphertensor
+import secure_operator
+
+from sequre.types.sharetensor import Sharetensor
 from sequre.types.multiparty_partition import (
     MPP, ALIGN_ENCRYPT, _agree_on_partitions, _partition_descriptor, _encrypted_layout, _encrypt_like, _plan_indexing,
     _indexing_council, _cuts_rows, _any_diagonal, _cut_rows_through_mpc, D_KIND, D_SIZE, D_UNIFIED, D_LEFT, D_RIGHT,
-    MPP_EMPTY, MPP_CLEAR, MPP_UNIFIED, MPP_SEMI)
+    MPP_EMPTY, MPP_CLEAR, MPP_UNIFIED, MPP_SEMI, ROW_T_V1, ROW_T_CONVERTED, ROW_T_V2, _cts, _conversion_switches,
+    _row_t_costs, _cheapest, _row_wise_encrypted, _descriptor_columns, _tall, _column_wise_encrypted, ROW_T_V2_RATIO,
+    _estimate_council)
 from sequre.types.multiparty_aggregate import MPA
-from sequre.constants import HE_ENC_COST_ESTIMATE, ENC_ROW
+from sequre.constants import HE_ENC_COST_ESTIMATE, ENC_ROW, ENC_COL, MHE_MPC_SWITCH_COST_ESTIMATE
 
 
 # Multiparty union
@@ -217,6 +222,20 @@ class MPU[S, dtype]:
         
         return MPU[S, dtype](
             _mpp=self._mpp.T,
+            _mpa=MPA[S, dtype](self._mpp._mpc))
+
+    def _transposed_view(self) -> MPU[S, dtype]:
+        # The library's .T for an operand it only reads or refreshes, or a fresh result: nothing copied (MPP's and MPA's
+        # _transposed_view, M-MHE-17)
+        self.check_valid()
+        
+        if self.is_mpa():
+            return MPU[S, dtype](
+                _mpp=MPP[S, dtype](self._mpa._mpc),
+                _mpa=self._mpa._transposed_view())
+        
+        return MPU[S, dtype](
+            _mpp=self._mpp._transposed_view(),
             _mpa=MPA[S, dtype](self._mpp._mpc))
     
     @property
@@ -598,7 +617,7 @@ class MPU[S, dtype]:
         if mpp._transposed:
             return MPU[S, dtype]._get_matmul_mpa_mpp_t_cost(mpa, mpp)
         
-        return MPU[S, dtype]._get_matmul_mpp_mpa_cost(mpp.T, mpa.T)
+        return MPU[S, dtype]._get_matmul_mpp_mpa_cost(mpp._transposed_view(), mpa._transposed_view())
     
     @staticmethod
     def _get_matmul_mpp_mpa_cost(mpp: MPP[S, dtype], mpa: MPA[S, dtype]) -> float:
@@ -618,25 +637,60 @@ class MPU[S, dtype]:
         elif first.is_local():
             matmul_cost = first._local_data.T.get_matmul_cost(other._encryption_unified) + HE_ENC_COST_ESTIMATE * Ciphertensor._count_ciphers(first._local_data.shape, slots)
         elif other.is_local():
-            matmul_cost = first._encryption_unified.T.get_matmul_cost(other._local_data) + HE_ENC_COST_ESTIMATE * Ciphertensor._count_ciphers(other._local_data.shape, slots)
+            matmul_cost = first._encryption_unified._transposed_view().get_matmul_cost(other._local_data) + HE_ENC_COST_ESTIMATE * Ciphertensor._count_ciphers(other._local_data.shape, slots)
         else:
-            matmul_cost = first._encryption_unified.T.get_matmul_cost(other._encryption_unified)
+            matmul_cost = first._encryption_unified._transposed_view().get_matmul_cost(other._encryption_unified, first._mpc.comms.number_of_parties - 1)
         
-        return max(first._mpc.comms.collect(matmul_cost, True)[1:])
+        # The route _matmul_mpp_t_mpp chooses from the agreed descriptors: V1, or B converted to row-wise then V2, for
+        # column-wise partitions (M-MHE-30; review c32-r2-2: this estimate priced V1 alone)
+        mpc = first._mpc
+        described = [0 for _ in range(2 * D_SIZE)]
+        if mpc.pid:
+            described = _partition_descriptor(first) + _partition_descriptor(other)
+        costs, council = _estimate_council(mpc, matmul_cost, described)
+        first_descriptors = [d[:D_SIZE] for d in council]
+        other_descriptors = [d[D_SIZE:] for d in council]
+        if MPU[S, dtype]._mpp_t_mpp_converts(mpc, first_descriptors, other_descriptors, first._ratios):
+            return MPU[S, dtype]._mpp_t_mpp_costs(mpc, _descriptor_columns(first_descriptors), _descriptor_columns(other_descriptors), first._ratios)[1]
+        return max(costs)
     
+    @staticmethod
+    def _aggregate_row_wise(mpa: MPA[S, dtype]) -> bool:
+        # Whether the MPA's aggregate is row-wise, or would be when aggregated now (from its encrypted share, or by
+        # Ciphertensor.enc's rule): the aggregates whose product by MPP.T chooses its route (_matmul_mpa_mpp_t_he)
+        if mpa.has_aggregate():
+            return not mpa._aggregate._transposed and not mpa._aggregate._diagonal_contiguous
+        if mpa.has_encryption():
+            return not mpa._encryption._transposed and not mpa._encryption._diagonal_contiguous
+        return Ciphertensor._ambient_encoding(mpa._mpc, mpa.shape[0], mpa.shape[1]) == ENC_ROW
+
     @staticmethod
     def _get_matmul_mpa_mpp_t_cost(mpa: MPA[S, dtype], mpp: MPP[S, dtype]) -> float:
         slots = mpa._mpc.mhe.crypto_params.params.slots()
         _agg = Ciphertensor[Ciphertext].placeholder(list(mpa.shape), slots)
+        n_cp = mpa._mpc.comms.number_of_parties - 1
 
         if mpp.is_empty() or mpp._mpc.pid == 0:
             cost = 0.0
         elif mpp.is_local():
             cost = _agg.get_matmul_cost(mpp._local_data.T)
         else:
-            cost = _agg.get_matmul_cost(mpp._encryption_unified.T)
+            cost = _agg.get_matmul_cost(mpp._encryption_unified._transposed_view(), n_cp)
 
-        return max(mpa._mpc.comms.collect(cost + HE_ENC_COST_ESTIMATE * Ciphertensor._count_ciphers(mpa.shape, slots), True)[1:])
+        encryption = HE_ENC_COST_ESTIMATE * Ciphertensor._count_ciphers(mpa.shape, slots)
+        if static.len(S) != 2:
+            return max(mpa._mpc.comms.collect(cost + encryption, True)[1:])
+        # The route _matmul_mpa_mpp_t_he chooses for a row-wise aggregate and partitions encrypted row-wise (M-MHE-30;
+        # review c32-r2-2: this estimate priced V1 alone), from the descriptors every compute party collects there and
+        # the aggregate's layout (the same at every compute party)
+        mpc = mpa._mpc
+        described = [0 for _ in range(D_SIZE + 1)]
+        if mpc.pid:
+            described = _partition_descriptor(mpp) + [int(MPU[S, dtype]._aggregate_row_wise(mpa))]
+        costs, council = _estimate_council(mpc, cost + encryption, described)
+        if all(bool(d[D_SIZE]) for d in council) and _row_wise_encrypted([d[:D_SIZE] for d in council], False) == 1:
+            return min(MPU[S, dtype]._mpa_mpp_t_costs(mpc, mpa.shape[0], mpa.shape[1], mpp._ratios)) + encryption
+        return max(costs)
 
     @staticmethod
     def _get_matmul_mpp_t_mpa_cost(mpp: MPP[S, dtype], mpa: MPA[S, dtype]) -> float:
@@ -651,7 +705,7 @@ class MPU[S, dtype]:
         elif mpp.is_local():
             cost = mpp._local_data.T.get_matmul_cost(other._encryption_unified)
         else:
-            cost = mpp._encryption_unified.T.get_matmul_cost(other._encryption_unified)
+            cost = mpp._encryption_unified._transposed_view().get_matmul_cost(other._encryption_unified, mpc.comms.number_of_parties - 1)
         
         return max(mpa._mpc.comms.collect(cost + HE_ENC_COST_ESTIMATE * Ciphertensor._count_ciphers(mpa.shape, slots), True)[1:])
 
@@ -665,7 +719,7 @@ class MPU[S, dtype]:
         elif mpp.is_local():
             cost = mpp._local_data.get_matmul_cost(_agg)
         else:
-            cost = mpp._encryption_unified.get_matmul_cost(_agg)
+            cost = mpp._encryption_unified.get_matmul_cost(_agg, mpa._mpc.comms.number_of_parties - 1)
         
         return max(mpa._mpc.comms.collect(cost + HE_ENC_COST_ESTIMATE * Ciphertensor._count_ciphers(mpa.shape, slots), True)[1:])
 
@@ -1076,12 +1130,77 @@ class MPU[S, dtype]:
                 _mpp=MPU[S, dtype]._matmul_mpa_mpp_t(mpc, mpa, mpp),
                 _mpa=MPA[S, dtype](mpc))
         
-        return MPU[S, dtype]._matmul_mpp_mpa(mpc, mpp.T, mpa.T).T
+        # Views of the operands and of the fresh result, not copies (M-MHE-17)
+        return MPU[S, dtype]._matmul_mpp_mpa(mpc, mpp._transposed_view(), mpa._transposed_view())._transposed_view()
     
     @sequre
     def _matmul_mpa_mpp_t(mpc, mpa: MPA[S, dtype], mpp: MPP[S, dtype]) -> MPP[S, dtype]:
         assert mpp._transposed, "MPU: MPP expected to be tranposed in transposed x MPA matmul case"
-        
+        # Under allow_mpc_switch the product goes through MPC where its estimate is lower than the HE routes' (the user's
+        # decision, 2026-12-05: M-MHE-30), as MPP._matmul_case_ntt does: chosen from public data at every party, and taken
+        # only if no compute party holds its partition in the clear, which takes one round with every party, CP0
+        # included, held only where the estimate picks MPC. Back column-wise, the layout V1's product gives the result's
+        # partitions
+        if MPU[S, dtype]._mpa_mpp_t_via_mpc_wins(mpc, mpa, mpp) and mpp._cohort_encrypted():
+            product = secure_operator.matmul(mpc, mpa.to_sharetensor(), mpp.to_sharetensor())
+            result = product.T.to_mpp(mpc, mpp._ratios.copy(), True, dtype=dtype)
+            result._transposed = True
+            return result
+        return MPU[S, dtype]._matmul_mpa_mpp_t_he(mpc, mpa, mpp, True, False)
+
+    @staticmethod
+    def _mpa_mpp_t_costs(mpc, rows: int, columns: int, ratios: List[int]) -> List[float]:
+        # The ROW_T_* estimates of an aggregate's product (rows x columns, row-wise) by MPP.T at each compute party, every
+        # partition (ratios[q] x columns) encrypted row-wise: each party's block, rows x its rows padded to the most; the
+        # aggregate converted once (the same ciphertexts at every party), the partitions each; TNT's result converted
+        # to column-wise partitions ratios[q] x rows, V1's layout (_converted_unless_column_wise)
+        slots = mpc.mhe.crypto_params.params.slots()
+        most = max(ratios)
+        result = 0
+        for r in ratios:
+            if r:
+                result += min(rows, most) + _cts(r, rows, True, slots)
+        return _row_t_costs(
+            mpc.comms.number_of_parties - 1, slots, rows, most, columns,
+            _cts(rows, columns, False, slots) + _cts(rows, columns, True, slots),
+            _conversion_switches(ratios, columns, slots, True, True), result, 1.0)
+
+    @staticmethod
+    def _mpa_mpp_t_via_mpc_wins(mpc, mpa: MPA[S, dtype], mpp: MPP[S, dtype]) -> bool:
+        # Under allow_mpc_switch: whether the product through MPC (the aggregate's and the partitions' ciphertexts
+        # switched in, the result's partitions back, the product on the shares) is estimated cheaper than the cheapest
+        # HE route for row-wise encryptions; public data only (the MPA's shape, the ratios), so every party decides alike
+        if not mpc.default_allow_mpc_switch:
+            return False
+        rows, columns = mpa.shape[0], mpa.shape[1]
+        total = mpp._ratios.sum()
+        if rows == 0 or total == 0:
+            return False
+        slots = mpc.mhe.crypto_params.params.slots()
+        per_row = (columns + slots - 1) // slots
+        switches = (rows + total) * per_row
+        for r in mpp._ratios:
+            switches += _cts(r, rows, True, slots)
+        via_mpc = float(switches) * MHE_MPC_SWITCH_COST_ESTIMATE + Sharetensor.get_matmul_cost_for_shapes((rows, columns), (columns, total))
+        return via_mpc < min(MPU[S, dtype]._mpa_mpp_t_costs(mpc, rows, columns, mpp._ratios))
+
+    @staticmethod
+    def _column_wise_aggregate(mpc, mpa: MPA[S, dtype]) -> MPA[S, dtype]:
+        # A copy of an aggregated MPA with its aggregate column-wise: the aggregate's ciphertexts (the same at every
+        # compute party) switched once, at the compute parties only
+        aggregate = mpa._aggregate.via_mpc(mpc, lambda stensor: stensor, mirrored=True, agree_with_cp0=False, encoding=ENC_COL, S=Tuple[int, int])
+        return MPA[S, dtype](mpc, aggregate, aggregate=True)
+
+    @sequre
+    def _matmul_mpa_mpp_t_he(mpc, mpa: MPA[S, dtype], mpp: MPP[S, dtype], choose: bool, column_wise: bool) -> MPP[S, dtype]:
+        # The product in HE; with choose, by the cheapest route for a row-wise aggregate and partitions encrypted
+        # row-wise (M-MHE-30: V1 by the flags alone took 14.1 s against 4.7 s in a power iteration of PCA at 16 x 64):
+        # converted copies go through the rest of this function (choose off), as a column-wise aggregate does. With
+        # column_wise, a result in other partitions than column-wise ones (TNT's diagonal storage, or row-wise where TNT
+        # gives that) is converted to column-wise ones, the layout V1 and the route through MPC give, so that the route
+        # taken does not change the layout (review c32-r1-4); otherwise a diagonal result is converted to column-wise
+        # partitions where each party's product is tall (_tall) and row-wise ones elsewhere, as a column-wise
+        # aggregate's product always gave
         if mpc.pid == 0:
             return MPP[S, dtype](
                 _mpc=mpp._mpc,
@@ -1101,7 +1220,15 @@ class MPU[S, dtype]:
         # result's columns are the aggregate's rows)
         may_be_diagonal = False
         cut = False
-        with mpp.partition_aligner(ALIGN_ENCRYPT) as aligner:
+        # The partitions' descriptors, which the aligner takes (its one round)
+        descriptors = mpc.comms.collect(_partition_descriptor(mpp))
+        if choose and not mpa._aggregate._transposed and not mpa._aggregate._diagonal_contiguous and _row_wise_encrypted(descriptors, False) == 1:
+            route = _cheapest(MPU[S, dtype]._mpa_mpp_t_costs(mpc, mpa.shape[0], mpa.shape[1], mpp._ratios))
+            if route == ROW_T_CONVERTED:
+                return MPU[S, dtype]._matmul_mpa_mpp_t_he(mpc, MPU[S, dtype]._column_wise_aggregate(mpc, mpa), mpp._encrypted_as(True), False, True)
+            if route == ROW_T_V2:
+                return MPU[S, dtype]._matmul_mpa_mpp_t_he(mpc, mpa, mpp._encrypted_as(True), False, False)
+        with mpp.partition_aligner(ALIGN_ENCRYPT, descriptors) as aligner:
             if not mpp.is_empty():
                 allow_mpc_switch = mpc.default_allow_mpc_switch
                 allow_diagonal = mpc.default_allow_diagonal_results
@@ -1124,7 +1251,7 @@ class MPU[S, dtype]:
                         may_be_diagonal = mpa._aggregate._transposed
                         cut = may_be_diagonal and _cuts_rows(mpp._ratios)
                         mpc.default_allow_diagonal_results = True
-                        _encryption = mpa._aggregate @ mpp._encryption_unified.T
+                        _encryption = mpa._aggregate @ mpp._encryption_unified._transposed_view()
                 finally:
                     # Restored also when the product raises, so that a caller that goes on routes as CP0 does
                     mpc.default_allow_mpc_switch = allow_mpc_switch
@@ -1132,11 +1259,15 @@ class MPU[S, dtype]:
 
             _encryption._transposed ^= True
             if cut and _any_diagonal(mpc, _encryption):
-                _encryption = _cut_rows_through_mpc(mpc, _encryption, mpp._ratios, mpa.shape[0])
+                _encryption = _cut_rows_through_mpc(mpc, _encryption, mpp._ratios, column_wise or _tall(mpa.shape[0], mpp._ratios))
             result = aligner.new_mpp(
                 _encryption_unified=_encryption)
-        # TNT's diagonal-encoded result converted once where no party cut (as in MPP._matmul_case_ntt)
-        return result._converted_if_diagonal(may_be_diagonal and not cut, mpa.shape[0])
+        # TNT's result in column-wise partitions with column_wise (diagonal or row-wise, as TNT gives it by shape,
+        # converted once); otherwise its diagonal-encoded result converted once where no party cut (as in
+        # MPP._matmul_case_ntt)
+        if column_wise:
+            return result._converted_unless_column_wise()
+        return result._converted_if_diagonal(may_be_diagonal and not cut, _tall(mpa.shape[0], mpp._ratios))
     
     @sequre
     def _matmul_mpp_t_mpa(mpc, mpp: MPP[S, dtype], mpa: MPA[S, dtype]) -> MPA[S, dtype]:
@@ -1162,7 +1293,7 @@ class MPU[S, dtype]:
                     _encryption = mpp._local_data.T @ other._encryption_unified
                 else:
                     mpp.unify_encryption()
-                    _encryption = mpp._encryption_unified.T @ other._encryption_unified
+                    _encryption = mpp._encryption_unified._transposed_view() @ other._encryption_unified
                 mpc.default_allow_mpc_switch = allow_mpc_switch
             
             return MPA[S, dtype](mpc, _encryption)
@@ -1241,11 +1372,34 @@ class MPU[S, dtype]:
                     mpc.default_allow_diagonal_results = allow_diagonal
 
             if cut and _any_diagonal(mpc, _encryption):
-                _encryption = _cut_rows_through_mpc(mpc, _encryption, mpp._ratios, mpa.shape[1])
+                _encryption = _cut_rows_through_mpc(mpc, _encryption, mpp._ratios, _tall(mpa.shape[1], mpp._ratios))
             result = aligner.new_mpp(
                 _encryption_unified=_encryption)
         # TNT's diagonal-encoded result converted once where no party cut (as in MPP._matmul_case_ntt)
-        return result._converted_if_diagonal(may_be_diagonal and not cut, mpa.shape[1])
+        return result._converted_if_diagonal(may_be_diagonal and not cut, _tall(mpa.shape[1], mpp._ratios))
+
+    @staticmethod
+    def _mpp_t_mpp_converts(mpc, first_descriptors: List[List[int]], other_descriptors: List[List[int]], ratios: List[int]) -> bool:
+        # A.T @ B per party with both factors' partitions encrypted column-wise takes V1 by the flags (the view of A's
+        # partition is row-wise, B lazily transposed): k x l cells over each party's rows, every one a council per refresh
+        # (M-MHE-30). Whether B's partitions converted to row-wise and V2 are estimated cheaper, from the agreed
+        # descriptors and the ratios, so the same at every compute party
+        if not _column_wise_encrypted(first_descriptors) or not _column_wise_encrypted(other_descriptors):
+            return False
+        costs = MPU[S, dtype]._mpp_t_mpp_costs(mpc, _descriptor_columns(first_descriptors), _descriptor_columns(other_descriptors), ratios)
+        return costs[1] < costs[0]
+
+    @staticmethod
+    def _mpp_t_mpp_costs(mpc, k: int, l: int, ratios: List[int]) -> List[float]:
+        # The estimates of A.T @ B per party, both factors' partitions encrypted column-wise (A's k columns, B's l, each
+        # party's rows padded to the most of ratios): V1, as the flags route it, and B's partitions converted to row-wise
+        # then V2
+        slots = mpc.mhe.crypto_params.params.slots()
+        most = max(ratios)
+        v1 = Ciphertensor._get_matmul_v1_ct_cost_by_shape([k, most], [most, l], slots, mpc.comms.number_of_parties - 1)
+        v2 = (float(_conversion_switches(ratios, l, slots, True, False)) * MHE_MPC_SWITCH_COST_ESTIMATE +
+              ROW_T_V2_RATIO * Ciphertensor._get_matmul_v2_cost_by_shape([k, most], [most, l], slots))
+        return [v1, v2]
 
     @sequre
     def _matmul_mpp_t_mpp(mpc, first: MPP[S, dtype], other: MPP[S, dtype]) -> MPA[S, dtype]:
@@ -1257,6 +1411,9 @@ class MPU[S, dtype]:
         # and the result's shares are all in the clear or all encrypted, in one layout
         first_descriptors, other_descriptors = _agree_on_partitions(first, other)
         MPP._check_same_partitions(first_descriptors, other_descriptors)
+        if MPU[S, dtype]._mpp_t_mpp_converts(mpc, first_descriptors, other_descriptors, first._ratios):
+            # A copy of B with its partitions row-wise, through MPC among the compute parties (M-MHE-30)
+            return MPU[S, dtype]._matmul_mpp_t_mpp(mpc, first, other._encrypted_as(False))
 
         plain = empty_ndarray(dtype, static.len(S))
         enc = Ciphertensor[Ciphertext]()
@@ -1277,9 +1434,9 @@ class MPU[S, dtype]:
                 elif first.is_local():
                     enc = first._local_data.T @ other._encryption_unified
                 elif other.is_local():
-                    enc = first._encryption_unified.T @ other._local_data
+                    enc = first._encryption_unified._transposed_view() @ other._local_data
                 else:
-                    enc = first._encryption_unified.T @ other._encryption_unified
+                    enc = first._encryption_unified._transposed_view() @ other._encryption_unified
                 mpc.default_allow_mpc_switch = allow_mpc_switch
 
         if enc:
@@ -1373,7 +1530,8 @@ class ndarray:
         return other * self
     
     def __matmul__[S, T](self, other: MPU[S, T]) -> MPU[S, T]:
-        return (other.T @ self.T).T
+        # Views of the operand and of the fresh result, not copies (M-MHE-17)
+        return (other._transposed_view() @ self.T)._transposed_view()
 
 
 @extend

@@ -163,6 +163,18 @@ CASES = [
     ("he.add_scale_match", "", "ct + ct whose scales are a rescale apart (ratio 1 + 7.9e-5), one level apart: the higher one moves onto the other's scale (single key, witness: relative error)"),
     ("he.add_scale_match_same", "", "the same at the same level (single key, witness: relative error)"),
     ("mhe.setup.exact_encoder", "", "new_exact_encoder of the MHE parameters (roots of unity in multi-precision floats), CP1 alone; witness: a digest of the roots"),
+    ("ct.matmul.pt_ct_16x16", "", "ndarray 16x16 @ Ciphertensor 16x16 (row-wise): the product taken transposed, (X.T @ P.T).T"),
+    ("ct.matmul.pt_ct_4x256x1024", "", "ndarray 4x256 @ Ciphertensor 256x1024 (row-wise, 256 ciphertexts): the product taken transposed"),
+    ("mp.mpp.matmul_cost_tnt", "", "MPP.get_matmul_cost of A.T @ B, both encrypted, 2x8x64 partitions (one collect)"),
+    ("ct.sigmoid_decor.own_16x16", "", "nonlinear.sigmoid (Decor) of each compute party's own 16x16 Ciphertensor (via_mpc's default mode)"),
+    ("ct.sigmoid_decor.own_vec_1024", "", "nonlinear.sigmoid (Decor) of each compute party's own 1024-vector Ciphertensor (via_mpc's default mode)"),
+    ("ct.add.layouts_own_16x8", "", "each compute party's own 16x8 row-wise + its own 16x8 column-wise: the column-wise operand converted through MPC, every party's"),
+    ("mhe.switch.mpc_to_mhe_tall_64x1", "", "Sharetensor.to_ciphertensor of a 64x1 matrix, no encoding named"),
+    ("mp.mpa.via_mpc_tall_64x1", "", "MPA.via_mpc(x + x) of an MPA that is only an aggregate, 64x1"),
+    ("ct.matmul.xt_tall_back_64x4", "", "R = Sharetensor.to_ciphertensor of a 64x1 matrix, then X.T @ R with X 64x4 encrypted by enc's rule (both timed)"),
+    ("mp.mpp.matmul_ntt_rr_8x3", "", "MPP A @ B.T, both encrypted row-wise, 2x4x3 partitions"),
+    ("mp.mpp.matmul_ntt_rr_8x3_mpc_switch", "", "MPP A @ B.T, both encrypted row-wise, 2x4x3 partitions, under allow_mpc_switch() at every party"),
+    ("mp.mpp.matmul_ntt_rc_8x3", "", "MPP A @ B.T, A encrypted row-wise, B in the clear, 2x4x3 partitions"),
 ]
 
 handle_list_flag("mhe", CASES)
@@ -2044,6 +2056,191 @@ def roots_digest(re: List[lattiseq_exact_int], im: List[lattiseq_exact_int]) -> 
     return float(int(acc & lattiseq_exact_int((1 << 50) - 1)))
 
 
+def own_float_matrix(mpc, rows: int, cols: int, lo: float, hi: float) -> List[List[float]]:
+    # This party's own values, from its private stream (per-party data)
+    out = List[List[float]](rows)
+    with mpc.randomness.private():
+        for _ in range(rows):
+            out.append(private_floats(cols, lo, hi))
+    return out
+
+
+def ct_matmul(mpc, a: Ciphertensor[Ciphertext], b: Ciphertensor[Ciphertext]) -> Ciphertensor[Ciphertext]:
+    return a.matmul(mpc, b, debug=False)
+
+
+def sigmoid_rows(m: List[List[float]]) -> List[List[float]]:
+    return [[1.0 / (1.0 + math.exp(-v)) for v in row] for row in m]
+
+
+def bench_cost_items(mpc, b: Bench):
+    # Transposes inside products, via_mpc's default mode, layouts back from MPC and A @ B.T of row-wise factors; the
+    # stored ciphertexts of a result (cts) and the bootstraps of a product are reported with the parameters
+    n_cp = mpc.comms.number_of_parties - 1
+
+    for (name, k, n, m) in (("ct.matmul.pt_ct_16x16", 16, 16, 16), ("ct.matmul.pt_ct_4x256x1024", 4, 256, 1024)):
+        if b.want(mpc, name):
+            X = shared_float_matrix(mpc, n, m, -1.0, 1.0)
+            P = array(shared_float_matrix(mpc, k, n, -1.0, 1.0))
+            x = Ciphertensor[Ciphertext].enc(mpc, X, encoding=ENC_ROW)
+            out = x
+            t = Timer(b.reps(3) if n == 16 else b.reps(2))
+            while t.next():
+                t.begin(mpc)
+                if mpc.pid:
+                    out = P.matmul(mpc, x, debug=False)
+                t.end(mpc)
+            err = ct_err_2d(mpc, out, P @ array(X))
+            if mpc.pid:
+                b.report(f"{k}x{n}@{n}x{m}", t, err)
+
+    if b.want(mpc, "mp.mpp.matmul_cost_tnt"):
+        per = 8
+        A = array(shared_float_matrix(mpc, per * n_cp, 64, -1.0, 1.0))
+        B = array(shared_float_matrix(mpc, per * n_cp, 64, -1.0, 1.0))
+        ea = MPP(mpc, partition_of(mpc, A, per))
+        ea.encrypt()
+        eb = MPP(mpc, partition_of(mpc, B, per))
+        eb.encrypt()
+        eat = ea.T
+        cost = 0.0
+        t = Timer(b.reps(9), batch=5)
+        while t.next():
+            t.begin(mpc)
+            for _ in range(t.batch):
+                cost = eat.get_matmul_cost(eb)
+            t.end(mpc)
+        if mpc.pid:
+            b.report(f"({per * n_cp}x64).T@({per * n_cp}x64)", t, cost)
+
+    if b.want(mpc, "ct.sigmoid_decor.own_16x16"):
+        own = own_float_matrix(mpc, 16, 16, -2.0, 2.0)
+        x = Ciphertensor[Ciphertext].enc(mpc, own, encoding=ENC_ROW)
+        out = x
+        t = Timer(b.reps(3))
+        while t.next():
+            t.begin(mpc)
+            out = nl_sigmoid(mpc, x, method="decor")
+            t.end(mpc)
+        err = ct_err_2d(mpc, out, sigmoid_rows(own))
+        if mpc.pid:
+            b.report(f"16x16 per party;cts={len(out._data)}", t, err)
+
+    if b.want(mpc, "ct.sigmoid_decor.own_vec_1024"):
+        own = own_float_matrix(mpc, 1, 1024, -2.0, 2.0)
+        x = Ciphertensor[Ciphertext].enc(mpc, own[0])
+        out = x
+        t = Timer(b.reps(5))
+        while t.next():
+            t.begin(mpc)
+            out = nl_sigmoid(mpc, x, method="decor")
+            t.end(mpc)
+        err = ct_err_1d(mpc, out, sigmoid_rows(own)[0])
+        if mpc.pid:
+            b.report("1024 per party", t, err)
+
+    if b.want(mpc, "ct.add.layouts_own_16x8"):
+        own_r = own_float_matrix(mpc, 16, 8, -1.0, 1.0)
+        own_c = own_float_matrix(mpc, 16, 8, -1.0, 1.0)
+        rw = Ciphertensor[Ciphertext].enc(mpc, own_r, encoding=ENC_ROW)
+        cw = Ciphertensor[Ciphertext].enc(mpc, own_c, encoding=ENC_COL)
+        out = rw
+        switches = 0
+        switched = 0
+        t = Timer(b.reps(3))
+        while t.next():
+            switched = mpc.mhe.stats.secure_mpc_mhe_switch_count
+            t.begin(mpc)
+            # A layout conversion among the compute parties: CP0 takes no part
+            if mpc.pid:
+                out = rw.add(mpc, cw)
+            t.end(mpc)
+            switches = mpc.mhe.stats.secure_mpc_mhe_switch_count - switched
+        err = ct_err_2d(mpc, out, (array(own_r) + array(own_c)).tolist())
+        if mpc.pid:
+            b.report(f"16x8 per party;switched_back={switches}", t, err)
+
+    if b.want(mpc, "mhe.switch.mpc_to_mhe_tall_64x1"):
+        V = shared_float_matrix(mpc, 64, 1, -1.0, 1.0)
+        st = Sharetensor.enc(mpc, V)
+        ct = st.to_ciphertensor(mpc)
+        t = Timer(b.reps(3))
+        while t.next():
+            t.begin(mpc)
+            ct = st.to_ciphertensor(mpc)
+            t.end(mpc)
+        err = ct_err_2d(mpc, ct, V)
+        if mpc.pid:
+            b.report(f"64x1;cts={len(ct._data)}", t, err)
+
+    if b.want(mpc, "mp.mpa.via_mpc_tall_64x1"):
+        V = array(shared_float_matrix(mpc, 64, 1, -1.0, 1.0))
+        m = MPA(mpc, V if mpc.pid == 1 else zeros_like(V))
+        m.aggregate()
+        if mpc.pid:
+            m._plain = empty_ndarray(float, 2)
+        out = m
+        t = Timer(b.reps(3))
+        while t.next():
+            t.begin(mpc)
+            out = m.via_mpc(lambda s: s + s)
+            t.end(mpc)
+        rv = out.reveal()
+        if mpc.pid:
+            b.report(f"64x1;cts={len(out._aggregate._data)}", t, max_abs_err_2d(rv, V + V))
+
+    if b.want(mpc, "ct.matmul.xt_tall_back_64x4"):
+        X = shared_float_matrix(mpc, 64, 4, -1.0, 1.0)
+        V = shared_float_matrix(mpc, 64, 1, -1.0, 1.0)
+        x = Ciphertensor[Ciphertext].enc(mpc, X)
+        st = Sharetensor.enc(mpc, V)
+        out = x
+        cts = 0
+        t = Timer(b.reps(2), warmup=0)
+        while t.next():
+            t.begin(mpc)
+            r = st.to_ciphertensor(mpc)
+            if mpc.pid:
+                out = ct_matmul(mpc, x.T, r)
+            t.end(mpc)
+            cts = len(r._data)
+        err = ct_err_2d(mpc, out, array(X).T @ array(V))
+        if mpc.pid:
+            b.report(f"(64x4).T@64x1;R cts={cts}", t, err)
+
+    if b.any_selected("mp.mpp.matmul_ntt_rr") or b.any_selected("mp.mpp.matmul_ntt_rc"):
+        per = 4
+        rows = per * n_cp
+        A = array(shared_float_matrix(mpc, rows, 3, -1.0, 1.0))
+        B = array(shared_float_matrix(mpc, rows, 3, -1.0, 1.0))
+        ea = MPP(mpc, partition_of(mpc, A, per))
+        ea.encrypt()
+        eb = MPP(mpc, partition_of(mpc, B, per))
+        eb.encrypt()
+        cb = MPP(mpc, partition_of(mpc, B, per))
+        for name in ("mp.mpp.matmul_ntt_rr_8x3", "mp.mpp.matmul_ntt_rr_8x3_mpc_switch", "mp.mpp.matmul_ntt_rc_8x3"):
+            if b.want(mpc, name):
+                clear = name.endswith("rc_8x3")
+                out = ea
+                boots = 0
+                t = Timer(b.reps(2), warmup=0)
+                while t.next():
+                    before = mpc.mhe.stats.secure_bootstrap_count
+                    t.begin(mpc)
+                    if clear:
+                        out = ea @ cb.T
+                    elif name.endswith("mpc_switch"):
+                        with mpc.allow_mpc_switch():
+                            out = ea @ eb.T
+                    else:
+                        out = ea @ eb.T
+                    t.end(mpc)
+                    boots = mpc.mhe.stats.secure_bootstrap_count - before
+                rv = out.reveal()
+                if mpc.pid:
+                    b.report(f"({rows}x3)@({rows}x3).T;bootstraps={boots}", t, max_abs_err_2d(rv, A @ B.T))
+
+
 def bench_setup_late(mpc, b: Bench):
     # After every other section; local work at CP1 that draws nothing
     if b.want(mpc, "mhe.setup.exact_encoder"):
@@ -2081,6 +2278,7 @@ def bench_mhe_main(mpc):
     bench_mp_arith(mpc, b)
     bench_mp_colwise(mpc, b)
     bench_scale_match(mpc, b)
+    bench_cost_items(mpc, b)
     bench_setup_late(mpc, b)
     b.finish(mpc)
 

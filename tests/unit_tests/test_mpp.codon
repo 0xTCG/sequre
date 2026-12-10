@@ -9,7 +9,7 @@ from sequre.lattiseq.ckks import Ciphertext
 from sequre.mpc.env import MPCEnv
 from sequre.types.ciphertensor import Ciphertensor
 from sequre.types.multiparty_aggregate import MPA
-from sequre.types.multiparty_partition import MPP
+from sequre.types.multiparty_partition import MPP, ROW_T_V1, ROW_T_CONVERTED, ROW_T_V2, _cheapest
 from sequre.types.multiparty_union import MPU
 from sequre.types.sharetensor import Sharetensor
 from sequre.utils.testing import assert_eq, assert_eq_approx
@@ -22,7 +22,7 @@ from sequre.stdlib.learn.lin_reg import LinReg
 
 from multiparty_testing import (
     unequal_ratios, ratios_with_empty, own_rows, cohort_matrix, partition, column, assert_parties_in_step, encrypted_at,
-    holders, sum_ratios, with_columns, shared_storage)
+    holders, sum_ratios, with_columns, shared_storage, common_ciphertexts)
 
 
 def test_mpp_getitem(mpp_a, raw_a):
@@ -637,6 +637,144 @@ def test_mpp_ambient_partitions(mpc):
                 assert_eq_approx(f"CP{mpc.pid}:\tMPA to_mpa of a tall 7 x 3, {label}", revealed_mpa, tall, error=1e-3)
                 assert_eq_approx(f"CP{mpc.pid}:\tMPA via_mpc of a tall 7 x 3, {label}", revealed_via, tall * 2.0, error=1e-3)
                 assert_eq_approx(f"CP{mpc.pid}:\tMPA rand of a vector, {label}", revealed_ones, ones((5,)), error=1e-3)
+
+
+def _ntt_factor(mpc, matrix, ratios: List[int], kind: int) -> MPP:
+    # Each compute party's rows of matrix (ratios) held in the clear (0), encrypted row-wise (1) or column-wise (2)
+    start, stop = own_rows(mpc, ratios)
+    x = MPP(mpc, matrix[start:stop] if mpc.pid else matrix, ratios)
+    if kind == 1:
+        x.encrypt()
+    elif kind == 2:
+        t = x.T
+        t.encrypt()
+        x = t.T
+    return x
+
+
+def _ntt_flags(mpc, x: MPP) -> List[int]:
+    # This party's partition: in the clear (-1), empty (-2), or its encryption's (_transposed, _diagonal_contiguous)
+    if mpc.pid == 0 or x.is_empty():
+        return [-2]
+    if x.is_local():
+        return [-1]
+    return [int(x._encryption_unified._transposed), int(x._encryption_unified._diagonal_contiguous)]
+
+
+def test_mpp_ntt_routes(mpc):
+    """M-MHE-30 (the user's decision, 2026-12-05): A @ B.T with both factors' partitions encrypted row-wise took V1 by
+    the flags alone, cell by cell (8 x 3 at [4, 4]: 5.8 s, 64 bootstraps a party at the parent), where converting both
+    factors to column-wise and TNT take a fraction. The product now takes the route of the lowest estimate, from the
+    agreed descriptors and the ratios (the same at every compute party): V1 stays where the factors are wide (8 x 64),
+    the narrow factors take a converted route with fewer bootstraps than V1's. Equal and unequal ratios, B with other row
+    counts than A, a party without rows, B in the clear; values against plaintext, the operands unchanged (the
+    conversions take copies), every party in step. Inside allow_mpc_switch() the product goes through MPC where its
+    public estimate wins, after one round with every party that finds A's partitions encrypted, and stays in HE where
+    a party holds A in the clear; its result row-wise, as V1's."""
+    n_cp = mpc.comms.number_of_parties - 1
+    slots = mpc.mhe.crypto_params.params.slots()
+    equal = [4 for _ in range(n_cp)]
+    other_counts = [3 + q for q in range(n_cp)]
+    # The wide benchmark shape keeps V1 (estimates only, as the product reads them)
+    assert_eq(f"CP{mpc.pid}:\tMPP A @ B.T route, 8 x 64 at {equal}: V1", _cheapest(MPP._ntt_costs(mpc, equal, equal, 64, True, False)), ROW_T_V1)
+    assert_eq(f"CP{mpc.pid}:\tMPP A @ B.T route, 8 x 3 at {equal}: not V1", _cheapest(MPP._ntt_costs(mpc, equal, equal, 3, True, False)) != ROW_T_V1, True)
+    for a_ratios, b_ratios in ((equal, equal), (unequal_ratios(n_cp), other_counts), (ratios_with_empty(n_cp), ratios_with_empty(n_cp))):
+        a = cohort_matrix(mpc, a_ratios.sum(), 3) * 0.25
+        b = cohort_matrix(mpc, b_ratios.sum(), 3) * 0.25
+        expected = a @ b.T
+        for b_kind in (1, 0):
+            label = f"MPP A @ B.T, A {a_ratios} row-wise, B {b_ratios} {'row-wise' if b_kind else 'in the clear'}"
+            x = _ntt_factor(mpc, a, a_ratios, 1)
+            y = _ntt_factor(mpc, b, b_ratios, b_kind)
+            boots = mpc.mhe.stats.secure_bootstrap_count
+            product = x @ y.T
+            boots = mpc.mhe.stats.secure_bootstrap_count - boots
+            revealed = product.reveal()
+            revealed_x = x.reveal()
+            revealed_y = y.reveal()
+            assert_parties_in_step(mpc, label)
+            if mpc.pid:
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, expected, error=0.01)
+                assert_eq(f"CP{mpc.pid}:\t{label}: A's partition as it was", _ntt_flags(mpc, x), [-2] if not a_ratios[mpc.pid - 1] else [0, 0])
+                assert_eq(f"CP{mpc.pid}:\t{label}: B's partition as it was", _ntt_flags(mpc, y), [-2] if not b_ratios[mpc.pid - 1] else ([0, 0] if b_kind else [-1]))
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: A's values as they were", revealed_x, a, error=0.01, silent_pass=True)
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: B's values as they were", revealed_y, b, error=0.01, silent_pass=True)
+                if a_ratios == equal and b_kind:
+                    # V1 takes one bootstrap a cell at d = 2 (B's 4 n_cp rows from 3 columns), every party's at every party
+                    v1_boots = n_cp * 4 * b_ratios.sum()
+                    assert_eq(f"CP{mpc.pid}:\t{label}: {boots} bootstraps, fewer than V1's {v1_boots}", boots < v1_boots, True)
+                if not product.is_empty() and product.has_unified_encryption():
+                    assert_eq(f"CP{mpc.pid}:\t{label}: the result's partition not diagonal", product._encryption_unified._diagonal_contiguous, False)
+
+    # Through MPC inside allow_mpc_switch(): its estimate wins at 8 x 3 (public, at every party alike)
+    a = cohort_matrix(mpc, equal.sum(), 3) * 0.25
+    b = cohort_matrix(mpc, equal.sum(), 3) * 0.25
+    x = _ntt_factor(mpc, a, equal, 1)
+    y = _ntt_factor(mpc, b, equal, 1)
+    with mpc.allow_mpc_switch():
+        wins = MPP._ntt_via_mpc_wins(mpc, x, y.T)
+        switched = mpc.mhe.stats.secure_mpc_mhe_switch_count
+        boots = mpc.mhe.stats.secure_bootstrap_count
+        product = x @ y.T
+        switched = mpc.mhe.stats.secure_mpc_mhe_switch_count - switched
+        boots = mpc.mhe.stats.secure_bootstrap_count - boots
+    revealed = product.reveal()
+    label = f"MPP A @ B.T through MPC inside allow_mpc_switch, {equal}"
+    assert_parties_in_step(mpc, label)
+    assert_eq(f"CP{mpc.pid}:\t{label}: the public estimate picks MPC", wins, True)
+    if mpc.pid:
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, a @ b.T, error=0.01)
+        assert_eq(f"CP{mpc.pid}:\t{label}: no bootstrap, the result switched back ({switched} ciphertexts)", (boots, switched > 0), (0, True))
+        assert_eq(f"CP{mpc.pid}:\t{label}: the result row-wise", _ntt_flags(mpc, product), [0, 0])
+    # A held in the clear at one party: the cohort is not encrypted, the product stays in HE (A encrypted for it: V1)
+    small = [2 for _ in range(n_cp)]
+    a2 = cohort_matrix(mpc, small.sum(), 3) * 0.25
+    mixed = encrypted_at(mpc, _ntt_factor(mpc, a2, small, 0), [q for q in range(2, n_cp + 1)])
+    y2 = _ntt_factor(mpc, a2, small, 1)
+    with mpc.allow_mpc_switch():
+        switched = mpc.mhe.stats.secure_mhe_mpc_switch_count
+        product = mixed @ y2.T
+        switched = mpc.mhe.stats.secure_mhe_mpc_switch_count - switched
+    revealed = product.reveal()
+    label = f"MPP A @ B.T inside allow_mpc_switch, A in the clear at CP1"
+    assert_parties_in_step(mpc, label)
+    if mpc.pid:
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, a2 @ a2.T, error=0.01)
+        assert_eq(f"CP{mpc.pid}:\t{label}: in HE, nothing switched to MPC", switched, 0)
+
+    # L-346: the estimate reads B's N x M in its layout and follows the route the product takes
+    x = _ntt_factor(mpc, a, equal, 1)
+    y = _ntt_factor(mpc, b, equal, 1)
+    cost = MPP._get_matmul_case_ntt_cost(x, y.T)
+    want = min(MPP._ntt_costs(mpc, equal, equal, 3, True, False))
+    if mpc.pid:
+        assert_eq_approx(f"CP{mpc.pid}:\tMPP A @ B.T estimate, row-wise factors: the chosen route's", [cost], [want], error=1e-9)
+    xc = _ntt_factor(mpc, a, equal, 2)
+    yc = _ntt_factor(mpc, b, equal, 2)
+    cost = MPP._get_matmul_case_ntt_cost(xc, yc.T)
+    placeholder = Ciphertensor[Ciphertext](shape=[3, equal.sum()], slots=slots)
+    placeholder._transposed = True
+    want = xc._encryption_unified.get_matmul_cost(placeholder._transposed_view(), n_cp) if mpc.pid else 0.0
+    if mpc.pid:
+        assert_eq_approx(f"CP{mpc.pid}:\tMPP A @ B.T estimate, column-wise factors: B {equal.sum()} x 3 column-wise", [cost], [want], error=1e-9)
+    # A cohort that does not choose (A in the clear at CP1, row-wise at the others) takes V1, and so does the estimate
+    # at every party, CP0 included: the most of each compute party's V1 estimate (review c32-r2-2: an encrypted party's
+    # own flags named the converted route). At 8 x 3 the converted route is the cheaper (asserted above), so the two differ
+    mixed = encrypted_at(mpc, _ntt_factor(mpc, a, equal, 0), [q for q in range(2, n_cp + 1)])
+    y3 = _ntt_factor(mpc, a, equal, 1)
+    cost = MPP._get_matmul_case_ntt_cost(mixed, y3.T)
+    placeholder = Ciphertensor[Ciphertext](shape=[equal.sum(), 3], slots=slots)
+    own = 0.0
+    if mpc.pid == 1:
+        own = mixed._local_data.get_matmul_cost(placeholder._transposed_view())
+    elif mpc.pid:
+        own = mixed._encryption_unified.get_matmul_cost(placeholder._transposed_view(), n_cp)
+    want = max(mpc.comms.collect(own, True)[1:])
+    costs = mpc.comms.collect(cost, True)
+    label = f"MPP A @ B.T estimate, A in the clear at CP1 and row-wise elsewhere: V1's at every party"
+    assert_eq_approx(f"CP{mpc.pid}:\t{label}", costs, [want for _ in costs], error=1e-9)
+    assert_eq(f"CP{mpc.pid}:\t{label}, not the converted route's", want != min(MPP._ntt_costs(mpc, equal, equal, 3, True, False)), True)
+    assert_parties_in_step(mpc, "MPP A @ B.T estimates")
 
 
 def test_mpp_mixed_products(mpc):
@@ -2136,6 +2274,54 @@ def test_mpp_public_product_refreshes_once(mpc):
         assert_parties_in_step(mpc, label)
 
 
+def test_mpp_transposed_views(mpc):
+    """M-MHE-17: MPP.T stays a copy (the user's decision, 2026-12-05), and the library reads a transposed operand through
+    views. At @ B with At = A.T and At's partitions at the bootstrap level: refreshed in place through the view, so At
+    leaves the first product refreshed and the second bootstraps less (at the parent the refresh stayed with a copy of
+    the partition, and every product bootstrapped it again). P @ X (ndarray @ MPP, X read through a view): X as it was,
+    the result sharing no ciphertext with it."""
+    n_cp = mpc.comms.number_of_parties - 1
+    lb = mpc.mhe.bootstrap_min_level
+    for ratios in ([4 for _ in range(n_cp)], unequal_ratios(n_cp)):
+        total = ratios.sum()
+        a = cohort_matrix(mpc, total, 3)
+        b = cohort_matrix(mpc, total, 5) * 0.5
+        pm = cohort_matrix(mpc, 2, total) * 0.5
+        A = held_as(mpc, a, ratios, 1)
+        B = held_as(mpc, b, ratios, 1)
+        At = A.T
+        label = f"MPP A.T @ B, A encrypted at {ratios}, A.T's partitions at the bootstrap level"
+        if mpc.pid:
+            assert_eq(f"CP{mpc.pid}:\tMPP.T a copy: no ciphertext shared", common_ciphertexts(A._encryption_unified, At._encryption_unified), 0)
+            At._encryption_unified._data = mpc.mhe.drop_level(At._encryption_unified._data, lb)
+        boots = List[int]()
+        for k in range(2):
+            before = mpc.mhe.stats.secure_bootstrap_count
+            revealed = (At @ B).reveal()
+            boots.append(mpc.mhe.stats.secure_bootstrap_count - before)
+            if mpc.pid:
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}, product {k + 1}", revealed, a.T @ b, error=2e-2)
+        if mpc.pid:
+            # A party with fewer rows than the most multiplies a padded copy of its partition (the aligner's), whose
+            # refresh stays with the copy
+            if ratios[mpc.pid - 1] == max(ratios):
+                assert_eq(f"CP{mpc.pid}:\t{label}: A.T refreshed in place (level {At._encryption_unified.level()})", At._encryption_unified.level() > lb, True)
+            assert_eq(f"CP{mpc.pid}:\t{label}: fewer bootstraps in the second product ({boots[1]} against {boots[0]})", boots[1] < boots[0], True)
+        assert_parties_in_step(mpc, label)
+
+        X = held_as(mpc, a, ratios, 1)
+        label = f"MPP P @ X (ndarray @ MPP), X encrypted at {ratios}"
+        R = pm @ X
+        revealed = R.reveal()
+        revealed_x = X.reveal()
+        if mpc.pid:
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, pm @ a, error=2e-2)
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}: X as it was", revealed_x, a, error=1e-3)
+            for enc in (R._encryption_unified, R._encryption_left, R._encryption_right):
+                assert_eq(f"CP{mpc.pid}:\t{label}: the result shares no ciphertext with X", common_ciphertexts(X._encryption_unified, enc), 0)
+        assert_parties_in_step(mpc, label)
+
+
 def test_mpp_column_wise_products(mpc):
     """H-60: products whose first factor is column-wise (encrypted from a transposed MPP, or mixed with partitions in the
     clear), at equal and unequal ratios and with a compute party holding no rows, against plaintext: X @ M (M public,
@@ -2305,6 +2491,8 @@ def test_mpp[TP](mpc: MPCEnv[TP], modulus: TP):
     test_mpp_cut_products_switch_once(mpc)
     test_mpp_tall_products_column_wise(mpc)
     test_mpp_public_product_refreshes_once(mpc)
+    test_mpp_transposed_views(mpc)
+    test_mpp_ntt_routes(mpc)
     test_mpp_setitem_other_layout(mpc)
 
     print(f'CP{mpc.pid}:\tSequre MHE MPP tests on {alg_struct} passed.\n')

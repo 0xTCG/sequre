@@ -11,10 +11,10 @@ from sequre.mpc.env import MPCEnv
 from sequre.lattiseq.ckks import Ciphertext
 from sequre.stdlib.builtin import sign
 from sequre.types.builtin import *
-from sequre.types.ciphertensor import Ciphertensor, MATMUL_VIA_MPC
+from sequre.types.ciphertensor import Ciphertensor, MATMUL_VIA_MPC, MATMUL_V3
 from sequre.utils.io import read_ndarray
 from sequre.types.utils import double_to_fp, fp_to_double
-from sequre.constants import HE_ENC_COST_ESTIMATE, MHE_MUL_TO_ADD_THRESHOLD, MPC_MODULUS_BITS, MPC_NBIT_F, ENC_ROW, ENC_COL
+from sequre.constants import HE_ENC_COST_ESTIMATE, MHE_MUL_TO_ADD_THRESHOLD, MPC_MODULUS_BITS, MPC_NBIT_F, ENC_ROW, ENC_COL, ENC_DIAG
 
 
 # Fixed point of the shares MPA.reveal masks (_masked_plain_share): twice the MPC fraction bits, and as many integer
@@ -499,11 +499,17 @@ class MPA[S, dtype]:
     def __matmul__(self, other):
         _self, _other = self._check_binary_operands(other)
         if isinstance(_other, ndarray) and static.len(S) == 2:
-            if _self._public_matmul_via_mpc(list(_other.shape)):
+            layout = _self._public_matmul_via_mpc(list(_other.shape))
+            if layout >= 0:
                 # One conversion of the whole MPA (the aggregate, or the sum of the encrypted shares) to MPC and back to
                 # an aggregate, at every party, CP0 included
                 mpc = self._mpc
-                return _self.via_mpc(lambda stensor: secure_operator.matmul(mpc, stensor, _other))
+                # In the layout the HE route gives (_matmul_public: row-wise for a row-wise aggregate; for a column-wise
+                # one column-wise, and row-wise where the result is wide), so that the route does not change the layout
+                # (M-MHE-29)
+                other_shape = list(_other.shape)
+                wide = len(other_shape) == 2 and other_shape[1] > _self.shape[0]
+                return _self.via_mpc(lambda stensor: secure_operator.matmul(mpc, stensor, _other), encoding=ENC_COL if layout == 1 and not wide else ENC_ROW)
         return MPA[S, _self.dtype]._matmul(self._mpc, _self, _other)
     
     def __truediv__(self, other) -> MPA[S, dtype]:
@@ -641,6 +647,16 @@ class MPA[S, dtype]:
             self._plain.T.copy() if self.has_plain() else self._plain,
             self._encryption.T,
             self._aggregate.T)
+
+    def _transposed_view(self) -> MPA[S, dtype]:
+        # The library's .T for an operand it only reads or refreshes, or a fresh result: no ciphertext copied (the
+        # encryptions are views over self's: M-MHE-17). The share in the clear is copied, as in .T: a transposed ndarray
+        # view does not pickle, and the result may reach a program. A path that changes its operand in place takes .T
+        return MPA[S, dtype]._from_parts(
+            self._mpc,
+            self._plain.T.copy() if self.has_plain() else self._plain,
+            self._encryption._transposed_view(),
+            self._aggregate._transposed_view())
     
     @property
     def I(self):
@@ -881,8 +897,15 @@ class MPA[S, dtype]:
         
         return (self * self).sum(axis)
     
-    def via_mpc(self, foo, *args):
-        return foo(self.to_sharetensor(), *args).to_mpa(self._mpc, dtype=dtype)
+    def via_mpc(self, foo, *args, encoding: str = ""):
+        # foo on the MPA's value as shares, back as an aggregate: in the layout encoding names; without one in the
+        # layout of the MPA's aggregate (to_sharetensor leaves one unless every share is in the clear) where foo keeps
+        # the shape and the aggregate is row-wise or column-wise (the user's decision, 2026-12-05: a tall aggregate came
+        # back row-wise, M-MHE-29), and in Ciphertensor.enc's layout where it has none, a diagonal-encoded one, or foo
+        # changed the shape (to_mpa)
+        stensor = foo(self.to_sharetensor(), *args)
+        source = self._aggregate if self._mpc.pid and self.has_aggregate() else Ciphertensor[Ciphertext]()
+        return stensor.to_mpa(self._mpc, encoding, source, dtype=dtype)
 
     def zeros[S2](self, shape: S2) -> MPA[S2, dtype]:
         return MPA[S2, dtype]._from_plain(self._mpc, zeros(shape, dtype=dtype))
@@ -944,7 +967,7 @@ class MPA[S, dtype]:
         # Every party drew the same data: encrypt it trivially, so the aggregate is the same ciphertexts everywhere.
         enc = Ciphertensor[Ciphertext].enc_public(mpc, rand_data)
         if transpose:
-            enc = enc.T
+            enc = enc._transposed_view()
         
         return MPA[S, dtype](mpc, enc, aggregate=True)
 
@@ -969,9 +992,9 @@ class MPA[S, dtype]:
             _agg_other = Ciphertensor[Ciphertext].placeholder(list(other.shape), slots)
             
             if self.has_distributed():
-                cost = _agg_self.get_matmul_cost(_agg_other)
+                cost = _agg_self.get_matmul_cost(_agg_other, self._mpc.comms.number_of_parties - 1)
             else:
-                cost = _agg_other.get_matmul_cost(_agg_self)
+                cost = _agg_other.get_matmul_cost(_agg_self, self._mpc.comms.number_of_parties - 1)
 
         return max(self._mpc.comms.collect(cost + HE_ENC_COST_ESTIMATE * Ciphertensor._count_ciphers(self.shape, slots), True)[1:])
     
@@ -1250,38 +1273,68 @@ class MPA[S, dtype]:
             return MPA[S, dtype](mpc, self._plain @ other)
 
         # Whether to switch to MPC was decided for the whole MPA (_matmul): this product stays in HE, as a switch here
-        # would need CP0 and would convert every party's copy of an aggregate
+        # would need CP0 and would convert every party's copy of an aggregate. No diagonal-encoded result, which slices,
+        # sums over rows and most products refuse, and whose refusals CP0, holding the value in the clear, would not
+        # raise: a column-wise aggregate takes M2 on the transposes where TNT would give one, as the MPP products do (the
+        # user, 2026-12-06, review c32-r2-1: M2 measured 1.45 s against TNT's 3.11 s at 16 x 8 @ 8 x 64). M2 on the
+        # transposes gives a column-wise result, a ciphertext per column: a wide one is converted to row-wise (the user,
+        # 2026-12-06, after review round 2: Z = sigmoid(X) @ W at 16 x 8 @ 8 x 64 came back in 64 ciphertexts, and
+        # Z.T @ Z, a row-wise factor by a column-wise one, took V1 a cell at a time: 825 s against the parent's 42 s).
+        # Among the compute parties (get_actual: mirrored for the aggregate, each party's own for encrypted shares),
+        # decided by the shape and the layout flags, the same at every compute party; CP0 holds the value in the clear
         allow_mpc_switch = mpc.default_allow_mpc_switch
+        allow_diagonal = mpc.default_allow_diagonal_results
         mpc.default_allow_mpc_switch = False
-        if self.has_aggregate():
-            result = MPA[S, dtype](mpc, self._aggregate @ other, aggregate=True)
-        else:
-            assert self.has_encryption(), "MPA: invalid/empty factor"
-            result = MPA[S, dtype](mpc, self._encryption @ other)
-        mpc.default_allow_mpc_switch = allow_mpc_switch
+        mpc.default_allow_diagonal_results = False
+        try:
+            aggregate = self.has_aggregate()
+            if aggregate:
+                product = self._aggregate @ other
+            else:
+                assert self.has_encryption(), "MPA: invalid/empty factor"
+                product = self._encryption @ other
+            product._is_broadcast = aggregate
+            shape = product.actual_shape
+            if product._transposed and not product._diagonal_contiguous and len(shape) == 2 and shape[1] > shape[0]:
+                product = product.get_actual(mpc)
+            result = MPA[S, dtype](mpc, product, aggregate=aggregate)
+        finally:
+            mpc.default_allow_mpc_switch = allow_mpc_switch
+            mpc.default_allow_diagonal_results = allow_diagonal
         return result
 
-    def _public_matmul_via_mpc(self, other_shape: List[int]) -> bool:
-        # Under allow_mpc_switch: whether the product with a plaintext matrix of other_shape switches to MPC (H-53).
-        # The switch is estimated on the MPA's shape as Ciphertensor's router estimates a row-wise tensor's, from public
-        # data; it applies only if the compute parties hold the MPA encrypted (as an aggregate or as encrypted shares)
-        # and row-wise, which CP0 cannot see: one round with every party, CP0 included, settles it. Call it at every
-        # party.
+    def _public_matmul_via_mpc(self, other_shape: List[int]) -> int:
+        # Under allow_mpc_switch: whether the product with a plaintext matrix of other_shape switches to MPC (H-53), and
+        # in which layout the MPA is held: 0 row-wise, 1 column-wise, -1 for no switch. The switch is estimated on the
+        # MPA's shape as Ciphertensor's router estimates a row-wise tensor's, and a column-wise one's with the route
+        # through MPC (_transposed_ndarray_route, diagonal results off, as _matmul_public runs the HE route), from public
+        # data; it applies only if the compute parties hold the
+        # MPA encrypted (as an aggregate or as encrypted shares), all in that layout, which CP0 cannot see: one round
+        # with every party, CP0 included, settles it, held only where an estimate picks MPC (a column-wise MPA had no
+        # MPC route before: the user, 2026-12-06, review c32-r2-1). Call it at every party.
         mpc = self._mpc
         if not mpc.default_allow_mpc_switch or static.len(S) != 2:
-            return False
+            return -1
         slots = mpc.mhe.crypto_params.params.slots()
         shape = list(self.shape)
-        placeholder = Ciphertensor[Ciphertext].placeholder(shape, slots)
-        if placeholder._ndarray_matmul_route(other_shape, True, True, mpc.pid, debug=False) != MATMUL_VIA_MPC:
-            return False
+        row_wise = Ciphertensor[Ciphertext].placeholder(shape, slots)
+        # A column-wise MPA's route through MPC is priced here, where the shape is the same at every party (a direct
+        # Ciphertensor's router has none for a column-wise self: review c32-r3-2)
+        wins = [row_wise._ndarray_matmul_route(other_shape, True, True, mpc.pid, debug=False) == MATMUL_VIA_MPC,
+                Ciphertensor[Ciphertext]._transposed_ndarray_route(shape, [shape[1], shape[0]], other_shape, slots, True, False, mpc.pid, debug=False) == MATMUL_VIA_MPC]
+        if not wins[0] and not wins[1]:
+            return -1
 
-        if mpc.pid == 0 or self.has_plain():
-            eligible = mpc.pid == 0
-        else:
+        # The layout: 0 row-wise, 1 column-wise, 2 neither (in the clear, diagonal); CP0's entry is not read
+        layout = 2
+        if mpc.pid and not self.has_plain():
             enc = self._aggregate if self.has_aggregate() else self._encryption
-            eligible = not enc._transposed and not enc._diagonal_contiguous
-        return all(mpc.comms.collect(eligible, include_trusted_dealer=True)[1:])
+            if not enc._diagonal_contiguous:
+                layout = int(enc._transposed)
+        layouts = mpc.comms.collect(layout, include_trusted_dealer=True)[1:]
+        if all(l == layouts[0] for l in layouts) and layouts[0] < 2 and wins[layouts[0]]:
+            return layouts[0]
+        return -1
     
     @sequre
     def _matmul[S, dtype](mpc, self: MPA[S, dtype], other) -> MPA[S, dtype]:
@@ -1294,15 +1347,101 @@ class MPA[S, dtype]:
         if self.has_distributed():
             self.encrypt()
             other.aggregate()
-            return MPA[S, dtype](mpc, self._encryption @ other._aggregate)
+            return MPA[S, dtype](mpc, MPA[S, dtype]._encrypted_product(mpc, self._encryption, other._aggregate, False, True, False))
         
         if other.has_distributed():
             other.encrypt()
             self.aggregate()
-            return MPA[S, dtype](mpc, self._aggregate @ other._encryption)
+            return MPA[S, dtype](mpc, MPA[S, dtype]._encrypted_product(mpc, self._aggregate, other._encryption, True, False, False))
 
         assert self.is_aggregate() and other.is_aggregate(), "MPA: invalid/empty factor"
-        return MPA[S, dtype](mpc, self._aggregate @ other._aggregate, aggregate=True)
+        return MPA[S, dtype](mpc, MPA[S, dtype]._encrypted_product(mpc, self._aggregate, other._aggregate, True, True, True), aggregate=True)
+
+    @staticmethod
+    def _encrypted_product(mpc, first: Ciphertensor[Ciphertext], other: Ciphertensor[Ciphertext], first_aggregate: bool, other_aggregate: bool, aggregate: bool) -> Ciphertensor[Ciphertext]:
+        # first @ other, two encrypted factors (each an aggregate or a party's encrypted shares), in a layout an MPA can
+        # hold (aggregate: the result's representation). A diagonal-encoded first factor by a column-wise second is
+        # (other.T @ first.T).T: a row-wise view by a lazily transposed diagonal factor, M3 v01 where it takes the
+        # shapes, with no conversion and the result column-wise (review c32-r6-1; the user, 2026-12-07: 1.28 s against
+        # the parent's 4.89 s on two diagonal factors at 16 x 16 by 16 x 4, where converting the diagonal factor led to
+        # M1, cell by cell, 7.26 s). The diagonal factor is refreshed in its storage first: the kernel bootstraps the
+        # diagonal storage of its transpose, a copy, so a factor near the bootstrap level paid again in every product
+        # (review c32-r7-2: 3.1 s against 1.85 s a product at 16 x 16 by 16 x 4), up to the levels the route spends
+        # before the product: one for the transpose of a factor stored as it is, one for the fold of a wide factor, one
+        # for the switch that converts a wide result (review c32-r8-1, the user, 2026-12-07: at 8 x 64 by 64 x 32 with
+        # the factor at level 6 of 9, 32 bootstraps and 115 MB every product, against one refresh of its 8 ciphertexts
+        # and 10.5 MB a product after; a lazily transposed square factor with a tall result needs none). A wide result is converted to
+        # row-wise, as _matmul_public converts its own (review c32-r7-1; the user's rule of 2026-12-06: Y.T @ Y on a
+        # wide Y = L @ Z otherwise took V1, 197.9 s against the parent's 45.5 s at 8 x 64 by 64 x 32 with Y). Otherwise
+        # _multipliable, the product, and _without_diagonal. Counted here, at the compute parties, as the product
+        # leaves the @sequre function (review c32-r7-3); a mismatch raises with the factors' own shapes before any
+        # work (c32-r7-4). The route reads the factors' flags and shapes, the same at every compute party.
+        mpc.stats.secure_matmul_count += 1
+        if first.ndim == 2 and other.ndim == 2:
+            first_shape = first.actual_shape
+            other_shape = other.actual_shape
+            assert first_shape[1] == other_shape[0], f"Ciphertensor: invalid matrix dimensions for matmul: {first_shape} x {other_shape}"
+        if first._diagonal_contiguous and other._transposed and not other._diagonal_contiguous:
+            first._is_broadcast = first_aggregate
+            other._is_broadcast = other_aggregate
+            other_t = other._transposed_view()
+            first_t = first._transposed_view()
+            if Ciphertensor[Ciphertext]._ct_matmul_route(other_t, first_t)[0] == MATMUL_V3:
+                # In place, in the factor's mode: the view's ciphertexts are the factor's
+                factor_shape = first.actual_shape
+                distance = int(not first._transposed) + int(factor_shape[0] < factor_shape[1]) + int(other.actual_shape[1] > factor_shape[0])
+                mpc.mhe.refresh(first._data, first_aggregate, min_level_distance=distance)
+                product = other_t.matmul(mpc, first_t)._transposed_view()
+                product._is_broadcast = aggregate
+                shape = product.actual_shape
+                if shape[1] > shape[0]:
+                    product = product.get_actual(mpc)
+                return product
+        factors = MPA._multipliable(mpc, first, other, first_aggregate, other_aggregate)
+        return MPA._without_diagonal(mpc, factors[0], factors[1], factors[0].matmul(mpc, factors[1]), aggregate)
+
+    @staticmethod
+    def _multipliable(mpc, first: Ciphertensor[Ciphertext], other: Ciphertensor[Ciphertext], first_aggregate: bool, other_aggregate: bool) -> Tuple[Ciphertensor[Ciphertext], Ciphertensor[Ciphertext]]:
+        # first and other (two encrypted factors), the diagonal-encoded one converted to row-wise where the kernels
+        # have no product of the pair: a diagonal-encoded first factor by a non-diagonal second (M3 v10) and a
+        # column-wise first factor by a diagonal-encoded second. Diagonal-encoded MPAs come from ENC_DIAG and from the
+        # MPU products that hand TNT's result on (M-MHE-34); their partners are row-wise or column-wise since this
+        # cluster (TNT's results here, values back from MPC), so such chains raised at the compute parties only where
+        # the parent ran them on two diagonal factors (review c32-r5-1; the user, 2026-12-07: the diagonal factor
+        # converted, for this product only). Converted once among the compute parties, as in _without_diagonal:
+        # mirrored for an aggregate, each party's own for encrypted shares; the MPA keeps its storage. Decided by the
+        # factors' flags, the same at every compute party (shares in one layout: M-MP-28).
+        if first._diagonal_contiguous and not other._diagonal_contiguous:
+            first._is_broadcast = first_aggregate
+            return (first._converted(mpc, lambda stensor: stensor, ENC_ROW), other)
+        if other._diagonal_contiguous and not first._diagonal_contiguous and first._transposed:
+            other._is_broadcast = other_aggregate
+            return (first, other._converted(mpc, lambda stensor: stensor, ENC_ROW))
+        return (first, other)
+
+    @staticmethod
+    def _without_diagonal(mpc, first: Ciphertensor[Ciphertext], other: Ciphertensor[Ciphertext], product: Ciphertensor[Ciphertext], aggregate: bool) -> Ciphertensor[Ciphertext]:
+        # first @ other (product, two encrypted factors) in a layout an MPA can hold. TNT's diagonal-encoded result (a
+        # column-wise first factor by a row-wise second: Z.T @ Z, or a tall value back from MPC, column-wise since
+        # M-MHE-29, times an encrypted matrix) is converted once among the compute parties, mirrored for an aggregate and
+        # each party's own for encrypted shares (no CP0, no round), to row-wise for a square or wide result and
+        # column-wise for a tall one, as MPP's products convert their partitions (_converted_if_diagonal; the user's
+        # choice of 2026-11-17/18: TNT and the conversion measured far faster than TN). Slices, sums over rows, most
+        # products and the MPU operations refuse diagonal storage at the compute parties while CP0, holding the value in
+        # the clear, goes on (review c32-r3-1, M-MHE-34; the user, 2026-12-06). A product of two diagonal-encoded
+        # factors (M3, diagonal-encoded as they are) stays as it is: a chain of such products runs on that storage
+        # (review c32-r4-1). Under default_encoding(ENC_DIAG) TNT's result stays diagonal-encoded, as at the parent
+        # (review c32-r5-1; the user, 2026-12-07); other default encodings do not apply, as an internal conversion
+        # names its layout (cluster 31, M-MHE-32) and MPP's products keep the shape's rule (review c32-r6-4). Decided
+        # by the factors' and the result's flags and the default encoding: the same at every compute party for
+        # aggregates, and for encrypted shares in one layout (shares in different layouts are not supported: M-MP-28).
+        product._is_broadcast = aggregate
+        if product.ndim != 2 or not product._diagonal_contiguous or first._diagonal_contiguous or other._diagonal_contiguous:
+            return product
+        shape = product.actual_shape
+        if Ciphertensor[Ciphertext]._ambient_encoding(mpc, shape[0], shape[1]) == ENC_DIAG:
+            return product
+        return product._converted(mpc, lambda stensor: stensor, ENC_COL if shape[0] > shape[1] else ENC_ROW)
 
     # Temporary helpers
     def slice_local(self, idx: int, *args) -> MPA[S, dtype]:

@@ -207,7 +207,7 @@ function works on both and gives the same results within the errors above.
 | `MPP` | locally, when every compute party holds its partition in the clear (one round to check); otherwise through MPC (`via_mpc`) |
 | `MPA` | through MPC (additive shares: no local shortcut) |
 | `MPU` | as its MPP or MPA |
-| `Ciphertensor` | through MPC, once per compute party's ciphertexts |
+| `Ciphertensor` | through MPC |
 
 Chebyshev without `clip` runs Clenshaw's recurrence on the input's own arithmetic for every type but plain lists and
 public Sharetensors (for example, homomorphically on encrypted MPP partitions). `"auto"` evaluates MPP, MPA, MPU and

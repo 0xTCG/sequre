@@ -6,7 +6,7 @@ from numpy import ndarray
 from sequre.utils.arrays import empty_ndarray
 
 from sequre.mpc.env import MPCEnv
-from sequre.types.ciphertensor import Ciphertensor
+from sequre.types.ciphertensor import Ciphertensor, MATMUL_TNT
 from sequre.types.multiparty_aggregate import MPA
 from sequre.utils.testing import assert_eq, assert_eq_approx, same_at_every_party
 from sequre.utils.utils import random_floats, random_ints
@@ -14,7 +14,7 @@ from sequre.utils.utils import random_floats, random_ints
 from internal.gc import sizeof
 
 from sequre.types.utils import double_to_fp, fp_to_double
-from sequre.constants import MPC_MODULUS_BITS, mpc_uint, ENC_ROW, ENC_DIAG
+from sequre.constants import MPC_MODULUS_BITS, mpc_uint, ENC_ROW, ENC_COL, ENC_DIAG
 
 from multiparty_testing import cohort_matrix, assert_parties_in_step, column, with_columns
 
@@ -275,7 +275,7 @@ def test_mpa_public_product_via_mpc(mpc):
         assert_parties_in_step(mpc, "MPA shares in the clear @ ndarray under allow_mpc_switch")
 
     revealed = [product_aggregate.reveal(), product_encrypted.reveal(), product_plain.reveal()]
-    assert_eq(f"CP{mpc.pid}:\tMPA @ ndarray under allow_mpc_switch: routes (aggregate, encrypted shares, in the clear)", switches, [True, True, False])
+    assert_eq(f"CP{mpc.pid}:\tMPA @ ndarray under allow_mpc_switch: routes (aggregate, encrypted shares, in the clear; the layout switched, -1 for none)", switches, [0, 0, -1])
     if mpc.pid:
         assert_eq_approx(f"CP{mpc.pid}:\tMPA aggregate @ ndarray via MPC", revealed[0], expected, error=0.01)
         assert_eq_approx(f"CP{mpc.pid}:\tMPA encrypted shares @ ndarray via MPC", revealed[1], expected, error=0.01)
@@ -285,7 +285,8 @@ def test_mpa_public_product_via_mpc(mpc):
     # The mirrored conversion directly: CP0 converts a placeholder of the aggregate's layout
     ciphers = aggregated._aggregate if mpc.pid else Ciphertensor[ckks.Ciphertext].zeros(mpc, [rows, cols])
     mirrored = ciphers.via_mpc(mpc, lambda stensor: secure_operator.matmul(mpc, stensor, public), mirrored=True, S=Tuple[int, int])
-    shapes = mpc.comms.collect(mirrored.shape, True)
+    # The logical shape: the 4 x 3 product comes back column-wise, a tall matrix's layout in Ciphertensor.enc (M-MHE-29)
+    shapes = mpc.comms.collect(mirrored.actual_shape, True)
     assert_eq(f"CP{mpc.pid}:\tCiphertensor via MPC, mirrored: the result's shape at every party, CP0 included", all(sh == [rows, 3] for sh in shapes), True)
     if mpc.pid:
         assert_eq_approx(f"CP{mpc.pid}:\tCiphertensor via MPC, mirrored", mirrored.reveal(mpc, source_pid=-1), expected, error=0.01)
@@ -348,6 +349,427 @@ def test_mpa_via_mpc_default_mode(mpc):
         assert_eq(f"CP{mpc.pid}:\t{label}: not flagged broadcast", per_party._is_broadcast, False)
         assert_eq_approx(f"CP{mpc.pid}:\t{label}", per_party.reveal(mpc), share @ public, error=0.01)
     assert_parties_in_step(mpc, label)
+
+
+def _aggregated(mpc, share: ndarray, ambient: str) -> MPA:
+    # An MPA of each party's share, aggregated (encrypted in the ambient encoding given)
+    mpa = MPA(mpc, share)
+    with mpc.default_encoding(ambient):
+        mpa.aggregate()
+    return mpa
+
+
+def test_mpa_via_mpc_layouts(mpc):
+    """M-MHE-29 (the user's decision, 2026-12-05): MPA.via_mpc gives its result the layout of the MPA's aggregate where
+    the function keeps the shape (at the parent every result came back row-wise, a tall one a ciphertext per row),
+    Ciphertensor.enc's layout where the MPA has no aggregate (shares in the clear) or the function changes the shape, the
+    layout named where the caller names one, and a set default encoding wins. A wide and a tall matrix, aggregates in
+    each layout; values against plaintext, every party in step."""
+    double = lambda stensor: secure_operator.add(mpc, stensor, stensor)
+    for rows, cols in ((2, 8), (8, 2)):
+        tall = rows > cols
+        share = array(random_floats((rows, cols), scale=1.0))
+        raw = mpc.comms.collect(share).sum() if mpc.pid else zeros_like(share)
+        shape = f"{rows} x {cols}"
+        for ambient in (ENC_ROW, ENC_COL, ""):
+            mpa = _aggregated(mpc, share, ambient)
+            source_t = ambient == ENC_COL or (ambient == "" and tall)
+            label = f"MPA via_mpc of a {shape} aggregate {'column' if source_t else 'row'}-wise"
+            out = mpa.via_mpc(double)
+            revealed = out.reveal()
+            named = mpa.via_mpc(double, encoding=ENC_ROW)
+            revealed_named = named.reveal()
+            with mpc.default_encoding(ENC_ROW):
+                defaulted = mpa.via_mpc(double)
+            revealed_defaulted = defaulted.reveal()
+            reshaped = mpa.via_mpc(lambda stensor: stensor.T)
+            revealed_reshaped = reshaped.reveal()
+            assert_parties_in_step(mpc, label)
+            if mpc.pid:
+                assert_eq(f"CP{mpc.pid}:\t{label}: the aggregate's layout", (out._aggregate._transposed, out._aggregate._diagonal_contiguous), (source_t, False))
+                assert_eq(f"CP{mpc.pid}:\t{label}: the aggregate's ciphertext count", len(out._aggregate._data), len(mpa._aggregate._data))
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, raw * 2.0, error=0.01)
+                assert_eq(f"CP{mpc.pid}:\t{label}, ENC_ROW named: row-wise", named._aggregate._transposed, False)
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}, ENC_ROW named", revealed_named, raw * 2.0, error=0.01)
+                assert_eq(f"CP{mpc.pid}:\t{label}, under a default ENC_ROW: row-wise", defaulted._aggregate._transposed, False)
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}, under a default ENC_ROW", revealed_defaulted, raw * 2.0, error=0.01)
+                assert_eq(f"CP{mpc.pid}:\t{label}, transposed on the shares: Ciphertensor.enc's layout", reshaped._aggregate._transposed, not tall)
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}, transposed on the shares", revealed_reshaped, raw.T, error=0.01)
+        # Shares in the clear (no aggregate): Ciphertensor.enc's layout, tall column-wise
+        plain = MPA(mpc, share)
+        out = plain.via_mpc(double)
+        revealed = out.reveal()
+        label = f"MPA via_mpc of a {shape} MPA in the clear"
+        assert_parties_in_step(mpc, label)
+        if mpc.pid:
+            assert_eq(f"CP{mpc.pid}:\t{label}: Ciphertensor.enc's layout", out._aggregate._transposed, tall)
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, raw * 2.0, error=0.01)
+
+
+def _held(m: MPA):
+    # What an MPA holds encrypted at a compute party: its aggregate, else its encrypted share
+    return m._aggregate if m.has_aggregate() else m._encryption
+
+
+def test_mpa_public_product_layouts(mpc):
+    """The user, 2026-12-06, after review c32-r2-1: MPA's public product of a column-wise MPA (a tall one's aggregate by
+    Ciphertensor.enc's rule, and what MPA.via_mpc gives back for it since M-MHE-29) takes M2 on the transposes, whose
+    result is column-wise, a ciphertext per column; a wide result is converted to row-wise among the compute parties,
+    and the route through MPC inside allow_mpc_switch() names row-wise for it, so both routes give the same layout. A
+    square or tall result stays column-wise. Z = sigmoid(X) @ W at 16 x 8 @ 8 x 64 came back in 64 ciphertexts, and
+    Z.T @ Z, a row-wise factor by a column-wise one, took V1 a cell at a time (825 s against the parent's 42 s); a
+    row-wise Z takes TNT. An aggregate and encrypted shares, outside and inside the block (8 x 4 by 4 x 16 and 4 x 8
+    through MPC there, 4 x 2 in HE); values against plaintext, the ciphertext counts, an aggregate the same at every
+    compute party, every party in step."""
+    rows, cols = 8, 4
+    share = array(random_floats((rows, cols), scale=1.0))
+    raw = mpc.comms.collect(share).sum() if mpc.pid else zeros_like(share)
+    for q in (16, 8, 2):
+        public = cohort_matrix(mpc, cols, q) * 0.25
+        expected = raw @ public
+        wide = q > rows
+        for aggregated in (True, False):
+            for switch in (False, True):
+                # Only an aggregate, or only encrypted shares: an MPA that holds its shares in the clear multiplies them
+                # in the clear
+                both = _aggregated(mpc, share, ENC_COL)
+                aggregate_only = MPA[Tuple[int, int], float]._from_parts(
+                    mpc, zeros((rows, cols)) if mpc.pid == 0 else empty_ndarray(float, 2), Ciphertensor[ckks.Ciphertext](),
+                    both._aggregate.copy() if mpc.pid else Ciphertensor[ckks.Ciphertext]())
+                encrypted = MPA(mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, share, encoding=ENC_COL)) if mpc.pid else MPA(mpc, zeros((rows, cols)))
+                mpa = aggregate_only if aggregated else encrypted
+                label = f"MPA {'aggregate' if aggregated else 'encrypted shares'} {rows} x {cols} column-wise @ ndarray {cols} x {q}{' inside allow_mpc_switch' if switch else ''}"
+                layout = -1
+                if switch:
+                    with mpc.allow_mpc_switch():
+                        layout = mpa._public_matmul_via_mpc([cols, q])
+                        product = mpa @ public
+                else:
+                    product = mpa @ public
+                # Read before the reveal, which aggregates encrypted shares and keeps the aggregate
+                held = _held(product)
+                flags = (held._transposed, held._diagonal_contiguous)
+                count = len(held._data)
+                kept_aggregate = product.has_aggregate()
+                same = same_at_every_party(mpc, held._data) if mpc.pid and kept_aggregate else True
+                revealed = product.reveal()
+                assert_parties_in_step(mpc, label)
+                if switch:
+                    assert_eq(f"CP{mpc.pid}:\t{label}: the route ({'through MPC, column-wise' if q > 2 else 'in HE'})", layout, 1 if q > 2 else -1)
+                if mpc.pid:
+                    want = "row-wise" if wide else "column-wise"
+                    # Through MPC an aggregate; in HE what the factor was (an aggregate, or each party's encrypted share)
+                    assert_eq(f"CP{mpc.pid}:\t{label}: {'an aggregate' if aggregated or (switch and q > 2) else 'encrypted shares'}", kept_aggregate, aggregated or (switch and q > 2))
+                    assert_eq(f"CP{mpc.pid}:\t{label}: the result {want}", flags, (not wide, False))
+                    assert_eq(f"CP{mpc.pid}:\t{label}: {min(rows, q)} ciphertexts", count, min(rows, q))
+                    assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, expected, error=0.01)
+                    assert_eq(f"CP{mpc.pid}:\t{label}: an aggregate the same at every compute party", same, True)
+                if wide and aggregated and not switch:
+                    # The Gram matrix of the wide result: TNT, a column-wise factor by a row-wise one
+                    gram = product.T @ product
+                    revealed_gram = gram.reveal()
+                    assert_parties_in_step(mpc, f"{label}, Z.T @ Z")
+                    if mpc.pid:
+                        route = Ciphertensor._ct_matmul_route(product.T._aggregate, product._aggregate)[0]
+                        assert_eq(f"CP{mpc.pid}:\t{label}, Z.T @ Z: TNT", route, MATMUL_TNT)
+                        assert_eq_approx(f"CP{mpc.pid}:\t{label}, Z.T @ Z", revealed_gram, expected.T @ expected, error=0.01)
+
+
+def _aggregate_only(mpc, share: ndarray, encoding: str) -> MPA[Tuple[int, int], float]:
+    # An MPA that is only the aggregate of the parties' shares, encrypted in the layout named (CP0 holds zeros)
+    both = _aggregated(mpc, share, encoding)
+    return MPA[Tuple[int, int], float]._from_parts(
+        mpc, zeros(share.shape) if mpc.pid == 0 else empty_ndarray(float, 2), Ciphertensor[ckks.Ciphertext](),
+        both._aggregate.copy() if mpc.pid else Ciphertensor[ckks.Ciphertext]())
+
+
+def test_mpa_encrypted_products_layouts(mpc):
+    """Review c32-r3-1 (the user, 2026-12-06): a product of two encrypted MPAs whose first factor is column-wise and
+    second row-wise takes TNT, whose result is diagonal-encoded; slices, sums over rows, the next product and the MPU
+    operations refuse that at the compute parties while CP0, holding the value in the clear, goes on. A tall value back
+    from MPC is column-wise since M-MHE-29, so sigmoid(X) @ B gave one where the parent gave a row-wise result, and
+    Z.T @ Z gave one at the parent too (M-MHE-34). The result is converted once among the compute parties, as MPP's
+    products convert theirs: row-wise for a square or wide result, column-wise for a tall one. Aggregates, encrypted
+    shares as either factor (each party's own, converted per party), a tall, a square (Z.T @ Z) and a wide result;
+    the route, the layout and ciphertext count, values against plaintext, an aggregate the same at every compute party,
+    then a slice, a sum over rows and a product on the tall result, every party in step. A product of two
+    diagonal-encoded factors is not TNT's: it stays diagonal, and a chain of them runs. A diagonal-encoded factor
+    with a partner the kernels cannot take it with is converted to row-wise (review c32-r5-1), except by a column-wise
+    second factor, which takes M3 v01 on the transposes (review c32-r6-1): a wide result of that route row-wise
+    (review c32-r7-1), the diagonal factor refreshed in its storage (c32-r7-2) as far above the bootstrap level as the
+    route spends (c32-r8-1), encrypted shares in their own mode, the conversion where M3 v01 does not take the shapes;
+    each product counted once at the compute parties, and a mismatch raising at every party (c32-r8-2). Under
+    default_encoding(ENC_DIAG) TNT's result stays diagonal."""
+    cases = ((16, 4, 4, "tall"), (8, 4, 8, "square (Z.T @ Z)"), (4, 8, 16, "wide"))
+    for p, m, q, kind in cases:
+        square = kind.startswith("square")
+        share_b = array(random_floats((m, q), scale=1.0))
+        raw_b = mpc.comms.collect(share_b).sum() if mpc.pid else zeros_like(share_b)
+        # Z.T @ Z: the first factor is the transpose (a column-wise copy) of the row-wise second
+        share_a = share_b.T if square else array(random_floats((p, m), scale=1.0))
+        raw_a = raw_b.T if square else (mpc.comms.collect(share_a).sum() if mpc.pid else zeros_like(share_a))
+        expected = raw_a @ raw_b
+        b_aggregate = _aggregate_only(mpc, share_b, ENC_ROW)
+        for first, second in (("aggregate", "aggregate"), ("encrypted shares", "aggregate"), ("aggregate", "encrypted shares")):
+            if square:
+                a = b_aggregate.T
+            else:
+                a_aggregate = _aggregate_only(mpc, share_a, ENC_COL)
+                a_shares = MPA(mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, share_a, encoding=ENC_COL)) if mpc.pid else MPA(mpc, zeros((p, m)))
+                a = a_shares if first == "encrypted shares" else a_aggregate
+            if square and first != "aggregate":
+                continue
+            b_shares = MPA(mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, share_b, encoding=ENC_ROW)) if mpc.pid else MPA(mpc, zeros((m, q)))
+            b = b_shares if second == "encrypted shares" else b_aggregate
+            label = f"MPA {first} {p} x {m} column-wise @ {second} {m} x {q} row-wise, {kind}"
+            route = Ciphertensor._ct_matmul_route(_held(a), _held(b))[0] if mpc.pid else MATMUL_TNT
+            z = a @ b
+            held = _held(z)
+            flags = (held._transposed, held._diagonal_contiguous)
+            count = len(held._data)
+            aggregate = z.has_aggregate()
+            same = same_at_every_party(mpc, held._data) if mpc.pid and aggregate else True
+            revealed = z.reveal()
+            assert_parties_in_step(mpc, label)
+            if mpc.pid:
+                tall = p > q
+                assert_eq(f"CP{mpc.pid}:\t{label}: TNT", route, MATMUL_TNT)
+                assert_eq(f"CP{mpc.pid}:\t{label}: {'an aggregate' if first == second else 'encrypted shares'}", aggregate, first == second)
+                assert_eq(f"CP{mpc.pid}:\t{label}: the result {'column' if tall else 'row'}-wise", flags, (tall, False))
+                assert_eq(f"CP{mpc.pid}:\t{label}: {q if tall else p} ciphertexts", count, q if tall else p)
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, expected, error=0.01)
+                assert_eq(f"CP{mpc.pid}:\t{label}: an aggregate the same at every compute party", same, True)
+            if kind == "tall" and first == "aggregate" and second == "aggregate":
+                # What the diagonal storage refused: a slice, a sum over rows, a product
+                b2 = _aggregate_only(mpc, array(random_floats((q, 2), scale=1.0)), ENC_ROW)
+                raw_b2 = b2.reveal()
+                rows = z[0:2]
+                sums = z.sum(axis=1)
+                product = z @ b2
+                revealed_rows = rows.reveal()
+                revealed_sums = sums.reveal()
+                revealed_product = product.reveal()
+                assert_parties_in_step(mpc, f"{label}, then a slice, a row sum and a product")
+                if mpc.pid:
+                    assert_eq_approx(f"CP{mpc.pid}:\t{label}, then Z[0:2]", revealed_rows, expected[0:2], error=0.01)
+                    assert_eq_approx(f"CP{mpc.pid}:\t{label}, then Z.sum(axis=1)", revealed_sums, expected.sum(axis=1), error=0.01)
+                    assert_eq_approx(f"CP{mpc.pid}:\t{label}, then Z @ B2", revealed_product, expected @ raw_b2, error=0.02)
+    # Two diagonal-encoded factors (M3): the result stays diagonal-encoded, as at the parent, and a chain of such
+    # products runs on it (review c32-r4-1: converting it to row-wise made the next product, a diagonal factor by a
+    # row-wise one, raise at the compute parties only)
+    share_g = array(random_floats((8, 8), scale=0.5))
+    share_h = array(random_floats((8, 8), scale=0.5))
+    raw_g = mpc.comms.collect(share_g).sum() if mpc.pid else zeros_like(share_g)
+    raw_h = mpc.comms.collect(share_h).sum() if mpc.pid else zeros_like(share_h)
+    g = _aggregate_only(mpc, share_g, ENC_DIAG)
+    h = _aggregate_only(mpc, share_h, ENC_DIAG)
+    label = "MPA aggregate 8 x 8 diagonal-encoded @ aggregate 8 x 8 diagonal-encoded"
+    gh = g @ h
+    diagonal = _held(gh)._diagonal_contiguous if mpc.pid else True
+    chained = g @ gh
+    revealed_gh = gh.reveal()
+    revealed_chained = chained.reveal()
+    assert_parties_in_step(mpc, label)
+    if mpc.pid:
+        assert_eq(f"CP{mpc.pid}:\t{label}: the result diagonal-encoded, as the factors", diagonal, True)
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed_gh, raw_g @ raw_h, error=0.02)
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}, then G @ (G @ H)", revealed_chained, raw_g @ (raw_g @ raw_h), error=0.05)
+    # The same with encrypted shares as either factor (each party's own diagonal-encoded share): the per-party products
+    # stay diagonal-encoded, encrypted shares (review c32-r5-2)
+    g_shares = MPA(mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, share_g, encoding=ENC_DIAG)) if mpc.pid else MPA(mpc, zeros((8, 8)))
+    h_shares = MPA(mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, share_h, encoding=ENC_DIAG)) if mpc.pid else MPA(mpc, zeros((8, 8)))
+    for first, second in (("encrypted shares", "aggregate"), ("aggregate", "encrypted shares")):
+        label = f"MPA {first} 8 x 8 diagonal-encoded @ {second} 8 x 8 diagonal-encoded"
+        gh = (g_shares @ h) if first == "encrypted shares" else (g @ h_shares)
+        diagonal = _held(gh)._diagonal_contiguous if mpc.pid else True
+        aggregate = gh.has_aggregate()
+        revealed_gh = gh.reveal()
+        assert_parties_in_step(mpc, label)
+        if mpc.pid:
+            assert_eq(f"CP{mpc.pid}:\t{label}: encrypted shares, diagonal-encoded", (aggregate, diagonal), (False, True))
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed_gh, raw_g @ raw_h, error=0.02)
+    # A diagonal-encoded factor with a partner the kernels cannot take it with (a non-diagonal second factor: M3 v10;
+    # a column-wise first factor): the diagonal-encoded one is converted to row-wise for the product (review c32-r5-1;
+    # the user, 2026-12-07). Such partners are what this cluster's products and values back from MPC now are, so these
+    # chains raised at the compute parties only where the parent ran them on two diagonal factors.
+    share_r = array(random_floats((8, 4), scale=0.5))
+    share_c = array(random_floats((8, 8), scale=0.5))
+    raw_r = mpc.comms.collect(share_r).sum() if mpc.pid else zeros_like(share_r)
+    raw_c = mpc.comms.collect(share_c).sum() if mpc.pid else zeros_like(share_c)
+    r = _aggregate_only(mpc, share_r, ENC_ROW)
+    c = _aggregate_only(mpc, share_c, ENC_COL)
+    # A diagonal-encoded first factor by a column-wise second takes M3 v01 on the transposes, (C.T @ G.T).T: no
+    # conversion, the result column-wise (review c32-r6-1; the user, 2026-12-07); converting G led to M1, cell by cell
+    share_t = array(random_floats((8, 4), scale=0.5))
+    raw_t = mpc.comms.collect(share_t).sum() if mpc.pid else zeros_like(share_t)
+    t = _aggregate_only(mpc, share_t, ENC_COL)
+    # A wide result of that route row-wise, as the public products give one (review c32-r7-1); a lazily transposed
+    # diagonal factor; shapes M3 v01 does not take (3 x 7 by 7 x 2), where the diagonal factor is converted
+    share_u = array(random_floats((8, 16), scale=0.5))
+    raw_u = mpc.comms.collect(share_u).sum() if mpc.pid else zeros_like(share_u)
+    u = _aggregate_only(mpc, share_u, ENC_COL)
+    u_shares = MPA(mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, share_u, encoding=ENC_COL)) if mpc.pid else MPA(mpc, zeros((8, 16)))
+    share_d = array(random_floats((3, 7), scale=0.5))
+    share_e = array(random_floats((7, 2), scale=0.5))
+    raw_d = mpc.comms.collect(share_d).sum() if mpc.pid else zeros_like(share_d)
+    raw_e = mpc.comms.collect(share_e).sum() if mpc.pid else zeros_like(share_e)
+    d = _aggregate_only(mpc, share_d, ENC_DIAG)
+    e = _aggregate_only(mpc, share_e, ENC_COL)
+    if mpc.pid:
+        assert_eq(f"CP{mpc.pid}:\tMPA aggregate 3 x 7 diagonal-encoded", _held(d)._diagonal_contiguous, True)
+    pairs = (("aggregate 8 x 8 diagonal-encoded @ aggregate 8 x 4 row-wise", raw_g @ raw_r),
+             ("aggregate 8 x 8 diagonal-encoded @ aggregate 8 x 8 column-wise", raw_g @ raw_c),
+             ("aggregate 8 x 8 column-wise @ aggregate 8 x 8 diagonal-encoded", raw_c @ raw_g),
+             ("encrypted shares 8 x 8 diagonal-encoded @ aggregate 8 x 4 row-wise", raw_g @ raw_r),
+             ("aggregate 8 x 8 column-wise @ encrypted shares 8 x 8 diagonal-encoded", raw_c @ raw_g),
+             ("aggregate 8 x 8 diagonal-encoded @ aggregate 8 x 4 column-wise (tall)", raw_g @ raw_t),
+             ("encrypted shares 8 x 8 diagonal-encoded @ aggregate 8 x 4 column-wise (tall)", raw_g @ raw_t),
+             ("aggregate 8 x 8 diagonal-encoded @ aggregate 8 x 16 column-wise (wide)", raw_g @ raw_u),
+             ("aggregate 8 x 8 diagonal-encoded, lazily transposed, @ aggregate 8 x 4 column-wise", raw_g.T @ raw_t),
+             ("aggregate 3 x 7 diagonal-encoded @ aggregate 7 x 2 column-wise (converted)", raw_d @ raw_e),
+             ("encrypted shares 8 x 8 diagonal-encoded @ aggregate 8 x 16 column-wise (wide)", raw_g @ raw_u),
+             ("aggregate 8 x 8 diagonal-encoded @ encrypted shares 8 x 16 column-wise (wide)", raw_g @ raw_u))
+    aggregates = (True, True, True, False, False, True, False, True, True, True, False, False)
+    # The layout flags (_transposed, _diagonal_contiguous): column-wise where M3 v01 ran on the transposes, unless the
+    # result is wide
+    layouts = ((False, False), (True, False), (False, False), (False, False), (False, False), (True, False), (True, False),
+               (False, False), (True, False), (False, False), (False, False), (False, False))
+    for i in range(len(pairs)):
+        label = f"MPA {pairs[i][0]}"
+        if i == 0: z = g @ r
+        elif i == 1: z = g @ c
+        elif i == 2: z = c @ g
+        elif i == 3: z = g_shares @ r
+        elif i == 4: z = c @ g_shares
+        elif i == 5: z = g @ t
+        elif i == 6: z = g_shares @ t
+        elif i == 7: z = g @ u
+        elif i == 8: z = g.T @ t
+        elif i == 9: z = d @ e
+        elif i == 10: z = g_shares @ u
+        else: z = g @ u_shares
+        flags = (_held(z)._transposed, _held(z)._diagonal_contiguous) if mpc.pid else layouts[i]
+        aggregate = z.has_aggregate()
+        same = same_at_every_party(mpc, _held(z)._data) if mpc.pid and aggregate else True
+        revealed = z.reveal()
+        assert_parties_in_step(mpc, label)
+        if mpc.pid:
+            assert_eq(f"CP{mpc.pid}:\t{label}: {'an aggregate' if aggregates[i] else 'encrypted shares'}", aggregate, aggregates[i])
+            assert_eq(f"CP{mpc.pid}:\t{label}: {'column' if layouts[i][0] else 'row'}-wise", flags, layouts[i])
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, pairs[i][1], error=0.02)
+            assert_eq(f"CP{mpc.pid}:\t{label}: an aggregate the same at every compute party", same, True)
+    # A diagonal-encoded factor at the bootstrap level: the first product on the transposes refreshes it in its
+    # storage, so the next one does not bootstrap it again (review c32-r7-2); its value and copies intact
+    low = _aggregate_only(mpc, share_g, ENC_DIAG)
+    if mpc.pid:
+        low._aggregate._data = mpc.mhe.drop_level(low._aggregate._data, mpc.mhe.bootstrap_min_level)
+    label = "MPA aggregate 8 x 8 diagonal-encoded at the bootstrap level @ aggregate 8 x 4 column-wise"
+    z = low @ t
+    refreshed = low._aggregate.level() > mpc.mhe.bootstrap_min_level + 1 if mpc.pid else True
+    same = same_at_every_party(mpc, low._aggregate._data) if mpc.pid else True
+    revealed = z.reveal()
+    revealed_low = low.reveal()
+    assert_parties_in_step(mpc, label)
+    if mpc.pid:
+        assert_eq(f"CP{mpc.pid}:\t{label}: the factor refreshed in its storage", refreshed, True)
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, raw_g @ raw_t, error=0.02)
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}: the factor's value", revealed_low, raw_g, error=0.02)
+        assert_eq(f"CP{mpc.pid}:\t{label}: the factor the same at every compute party", same, True)
+    # As far above the bootstrap level as the route spends before the product (review c32-r8-1; the user, 2026-12-07):
+    # a factor stored as it is two levels above with a wide result is refreshed (the transpose and the switch spend one
+    # each); a lazily transposed square one a level above with a tall result is not (the route spends none)
+    mid = _aggregate_only(mpc, share_g, ENC_DIAG)
+    if mpc.pid:
+        mid._aggregate._data = mpc.mhe.drop_level(mid._aggregate._data, mpc.mhe.bootstrap_min_level + 2)
+    label = "MPA aggregate 8 x 8 diagonal-encoded two levels above the bootstrap level @ aggregate 8 x 16 column-wise (wide)"
+    z = mid @ u
+    refreshed = mid._aggregate.level() > mpc.mhe.bootstrap_min_level + 2 if mpc.pid else True
+    revealed = z.reveal()
+    assert_parties_in_step(mpc, label)
+    if mpc.pid:
+        assert_eq(f"CP{mpc.pid}:\t{label}: the factor refreshed in its storage", refreshed, True)
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, raw_g @ raw_u, error=0.02)
+    lazy = _aggregate_only(mpc, share_g, ENC_DIAG).T
+    if mpc.pid:
+        assert_eq(f"CP{mpc.pid}:\tMPA aggregate 8 x 8 diagonal-encoded, transposed: lazily", (_held(lazy)._transposed, _held(lazy)._diagonal_contiguous), (True, True))
+        lazy._aggregate._data = mpc.mhe.drop_level(lazy._aggregate._data, mpc.mhe.bootstrap_min_level + 1)
+    label = "MPA aggregate 8 x 8 diagonal-encoded, lazily transposed, a level above the bootstrap level @ aggregate 8 x 4 column-wise (tall)"
+    z = lazy @ t
+    kept = lazy._aggregate.level() == mpc.mhe.bootstrap_min_level + 1 if mpc.pid else True
+    revealed = z.reveal()
+    assert_parties_in_step(mpc, label)
+    if mpc.pid:
+        assert_eq(f"CP{mpc.pid}:\t{label}: the factor not refreshed", kept, True)
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, raw_g.T @ raw_t, error=0.02)
+    # Encrypted shares are refreshed in their own mode, one council among the compute parties, here with CP1's share
+    # alone at the bootstrap level (review c32-r8-2)
+    low_shares = MPA(mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, share_g, encoding=ENC_DIAG)) if mpc.pid else MPA(mpc, zeros((8, 8)))
+    if mpc.pid == 1:
+        low_shares._encryption._data = mpc.mhe.drop_level(low_shares._encryption._data, mpc.mhe.bootstrap_min_level)
+    label = "MPA encrypted shares 8 x 8 diagonal-encoded, CP1's at the bootstrap level, @ aggregate 8 x 4 column-wise"
+    z = low_shares @ t
+    refreshed = low_shares._encryption.level() > mpc.mhe.bootstrap_min_level + 1 if mpc.pid else True
+    revealed = z.reveal()
+    revealed_low = low_shares.reveal()
+    assert_parties_in_step(mpc, label)
+    if mpc.pid:
+        assert_eq(f"CP{mpc.pid}:\t{label}: the share refreshed in its storage", refreshed, True)
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, raw_g @ raw_t, error=0.02)
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}: the factor's value", revealed_low, raw_g, error=0.02)
+    # Each product counted once, at the compute parties, on every route (review c32-r7-3), and a mismatch raising at
+    # every party, with the factors' own shapes at the compute parties (c32-r7-4; CP0 multiplies in the clear)
+    routes = ("M3 v01 on the transposes", "the conversion", "a column-wise by a row-wise factor", "two diagonal-encoded factors")
+    for i in range(len(routes)):
+        before = mpc.stats.secure_matmul_count
+        if i == 0: z = g @ t
+        elif i == 1: z = d @ e
+        elif i == 2: z = c @ r
+        else: z = g @ h
+        counted = mpc.stats.secure_matmul_count - before
+        assert_parties_in_step(mpc, f"MPA product by {routes[i]}")
+        assert_eq(f"CP{mpc.pid}:\tMPA product by {routes[i]}: counted {1 if mpc.pid else 0} times", counted, 1 if mpc.pid else 0)
+    small = _aggregate_only(mpc, array(random_floats((4, 4), scale=0.5)), ENC_COL)
+    label = "MPA aggregate 8 x 8 diagonal-encoded @ aggregate 4 x 4 column-wise"
+    message = ""
+    try:
+        z = g @ small
+    except AssertionError as err:
+        message = str(err)
+    except ValueError:
+        message = "in the clear"
+    assert_parties_in_step(mpc, label)
+    if mpc.pid:
+        assert_eq(f"CP{mpc.pid}:\t{label}: raises with the factors' shapes", "[8, 8] x [4, 4]" in message, True)
+    else:
+        assert_eq(f"CP0:\t{label}: raises in the clear", message, "in the clear")
+    # The reviewer's chain: L @ (Z.T @ Z), L an ENC_DIAG aggregate, Z.T @ Z TNT's result converted to row-wise
+    share_w = array(random_floats((4, 8), scale=0.5))
+    raw_w = mpc.comms.collect(share_w).sum() if mpc.pid else zeros_like(share_w)
+    w = _aggregate_only(mpc, share_w, ENC_ROW)
+    label = "MPA L @ (Z.T @ Z), L an 8 x 8 diagonal-encoded aggregate, Z a 4 x 8 row-wise aggregate"
+    gram = w.T @ w
+    gram_diagonal = _held(gram)._diagonal_contiguous if mpc.pid else False
+    chained = g @ gram
+    revealed_chained = chained.reveal()
+    assert_parties_in_step(mpc, label)
+    if mpc.pid:
+        assert_eq(f"CP{mpc.pid}:\t{label}: Z.T @ Z row-wise", gram_diagonal, False)
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed_chained, raw_g @ (raw_w.T @ raw_w), error=0.05)
+    # Under default_encoding(ENC_DIAG) TNT's result stays diagonal-encoded (decision 4: a set default encoding wins),
+    # and L @ (Z.T @ Z) takes M3 on two diagonal factors, as at the parent
+    label = "MPA L @ (Z.T @ Z) inside default_encoding(ENC_DIAG)"
+    with mpc.default_encoding(ENC_DIAG):
+        gram = w.T @ w
+        gram_diagonal = _held(gram)._diagonal_contiguous if mpc.pid else True
+        chained = g @ gram
+        chained_diagonal = _held(chained)._diagonal_contiguous if mpc.pid else True
+    revealed_gram = gram.reveal()
+    revealed_chained = chained.reveal()
+    assert_parties_in_step(mpc, label)
+    if mpc.pid:
+        assert_eq(f"CP{mpc.pid}:\t{label}: Z.T @ Z and the product diagonal-encoded", (gram_diagonal, chained_diagonal), (True, True))
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}: Z.T @ Z", revealed_gram, raw_w.T @ raw_w, error=0.02)
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed_chained, raw_g @ (raw_w.T @ raw_w), error=0.05)
 
 
 def test_mpa_reveal_sums_only(mpc):
@@ -1253,6 +1675,9 @@ def test_mpa[TP](mpc: MPCEnv[TP], modulus: TP):
     test_mpa_int_to_sharetensor(mpc)
     test_mpa_public_product_via_mpc(mpc)
     test_mpa_via_mpc_default_mode(mpc)
+    test_mpa_via_mpc_layouts(mpc)
+    test_mpa_public_product_layouts(mpc)
+    test_mpa_encrypted_products_layouts(mpc)
     test_mpa_reveal_sums_only(mpc)
     test_mpa_mixed_to_sharetensor(mpc)
     test_mpa_pad_with_value(mpc)

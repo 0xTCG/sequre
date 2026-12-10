@@ -16,7 +16,8 @@ from sequre.constants import (
     HE_MUL_COST_ESTIMATE, HE_ROT_COST_ESTIMATE,
     HE_ADD_COST_ESTIMATE, LATTISEQ_ROTATION_KEYS_COUNT,
     HE_ENC_COST_ESTIMATE, MHE_MPC_SWITCH_COST_ESTIMATE,
-    MPC_BIG_INT_MUL_COST, ENC_ROW, ENC_COL, ENC_DIAG)
+    MPC_BIG_INT_MUL_COST, ENC_ROW, ENC_COL, ENC_DIAG,
+    HE_MUL_RELIN_COST_ESTIMATE, HE_ENCODING_COST_ESTIMATE, HE_RESCALE_COST_ESTIMATE, MHE_BOOTSTRAP_COST_ESTIMATE)
 
 from sequre.settings import DEBUG
 
@@ -34,6 +35,13 @@ MATMUL_TNT: Static[int] = 5     # column-wise x row-wise, diagonal-encoded resul
 MATMUL_V2_T: Static[int] = 6    # M2 on the transposes: (B.T @ A.T).T
 MATMUL_TN: Static[int] = 7      # column-wise x row-wise, M2 with A read by columns (any shape)
 MATMUL_V3_11: Static[int] = 8   # diagonal-encoded x diagonal-encoded
+
+# What a function given to Ciphertensor.via_mpc is (its joined keyword): any function, run on each compute party's shares
+# apart; one that works on each entry alone; one that works on each row alone. The last two run once on every party's
+# shares joined (M-MHE-23)
+VIA_MPC_EACH: Static[int] = 0
+VIA_MPC_ELEMENT_WISE: Static[int] = 1
+VIA_MPC_ROW_WISE: Static[int] = 2
 
 
 class Ciphertensor[ctype]:
@@ -257,8 +265,9 @@ class Ciphertensor[ctype]:
     
     @property
     def T(self) -> Ciphertensor[ctype]:
-        # The same ciphertexts read transposed: a broadcast tensor's transpose is broadcast too (dropping the flag left
-        # its refreshes per party, M-MHE-26)
+        # The transpose, a tensor of its own: its ciphertexts are copies, so a program may change it in place and self
+        # stays as it was (the library takes _transposed_view, which copies nothing: M-MHE-17). A broadcast tensor's
+        # transpose is broadcast too (dropping the flag left its refreshes per party, M-MHE-26)
         ct = Ciphertensor[ctype](
             _data=self._data.copy(),
             shape=self.shape.copy(),
@@ -269,7 +278,25 @@ class Ciphertensor[ctype]:
             _is_broadcast=self._is_broadcast)
         ct._chunk_size = self._chunk_size
         return ct
-    
+
+    def _transposed_view(self) -> Ciphertensor[ctype]:
+        # The library's .T: the same ciphertexts read transposed, nothing copied (.T copies every ciphertext: M-MHE-17).
+        # The list is sliced, so the view's own list operations leave self's alone, but its ciphertexts are self's: a
+        # kernel's in-place refresh through the view (a rescale or a bootstrap: the values stay) lands on self, in the
+        # mode of self's flag, which the view keeps (a broadcast tensor's view stays broadcast: M-MHE-26). Take it for
+        # operands that are only read or refreshed, and for fresh results whose flag is flipped; a tensor handed to a
+        # program is .T, a tensor of its own
+        ct = Ciphertensor[ctype](
+            _data=self._data[:],
+            shape=self.shape.copy(),
+            slots=self.slots,
+            _transposed=self._transposed ^ True,
+            _diagonal_contiguous=self._diagonal_contiguous,
+            _skinny=self._skinny,
+            _is_broadcast=self._is_broadcast)
+        ct._chunk_size = self._chunk_size
+        return ct
+
     def I(self, mpc) -> Ciphertensor[ctype]:
         assert self.ndim == 2, "Ciphertensor: cannot get identity matrix from non-2-dimensional ciphertensor"
         m, n = self.shape[::-1] if self._transposed else self.shape
@@ -1460,7 +1487,8 @@ class Ciphertensor[ctype]:
             elif route == MATMUL_V3:
                 return self._matmul_v3_01(mpc, other, debug)
             elif route == MATMUL_V2_T:
-                return other.T._matmul_v2(mpc, self.T, debug).T
+                # Views, not copies (M-MHE-17): M2 refreshes its operands in place, which lands on self and other
+                return other._transposed_view()._matmul_v2(mpc, self._transposed_view(), debug)._transposed_view()
             elif route == MATMUL_TNT:
                 return self._matmul_tnt(mpc, other, debug)
             elif route == MATMUL_TN:
@@ -1649,27 +1677,36 @@ class Ciphertensor[ctype]:
 
         return diag_ct
     
-    def via_mpc[S](self, mpc, foo, *args, mirrored=False, exclude_parties=Set[int](), agree_with_cp0: bool = True, encoding: str = ""):
+    def via_mpc[S](self, mpc, foo, *args, mirrored=False, exclude_parties=Set[int](), agree_with_cp0: bool = True, encoding: str = "", joined: Static[int] = VIA_MPC_EACH):
         # foo runs on shares (its MPC protocol may need CP0, which deals randomness). The default mode switches every
-        # compute party's tensor in turn (N - 1 switches) and gives each party its own result back; mirrored switches a
-        # tensor that every compute party holds alike (an aggregate) once, into a result the same at every party. In the
-        # default mode a tensor flagged broadcast takes the mirrored way, as its copies, switched apart, came back as
-        # different ciphertexts that a decryption with source -1 cannot combine (L-274). CP0 runs the MPC side but cannot
-        # see the flag, so the hub sends it to every party, CP0 included, in one small round (the user's choice,
-        # 2026-11-18); every party calls via_mpc then, a compute party with an empty tensor included. In the default mode
-        # the same round carries every compute party's slot (empty or not, shape, layout flags: _slot_descriptor), and CP0
-        # runs foo on a placeholder of each non-empty slot's shape and layout, as often as the compute parties do; an
-        # empty slot is skipped at every party, and its holder gets an empty result (M-MHE-22). CP0 learns the shapes of
-        # the parties' tensors, which the MP types' ratios and placeholders tell it already. The compute parties collect
-        # their tensors before that round unless the tensor is broadcast, which it is at every compute party alike (the
-        # caller's promise: a tensor flagged broadcast is the same ciphertexts at every compute party, and so is its flag;
-        # debug builds check the flags, which the parent took from the hub alone, and raise at every party, CP0 told in
-        # the hub's round: reviews c31-r1-4, c31-r2-1). A caller at the
-        # compute parties alone passes agree_with_cp0=False, and mirrored as it knows it: nothing goes to CP0. With
-        # exclude_parties (PIDs) the excluded parties' tensors are not switched, the others' are per party whatever their
-        # flag, and the hub's round carries the slots to CP0 as in the default mode (L-074; no caller passes it). The
-        # result is encrypted back in the layout encoding names; without one it is the program's own matrix, in the
-        # ambient encoding (Sharetensor.to_ciphertensor).
+        # compute party's tensor to shares in turn (N - 1 switches) and each result back to its owner alone (the others
+        # received every party's result and dropped it: M-MHE-23); mirrored switches a tensor that every compute party
+        # holds alike (an aggregate) once, into a result the same at every party. In the default mode a tensor flagged
+        # broadcast takes the mirrored way, as its copies, switched apart, came back as different ciphertexts that a
+        # decryption with source -1 cannot combine (L-274). CP0 runs the MPC side but cannot see the flag, so the hub
+        # sends it to every party, CP0 included, in one small round (the user's choice, 2026-11-18); every party calls
+        # via_mpc then, a compute party with an empty tensor included. The same round carries, in the default mode, every
+        # compute party's slot (empty or not, shape, layout flags: _slot_descriptor), and with the flag set the hub's own
+        # tensor's, so that CP0 stands in for each switch with a placeholder of the shape and layout the compute parties
+        # switch; an empty slot is skipped at every party, and its holder gets an empty result (M-MHE-22). CP0 learns the
+        # shapes of the parties' tensors, which the MP types' ratios and placeholders tell it already. The compute
+        # parties collect their tensors before that round unless the tensor is broadcast, which it is at every compute
+        # party alike (the caller's promise: a tensor flagged broadcast is the same ciphertexts at every compute party,
+        # and so is its flag; debug builds check the flags, which the parent took from the hub alone, and raise at every
+        # party, CP0 told in the hub's round: reviews c31-r1-4, c31-r2-1). A caller at the compute parties alone passes
+        # agree_with_cp0=False, and mirrored as it knows it: nothing goes to CP0. With exclude_parties (PIDs) the
+        # excluded parties' tensors are not switched, the others' are per party whatever their flag, and the hub's round
+        # carries the slots to CP0 as in the default mode (L-074; no caller passes it).
+        # joined says what foo is, as the caller knows it: VIA_MPC_EACH (the default: any function) runs foo on each
+        # party's shares; VIA_MPC_ELEMENT_WISE (foo works on each entry alone) and VIA_MPC_ROW_WISE (on each row alone)
+        # run it once, on every party's shares joined (flattened and concatenated, or rows stacked), and split its
+        # result back by the slots, so that its openings do not grow with the parties (M-MHE-23). Only the default mode
+        # with the hub's round joins, and a row-wise join needs every non-empty slot to be a matrix of one column count:
+        # each party, CP0 included, decides from the slots, alike; otherwise foo runs per party.
+        # The result is encrypted back in the layout encoding names; without one, in the ambient encoding where one is
+        # set; otherwise each result in its own source's layout (row-wise or column-wise) where it has its source's
+        # shape, and in Ciphertensor.enc's layout where foo changed the shape or the source is diagonal-encoded (the
+        # user's decisions, 2026-12-05: _switched_back).
         ctensors = List[Ciphertensor[ctype]]()
         slot_descriptors = List[List[int]]()
         if not mirrored and agree_with_cp0 and not exclude_parties:
@@ -1679,55 +1716,140 @@ class Ciphertensor[ctype]:
                     differing = Ciphertensor._differing_broadcast_flags(mpc, self._is_broadcast)
             if mpc.pid and not self._is_broadcast and not differing:
                 ctensors = mpc.comms.collect(self)
-            mirrored, slot_descriptors = Ciphertensor._hub_flag_and_slots(mpc, self._is_broadcast, ctensors, differing)
+            mirrored, slot_descriptors = Ciphertensor._hub_flag_and_slots(mpc, self._is_broadcast, ctensors, differing, self._slot_descriptor())
         elif not mirrored and agree_with_cp0:
             ctensors = Ciphertensor._collected(mpc, self, exclude_parties)
-            _, slot_descriptors = Ciphertensor._hub_flag_and_slots(mpc, False, ctensors, List[int]())
+            _, slot_descriptors = Ciphertensor._hub_flag_and_slots(mpc, False, ctensors, List[int](), List[int]())
         elif not mirrored:
             ctensors = Ciphertensor._collected(mpc, self, exclude_parties)
         if mirrored:
-            # The same ciphertexts at every compute party (an aggregate): converted once. CP0's conversion is a
-            # placeholder with the result's shape and layout flags, as in the default mode.
+            # The same ciphertexts at every compute party (an aggregate): converted once, and switched back for every
+            # compute party (target -1). CP0's conversion is a placeholder in the layout of the hub's tensor (from the
+            # hub's round), or of its own stand-in where no round told it
             stensor = self.to_sharetensor(mpc, modulus=mpc.default_mpc_modulus, source_pid=-1, S=S, dtype=float)
             mpc_output = foo(stensor, *args)
-            out = mpc_output.to_ciphertensor(mpc, encoding=encoding)
-            # Switched back for every compute party (target -1): the same ciphertexts at every party
+            source = Ciphertensor._slot_placeholder(slot_descriptors[0]) if mpc.pid == 0 and slot_descriptors else self
+            out = Ciphertensor._switched_back(mpc, mpc_output, encoding, source.actual_shape, source._transposed, source._diagonal_contiguous, -1)
             out._is_broadcast = True
             return out
 
-        processed_ctensors = {}
-
-        for q in range(1, mpc.comms.number_of_parties):
+        # Each slot's source (the collected tensor, CP0's placeholder of it), an empty tensor where nothing is switched
+        n_cp = mpc.comms.number_of_parties - 1
+        sources = List[Ciphertensor[ctype]](n_cp)
+        for q in range(1, n_cp + 1):
             if q in exclude_parties:
-                continue
-            if mpc.pid:
-                if not ctensors[q - 1]:
-                    continue
-                # Collected from its holder: the same ciphertexts at every compute party
-                stensor = ctensors[q - 1].to_sharetensor(mpc, modulus=mpc.default_mpc_modulus, source_pid=-1, S=S, dtype=float)
+                sources.append(Ciphertensor[ctype](slots=self.slots))
+            elif mpc.pid:
+                sources.append(ctensors[q - 1])
             elif slot_descriptors:
-                if not slot_descriptors[q - 1][0]:
-                    continue
-                stensor = Ciphertensor._slot_placeholder(slot_descriptors[q - 1]).to_sharetensor(
-                    mpc, modulus=mpc.default_mpc_modulus, source_pid=-1, S=S, dtype=float)
+                d = slot_descriptors[q - 1]
+                sources.append(Ciphertensor._slot_placeholder(d) if d[0] else Ciphertensor[ctype](slots=self.slots))
             else:
-                stensor = self.to_sharetensor(mpc, modulus=mpc.default_mpc_modulus, source_pid=-1, S=S, dtype=float)
-            stensor = foo(stensor, *args)
-            processed_ctensors[q] = stensor.to_ciphertensor(mpc, encoding=encoding)
-        
-        if mpc.pid == 0:
-            # CP0's conversions are placeholders with the result's shape and layout flags: return one, not the
-            # input, so that CP0's later routing matches the compute parties'
-            for placeholder in processed_ctensors.values():
-                return placeholder
-            return self
+                sources.append(self)
 
+        mine = Ciphertensor[ctype](slots=self.slots)
+        cp0_out = self
+        held = False
+        if joined != VIA_MPC_EACH and agree_with_cp0 and not exclude_parties and Ciphertensor._joinable(sources, joined == VIA_MPC_ROW_WISE):
+            pieces = [source.to_sharetensor(mpc, modulus=mpc.default_mpc_modulus, source_pid=-1, S=S, dtype=float) for source in sources if source]
+            if joined == VIA_MPC_ELEMENT_WISE:
+                outputs = Ciphertensor._split_shares(foo(Ciphertensor._join_shares(pieces, True), *args), pieces, True, S=S)
+            else:
+                outputs = Ciphertensor._split_shares(foo(Ciphertensor._join_shares(pieces, False), *args), pieces, False, S=S)
+            k = 0
+            for q in range(1, n_cp + 1):
+                src = sources[q - 1]
+                if not src:
+                    continue
+                # Back to its owner alone (M-MHE-23), in its source's layout (M-MHE-29)
+                back = Ciphertensor._switched_back(mpc, outputs[k], encoding, src.actual_shape, src._transposed, src._diagonal_contiguous, q)
+                k += 1
+                if mpc.pid == q:
+                    mine = back
+                    held = True
+                elif mpc.pid == 0 and not held:
+                    cp0_out = back
+                    held = True
+        else:
+            for q in range(1, n_cp + 1):
+                src = sources[q - 1]
+                if not src:
+                    continue
+                stensor = src.to_sharetensor(mpc, modulus=mpc.default_mpc_modulus, source_pid=-1, S=S, dtype=float)
+                stensor = foo(stensor, *args)
+                # Back to its owner alone (M-MHE-23), in its source's layout (M-MHE-29)
+                back = Ciphertensor._switched_back(mpc, stensor, encoding, src.actual_shape, src._transposed, src._diagonal_contiguous, q)
+                if mpc.pid == q:
+                    mine = back
+                    held = True
+                elif mpc.pid == 0 and not held:
+                    cp0_out = back
+                    held = True
+
+        if mpc.pid == 0:
+            # CP0's result is its stand-in for the first non-empty slot's (a placeholder with that result's shape and
+            # layout flags), not the input, so that CP0's later routing matches the compute parties'
+            return cp0_out
         if mpc.pid in exclude_parties:
             return self
-        if mpc.pid not in processed_ctensors:
-            return Ciphertensor[ctype](slots=self.slots)  # an empty tensor: nothing to switch
+        return mine
 
-        return processed_ctensors[mpc.pid]
+    @staticmethod
+    def _joinable(sources: List[Ciphertensor[ctype]], rows: bool) -> bool:
+        # Whether via_mpc may run foo once on the joined slots: some slot holds a tensor and, for a row-wise join, every
+        # non-empty slot is a matrix of the same column count (logical shapes, from collected tensors or agreed
+        # descriptors: every party decides alike)
+        columns = -1
+        found = False
+        for source in sources:
+            if not source:
+                continue
+            found = True
+            if rows:
+                shape = source.actual_shape
+                if len(shape) != 2:
+                    return False
+                if columns >= 0 and shape[1] != columns:
+                    return False
+                columns = shape[1]
+        return found
+
+    @staticmethod
+    def _join_shares(pieces, flat: Static[bool]):
+        # The slots' shares as one tensor for a joined foo: each flattened and concatenated (flat), or their rows
+        # stacked. Fresh shares from switches, without Beaver partitions or cached roots
+        if flat:
+            joined = pieces[0].flatten()
+            for k in range(1, len(pieces)):
+                joined.share.extend(pieces[k].flatten().share)
+            return joined
+        else:
+            joined = pieces[0].copy()
+            for k in range(1, len(pieces)):
+                joined.share.extend(pieces[k].share)
+            return joined
+
+    @staticmethod
+    def _split_shares[S](output, pieces, flat: Static[bool]):
+        # foo's result on joined shares cut back into each slot's part: as many entries as the slot, in its shape (flat),
+        # or as many rows
+        parts = []
+        offset = 0
+        for piece in pieces:
+            if flat:
+                if static.len(S) == 2:
+                    rows, cols = piece.shape[0], piece.shape[1]
+                    parts.append(output[offset:offset + rows * cols].reshape([rows, cols]))
+                    offset += rows * cols
+                else:
+                    count = piece.shape[0]
+                    parts.append(output[offset:offset + count])
+                    offset += count
+            else:
+                rows = piece.shape[0]
+                parts.append(output[offset:offset + rows])
+                offset += rows
+        return parts
 
     @staticmethod
     def _differing_broadcast_flags(mpc, flag: bool) -> List[int]:
@@ -1742,11 +1864,12 @@ class Ciphertensor[ctype]:
         return List[int]()
 
     @staticmethod
-    def _hub_flag_and_slots(mpc, flag: bool, ctensors: List[Ciphertensor[ctype]], differing: List[int]) -> Tuple[bool, List[List[int]]]:
-        # The hub's flag and, if it is not set, the descriptors of the collected tensors (ctensors, at the hub), sent to
-        # every other party, CP0 included (one round): every party calls it. Broadcast flags that differ between the
-        # compute parties (differing, every compute party's, from _differing_broadcast_flags) go instead, after a 2, and
-        # every party raises.
+    def _hub_flag_and_slots(mpc, flag: bool, ctensors: List[Ciphertensor[ctype]], differing: List[int], own: List[int]) -> Tuple[bool, List[List[int]]]:
+        # The hub's flag and, if it is not set, the descriptors of the collected tensors (ctensors, at the hub), or, if
+        # it is, the descriptor of the hub's own tensor (own: the broadcast tensor's layout, which CP0's stand-in takes),
+        # sent to every other party, CP0 included (one round): every party calls it. Broadcast flags that differ between
+        # the compute parties (differing, every compute party's, from _differing_broadcast_flags) go instead, after a 2,
+        # and every party raises.
         hub = mpc.comms.hub_pid
         message = List[List[int]]()
         if mpc.pid == hub:
@@ -1757,6 +1880,8 @@ class Ciphertensor[ctype]:
                 if not flag:
                     for ctensor in ctensors:
                         message.append(ctensor._slot_descriptor())
+                elif own:
+                    message.append(own)
             mpc.comms.send_to_all_from(message, hub, include_trusted_dealer=True)
         else:
             message = mpc.comms.receive_as_jar(hub, List[List[int]])
@@ -1774,6 +1899,25 @@ class Ciphertensor[ctype]:
         shape = [self.shape[k] if k < len(self.shape) else 0 for k in range(2)]
         return [int(bool(self)), len(self.shape), shape[0], shape[1], int(self._transposed),
                 int(self._diagonal_contiguous), int(self._skinny), self.slots]
+
+    @staticmethod
+    def _switched_back(mpc, stensor, encoding: str, source_shape: List[int], transposed: bool, diagonal: bool, target_pid: int) -> Ciphertensor[Ciphertext]:
+        # A switch back from MPC: the shares of foo's result (stensor, a matrix in its own orientation) encrypted for
+        # target_pid alone, or for every compute party with -1 (CP0 gets a placeholder). In the layout encoding names;
+        # without one, in the ambient encoding where one is set; otherwise, where the result has its source's shape
+        # (source_shape, the logical shape of the tensor foo's input came from; empty for none), in its source's layout,
+        # row-wise or column-wise (the user's decision, 2026-12-05: a tall matrix came back row-wise, a ciphertext per
+        # row, M-MHE-29); where it has none, a shape of its own or a diagonal-encoded source, in Ciphertensor.enc's
+        # layout (tall column-wise, otherwise row-wise: to_ciphertensor). A diagonal-encoded source counts as none (the
+        # user, 2026-12-05, review c32-r1-1): slices, sums over rows and most products refuse diagonal storage, and the
+        # square and wide matrices it holds come back row-wise, as they did before (tall ones column-wise, by enc's rule)
+        if encoding or mpc.default_ciphertensor_encoding or not source_shape or diagonal:
+            return stensor.to_ciphertensor(mpc, target_pid, encoding)
+        if not isinstance(stensor.share, list[list]):
+            return stensor.to_ciphertensor(mpc, target_pid, encoding)
+        if stensor.shape != source_shape:
+            return stensor.to_ciphertensor(mpc, target_pid, encoding)
+        return stensor.to_ciphertensor(mpc, target_pid, ENC_COL if transposed else ENC_ROW)
 
     @staticmethod
     def _slot_placeholder(d: List[int]) -> Ciphertensor[Ciphertext]:
@@ -1801,8 +1945,9 @@ class Ciphertensor[ctype]:
                 k += 1
         return full
 
-    def get_matmul_cost(self, other) -> float:
-        # The cost of the route matmul takes (inf where it raises), from public shapes and flags only
+    def get_matmul_cost(self, other, parties: int = 2) -> float:
+        # The cost of the route matmul takes (inf where it raises), from public shapes and flags only; parties, the
+        # compute parties, counts the bootstraps of V1 on two ciphertexts, which every compute party joins
         if isinstance(other, Ciphertensor):
             first_shape = self.actual_shape
             other_shape = other.actual_shape
@@ -1821,6 +1966,8 @@ class Ciphertensor[ctype]:
             elif route == MATMUL_TN:
                 return Ciphertensor._get_matmul_tn_cost_by_shape(first_shape, other_shape, self.slots)
             elif route == MATMUL_V1:
+                if isinstance(self, Ciphertensor[Ciphertext]) and isinstance(other, Ciphertensor[Ciphertext]):
+                    return Ciphertensor._get_matmul_v1_ct_cost_by_shape(first_shape, other_shape, self.slots, parties)
                 return Ciphertensor._get_matmul_v1_cost(self, other)
             elif route == MATMUL_V2:
                 return Ciphertensor._get_matmul_v2_cost(self, other)
@@ -1879,6 +2026,30 @@ class Ciphertensor[ctype]:
         iter_count = first_shape[0] * other_shape[1]
 
         return iter_count * (ctx_per_row * HE_MUL_COST_ESTIMATE + (slots - 1).bitlen() * HE_ROT_COST_ESTIMATE)
+
+    @staticmethod
+    def _get_matmul_v1_ct_cost_by_shape(first_shape, other_shape, slots, parties: int) -> float:
+        # V1 (_matmul_v1_at) of two ciphertexts, p x m @ m x q: p x q cells, one at a time. Each takes one relinearized
+        # product, a slot sum (bitlen(m - 1) rotations, a mirror rotation and a mask) and, where m < q, a replication to
+        # q slots: d = ceil(log2(q / m)) doublings of a rotation and two masks each, and a final mask; d + 3 rescales (2
+        # without a replication). A cell's chain of about d + 4 levels takes a bootstrap at d = 2 or 3, two at d = 4 or
+        # 5, and every compute party (parties) joins every party's. It comes to 0.72 to 0.85 times the kernel's time as
+        # M-MHE-30's probe measured it at 8 x 64, 16 x 3, 16 x 12, 40 x 8, 64 x 4 and 24 x 3 (the refreshes' councils,
+        # 5 to 19 a cell, are not counted); the estimate by shape above, which counts 13 rotations a cell, the product
+        # at a plaintext product's cost and nothing else, came to 0.4 to 1.1 times
+        p, m, q = first_shape[0], first_shape[1], other_shape[1]
+        ctx_per_row = (m + slots - 1) // slots
+        doublings = 0
+        while m > 0 and (m << doublings) < q:
+            doublings += 1
+        masks = 2 * doublings + 3 if doublings else 2
+        rescales = doublings + 3 if doublings else 2
+        bootstraps = doublings // 2 if doublings >= 2 else 0
+        rotations = (min(m, slots) - 1).bitlen() + 1 + doublings
+        cell = (ctx_per_row * HE_MUL_RELIN_COST_ESTIMATE + rotations * HE_ROT_COST_ESTIMATE +
+                masks * (HE_MUL_COST_ESTIMATE + HE_ENCODING_COST_ESTIMATE) + rescales * HE_RESCALE_COST_ESTIMATE +
+                parties * bootstraps * MHE_BOOTSTRAP_COST_ESTIMATE)
+        return p * q * cell
 
     @staticmethod
     def _get_matmul_v2_cost_by_shape(first_shape, other_shape, slots):
@@ -2153,7 +2324,10 @@ class Ciphertensor[ctype]:
         # via-MPC route, and for the others returns a placeholder with the result's shape and layout flags (H-17)
         route = self._ndarray_matmul_route(other_shape, mpc.default_allow_mpc_switch, mpc.default_allow_diagonal_results, mpc.pid, debug)
         if route == MATMUL_VIA_MPC:
-            return self.via_mpc(mpc, lambda stensor: secure_operator.matmul(mpc, stensor, other), S=Tuple[int, int])
+            # A row-wise self (a column-wise one has no route through MPC here: review c32-r3-2): row-wise, as its HE
+            # routes give it, so that the route does not change the layout (M-MHE-29); each row's product alone: once
+            # on every compute party's rows stacked (M-MHE-23)
+            return self.via_mpc(mpc, lambda stensor: secure_operator.matmul(mpc, stensor, other), S=Tuple[int, int], encoding=ENC_ROW, joined=VIA_MPC_ROW_WISE)
         if mpc.pid == 0:
             return Ciphertensor._matmul_placeholder(mpc, route, self_shape, other_shape)
 
@@ -2163,11 +2337,13 @@ class Ciphertensor[ctype]:
         elif route == MATMUL_TNT:
             return self._matmul_tnt(mpc, other, debug)
         elif route == MATMUL_V2_T:
-            # M2 multiplies a copy of each of self's stored rows, which it refreshes (self.T copies the ciphertexts): self
-            # is refreshed first, once and in place, in its own mode, so that no copy needs a refresh and the refresh
-            # stays with self (a column-wise partition at the bootstrap level took a council per product, every product)
+            # M2 multiplies a copy of each of self's stored rows (mul copies a row, then refreshes the copy): self is
+            # refreshed first, once and in place, in its own mode, so that no copy needs a refresh (a column-wise
+            # partition at the bootstrap level took a council per product, every product). The transposes are views
+            # (M-MHE-17), so the refresh stays with the caller's tensor, also when self is itself the view that
+            # ndarray @ Ciphertensor takes of its operand
             mpc.mhe.refresh(self._data, self._is_broadcast, min_level_distance=1)
-            return other.T._matmul_v2(mpc, self.T, debug).T
+            return other.T._matmul_v2(mpc, self._transposed_view(), debug)._transposed_view()
         elif route == MATMUL_V1:
             other_cipher = Ciphertensor[Plaintext].enc(mpc, other.T, encoding=ENC_ROW)
             other_cipher._transposed = True
@@ -2183,7 +2359,11 @@ class Ciphertensor[ctype]:
         # The kernel for self @ (plaintext of other_shape): the cheapest within its domain, from public shapes, layout
         # flags, allow_mpc_switch and allow_diagonal only, so every party takes the same one. Without allow_diagonal
         # (mpc.default_allow_diagonal_results) a column-wise self takes M2 on the transposes (V2_T) where TNT would give a
-        # diagonal-encoded result.
+        # diagonal-encoded result. With allow_mpc_switch the route through MPC is a candidate for a row-wise self only: a
+        # column-wise self's is priced on its row count, which M2 on the transposes' is not, so parties holding their own
+        # tensors of different row counts would take different routes (review c32-r3-2; the user, 2026-12-06: a direct
+        # Ciphertensor's column-wise self keeps the HE routes; MPA, whose shape is the same at every party, prices the
+        # route through MPC for its column-wise layout with _transposed_ndarray_route)
         self_shape = self.actual_shape
         if self._diagonal_contiguous:
             p, m, q = self_shape[0], self_shape[1], other_shape[1]
@@ -2194,14 +2374,7 @@ class Ciphertensor[ctype]:
             return MATMUL_V3_11
 
         if self._transposed:
-            if not allow_diagonal and self_shape[0] > 1 and other_shape[1] > 1:
-                return MATMUL_V2_T
-            transposed_costs = (
-                Ciphertensor._get_matmul_tnt_cost_by_shape(self_shape, other_shape, self.slots),
-                Ciphertensor._get_matmul_v2_t_cost_by_shape(self_shape, other_shape, self.slots))
-            if debug:
-                print(f"\nCP{pid}:\tMatmul costs for transposed case:\n\tTNT: {transposed_costs[0]}\n\tM2: {transposed_costs[1]}\n")
-            return MATMUL_TNT if argmin(transposed_costs) == 0 else MATMUL_V2_T
+            return Ciphertensor._transposed_ndarray_route(self_shape, self.shape, other_shape, self.slots, False, allow_diagonal, pid, debug)
             
         costs = (Ciphertensor._get_matmul_via_mpc_cost_by_shape(self.shape, other_shape, self.slots) if allow_mpc_switch else inf,
                  Ciphertensor._get_matmul_v1_cost_by_shape(self.shape, other_shape, self.slots),
@@ -2212,6 +2385,25 @@ class Ciphertensor[ctype]:
             print(f"\nCP{pid}:\tMatmul costs:\n\tVia MPC: {costs[0]}\n\tM1: {costs[1]}\n\tM2: {costs[2]}\n\tM3: {costs[3]}\n\tBSGS: {costs[4]}\n")
             
         return [MATMUL_VIA_MPC, MATMUL_V1, MATMUL_V2, MATMUL_V3, MATMUL_BSGS][argmin(costs)]
+
+    @staticmethod
+    def _transposed_ndarray_route(self_shape: List[int], stored_shape: List[int], other_shape: List[int], slots: int, via_mpc_candidate: bool, allow_diagonal: bool, pid: int, debug: Static[bool]) -> int:
+        # The kernel for a column-wise (lazily transposed) self of logical self_shape (stored_shape stored) @ a plaintext
+        # of other_shape: TNT, M2 on the transposes (V2_T, alone where diagonal results are off and TNT's result would be
+        # diagonal-encoded), and with via_mpc_candidate the route through MPC, priced on the stored ciphertexts (the
+        # user, 2026-12-06, review c32-r2-1). Only for a self whose shape is the same at every party (MPA): the MPC
+        # price reads the row count (review c32-r3-2)
+        via_mpc = Ciphertensor._get_matmul_via_mpc_cost_by_shape(stored_shape, other_shape, slots) if via_mpc_candidate else inf
+        v2_t = Ciphertensor._get_matmul_v2_t_cost_by_shape(self_shape, other_shape, slots)
+        if not allow_diagonal and self_shape[0] > 1 and other_shape[1] > 1:
+            return MATMUL_VIA_MPC if via_mpc < v2_t else MATMUL_V2_T
+        transposed_costs = (
+            Ciphertensor._get_matmul_tnt_cost_by_shape(self_shape, other_shape, slots),
+            v2_t,
+            via_mpc)
+        if debug:
+            print(f"\nCP{pid}:\tMatmul costs for transposed case:\n\tTNT: {transposed_costs[0]}\n\tM2: {transposed_costs[1]}\n\tVia MPC: {transposed_costs[2]}\n")
+        return [MATMUL_TNT, MATMUL_V2_T, MATMUL_VIA_MPC][argmin(transposed_costs)]
 
     @staticmethod
     def _bsgs_split(n: int):
@@ -2448,7 +2640,7 @@ class Ciphertensor[ctype]:
         assert Ciphertensor._v3_01_supported(m, q, other._transposed, self.slots), f"Ciphertensor: _matmul_v3_01 does not support {self.shape} x diagonal-encoded {other_actual_shape}: it needs max(m, q) <= {self.slots} slots, max(m, q) + min(m, q) - 1 <= {self.slots} unless m divides the slots, and the larger of m and q to be a multiple of the smaller one for a tall (or lazily transposed) second operand"
         
         # The diagonal storage of B itself: a lazily transposed operand holds B^T's
-        other_diag = other.T.actual_transpose(mpc) if other._transposed else other
+        other_diag = other._transposed_view().actual_transpose(mpc) if other._transposed else other
         other_is_broadcast = True if isinstance(other, Ciphertensor[Plaintext]) else other._is_broadcast
         is_broadcast = self._is_broadcast and other_is_broadcast
         
@@ -2516,7 +2708,7 @@ class Ciphertensor[ctype]:
         assert Ciphertensor._v3_11_supported(self_actual_shape[0], self_actual_shape[1], other_actual_shape[1], self.slots), f"Ciphertensor: _matmul_v3_11 does not support diagonal-encoded {self_actual_shape} x {other_actual_shape}: it needs each of p, m, q to divide or be divisible by the others, max(p, m, q) <= {self.slots} slots, no tall x wide product with fewer result columns than rows, and 2p <= {self.slots} for a tall result of a wide first operand"
 
         if self._transposed:
-            self_nt = self.T.actual_transpose(mpc)
+            self_nt = self._transposed_view().actual_transpose(mpc)
         else:
             self_nt = self
         
@@ -2538,7 +2730,7 @@ class Ciphertensor[ctype]:
         assert Ciphertensor._v3_11_supported(self.shape[0], self.shape[1], other_actual_shape[1], self.slots), f"Ciphertensor: _matmul_v3_11_wide does not support diagonal-encoded {self.shape} x {other_actual_shape}"
 
         if other._transposed:
-            other_t = other.T
+            other_t = other._transposed_view()
         else:
             other_t = other.actual_transpose(mpc)
         assert not self._transposed and not other_t._transposed, "Ciphertensor: diagonal x diagonal matmul operands must not be lazy-transposed"
@@ -2599,7 +2791,7 @@ class Ciphertensor[ctype]:
         assert Ciphertensor._v3_11_supported(self_actual_shape[0], self_actual_shape[1], other_actual_shape[1], self.slots), f"Ciphertensor: _matmul_v3_11_tall does not support diagonal-encoded {self_actual_shape} x {other_actual_shape}"
         
         if other._transposed:
-            other_t = other.T
+            other_t = other._transposed_view()
         else:
             other_t = other.actual_transpose(mpc)
         assert not self._transposed and not other_t._transposed, "Ciphertensor: diagonal x diagonal matmul operands must not be lazy-transposed"
@@ -2869,7 +3061,7 @@ class Ciphertensor[ctype]:
                     if isinstance(pt, Ciphertensor[Plaintext]):
                         pt = Ciphertensor[Plaintext].enc(mpc, pt.decode(mpc, T=float), encoding=ENC_DIAG)
                     else:
-                        pt = pt.T.diagonal_transpose(mpc)
+                        pt = pt._transposed_view().diagonal_transpose(mpc)
                 else:
                     pt = pt.get_actual(mpc) if pt._transposed else pt.actual_transpose(mpc)
                 pt._transposed = self._transposed
@@ -3912,7 +4104,7 @@ class ndarray:
     
     def get_matmul_cost(self, other: Ciphertensor) -> float:
         # Return _matmul_v2_ cost for now
-        return other.T.get_matmul_cost(self.T) + MHE_MPC_SWITCH_COST_ESTIMATE * Ciphertensor._count_ciphers((other.shape[1], self.shape[0]), other.slots)
+        return other._transposed_view().get_matmul_cost(self.T) + MHE_MPC_SWITCH_COST_ESTIMATE * Ciphertensor._count_ciphers((other.shape[1], self.shape[0]), other.slots)
     
     def _switch_matmul_by_cost[ctype](self, mpc, other: Ciphertensor[ctype], debug: Static[bool]) -> Ciphertensor[ctype]:
         # TODO: Implement cost calculation
@@ -3955,9 +4147,10 @@ class ndarray:
 
     def _matmul_via_transposing[ctype](self, mpc, other: Ciphertensor[ctype], lazy: bool, debug: Static[bool]) -> Ciphertensor[ctype]:
         assert self.ndim == other.ndim == 2, f"Ciphertensor: at least one of the tensors is not a matrix. Self shape: {self.shape}, other shape: {other.shape}. Ciphertensor matmul supports only matrices at the moment"
-        # A @ B = (B.T @ A.T).T
-        result = other.T.matmul(mpc, self.T, debug)
-        return result.T if lazy else result.actual_transpose(mpc)
+        # A @ B = (B.T @ A.T).T, the transposes of other and of the fresh result views (M-MHE-17): a kernel's refresh
+        # of other lands on it. On route V2_T the router flips other back (a second view), so other is read as it is
+        result = other._transposed_view().matmul(mpc, self.T, debug)
+        return result._transposed_view() if lazy else result.actual_transpose(mpc)
     
     def _matmul_v2[ctype](self, mpc, other: Ciphertensor[ctype], debug: Static[bool]):
         """

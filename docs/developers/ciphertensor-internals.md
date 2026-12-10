@@ -32,7 +32,7 @@ The `cipher_shape` property computes `[m, ceil(n/S)]`, reflecting the ciphertext
 
 ### Transposition
 
-`ct.T` returns a new `Ciphertensor` with `_transposed` flipped. **No data is moved** — the flag tells downstream operations to swap dimension interpretation. This matches NumPy's lazy-transpose semantics.
+`ct.T` returns a new `Ciphertensor` with `_transposed` flipped and copies of the ciphertexts, so changing it in place leaves `ct` as it was. No slot is moved: the flag tells downstream operations to swap dimension interpretation.
 
 ## Encoding modes
 
