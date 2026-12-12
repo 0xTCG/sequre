@@ -655,11 +655,11 @@ def test_ciphertensor_matrix_multiplication(mpc, rows: int, cols: int, only_gene
                 expected=array(values_1) @ array(values_2).T)
             assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor _matmul_v2 for shape ({rows}, {cols})", stats.min_precision.l2 > 5, True)
             
-            # The M3 kernels run on the shapes inside their domains (diagonal storage of each operand, then the
-            # kernel's own conditions); the router never sends them anything else.
+            # The M3 kernels run on the shapes inside their domains (a diagonal storage whose slot t holds column
+            # t % cols, then the kernel's own conditions); the router never sends them anything else.
             slots = mpc.mhe.crypto_params.params.slots()
-            rows_cols_diag = Ciphertensor._diagonal_storage_ok(rows, cols)
-            cols_rows_diag = Ciphertensor._diagonal_storage_ok(cols, rows)
+            rows_cols_diag = Ciphertensor._slot_holds_column(rows, cols)
+            cols_rows_diag = Ciphertensor._slot_holds_column(cols, rows)
             if cols_rows_diag and Ciphertensor._v3_01_supported(cols, rows, False, slots):
                 encrypted_values_2_d_contig = Ciphertensor[ckks.Ciphertext].enc(mpc, values_2.transpose(), encoding=ENC_DIAG)
                 result_v3_01 = encrypted_values_1._matmul_v3(mpc, encrypted_values_2_d_contig, debug=True)
@@ -1031,13 +1031,14 @@ def test_ciphertensor_matmul_kernels(mpc):
         vector = random_floats((12,), scale=1)
         short_vector = random_floats((10,), scale=1)
     if mpc.pid > 0:
-        # Outside the domains: the kernels assert, the diagonal encoder refuses a tall matrix it cannot hold
-        raised = False
-        try:
-            Ciphertensor[ckks.Ciphertext].enc(mpc, values, encoding=ENC_DIAG)
-        except AssertionError:
-            raised = True
-        assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor diagonal encoding of a tall 6x4 matrix raises", raised, True)
+        # The diagonal encoder stores a tall matrix whose columns do not divide its rows whole (M-MHE-33: it raised)
+        stats = precision_stats(
+            mpc=mpc,
+            result=Ciphertensor[ckks.Ciphertext].enc(mpc, values, encoding=ENC_DIAG).reveal(mpc, T=float).tolist(),
+            expected=values)
+        assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor diagonal encoding of a tall 6x4 matrix", stats.min_precision.l2 > 10, True)
+
+        # Outside the domains: the kernels assert
 
         raised = False
         try:
@@ -1367,12 +1368,187 @@ def test_ciphertensor_layout_pairs(mpc):
                         assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor layout pair {label}, plaintext second: its flags", _layout_of(bp), bp_flags)
 
 
+def _refusal(f) -> str:
+    # The kind of exception f() raises, "" for none
+    try:
+        f()
+    except ValueError:
+        return "ValueError"
+    except NotImplementedError:
+        return "NotImplementedError"
+    except AssertionError:
+        return "AssertionError"
+    return ""
+
+
+def _column_sums(values: list[list[float]]) -> list[float]:
+    return [sum(values[i][j] for i in range(len(values))) for j in range(len(values[0]))]
+
+
+def test_ciphertensor_tall_diagonal_storage(mpc):
+    """M-MHE-33: the diagonal storage (ENC_DIAG) of a tall matrix whose column count does not divide its row count lost
+    cells and the encoder refused it; it now stores every matrix whole (the user's decision of 2026-12-10, "storage
+    only"). For such shapes (3 x 2, 4 x 3, 5 x 2, 5 x 3, 15 x 4, a prime row count, rows over two ciphertexts) and a
+    control of each other class: enc of both ctypes and the reveal, .T and diagonal_transpose and back, element-wise
+    operations in every layout pair with the second operand unchanged, MPC's way back (via_mpc) from such storage. What
+    does not move: products of such shapes refuse at every party, CP0 included, before any work (the kernels' domain,
+    _slot_holds_column), the routes and values of products whose factor or result has such a shape (R @ ndarray with
+    such a B by V2, C @ R with such a result by TN), and the column sum of such a storage refuses at the top of sum
+    (it was an assert inside reduce_add_tiled, after the stored rows were added); the column sums it took stay right.
+    L-347: rotating a tall or lazily transposed diagonal tensor raises at every party, CP0 included (CP0 returned), and
+    so does a diagonal dot whose sum the storage refuses (review c33-r1-6); by a row-wise tensor the dot runs."""
+    slots = mpc.mhe.crypto_params.params.slots()
+    shapes = [(3, 2), (4, 3), (5, 2), (5, 3), (15, 4), (13, 5), (6, 3), (3, 5), (4, 4)]
+    with mpc.randomness.global_stream():
+        data = [random_floats((r, c)) for r, c in shapes]
+        others = [random_floats((r, c)) for r, c in shapes]
+        lefts = [random_floats((2, r)) for r, c in shapes]
+        long_tall = random_floats((slots + 3, 3))
+    for k in range(len(shapes)):
+        rows, cols = shapes[k]
+        x = data[k]
+        label = f"{rows} x {cols}"
+        new_shape = rows > cols and rows % cols != 0
+        d = _in_layout(mpc, x, 2, ctype=ckks.Ciphertext)
+        assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor ENC_DIAG of a {label}: flags", (_layout_of(d), d.shape), ([False, True, cols < rows], [min(rows, cols), max(rows, cols)]))
+        # Products refused at every party, CP0 included, before any work, as they were (the kernels' domain)
+        if new_shape:
+            r = _in_layout(mpc, lefts[k], 0, ctype=ckks.Ciphertext)
+            assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor R @ D with a diagonal {label} refuses", _refusal(lambda: r.matmul(mpc, d)), "ValueError")
+            assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor D @ ndarray with a diagonal {label} refuses", _refusal(lambda: d.matmul(mpc, array(_transposed_list(others[k])))), "ValueError")
+            square = _in_layout(mpc, [row[:cols] for row in others[k][:cols]], 2, ctype=ckks.Ciphertext)
+            assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor D @ D with a diagonal {label} refuses", _refusal(lambda: d.matmul(mpc, square)), "ValueError")
+            assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor C @ D with a diagonal {label} refuses", _refusal(lambda: _in_layout(mpc, lefts[k], 1, ctype=ckks.Ciphertext).matmul(mpc, d)), "ValueError")
+            # L-347: CP0 returned before the refusal
+            assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor rotate of a diagonal {label} refuses", _refusal(lambda: d.rotate(mpc, 1)), "NotImplementedError")
+            assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor rotate of a lazily transposed diagonal {label} refuses", _refusal(lambda: _in_layout(mpc, x, 3, ctype=ckks.Ciphertext).rotate(mpc, -1)), "NotImplementedError")
+            # Review c33-r1-6: a diagonal dot sums in the diagonal storage; CP0 returned before its sum refused
+            assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor dot(axis=0) of a diagonal {label} refuses", _refusal(lambda: d.dot(mpc, 0)), "NotImplementedError")
+        assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor dot(axis=1) of a diagonal {label} refuses", _refusal(lambda: d.dot(mpc, 1)), "NotImplementedError")
+        if mpc.pid == 0:
+            continue
+        if new_shape:
+            # By a row-wise tensor the product is row-wise (self converted first), and its column sums run
+            fresh = _in_layout(mpc, x, 2, ctype=ckks.Ciphertext)
+            rowwise = _in_layout(mpc, others[k], 0, ctype=ckks.Ciphertext)
+            products = [[x[i][j] * others[k][i][j] for j in range(cols)] for i in range(rows)]
+            assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor dot(axis=0) of a diagonal {label} by a row-wise one", fresh.dot(mpc, rowwise, 0).reveal(mpc, T=float).flatten(), array(_column_sums(products)), error=1e-3)
+        assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor ENC_DIAG of a {label}", d.reveal(mpc, T=float), array(x), error=1e-3)
+        p = _in_layout(mpc, x, 2, ctype=ckks.Plaintext)
+        assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor ENC_DIAG of a {label}, a plaintext", p.decode(mpc, T=float), array(x), error=1e-3)
+        assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor .T of a diagonal {label}", d.T.reveal(mpc, T=float), array(_transposed_list(x)), error=1e-3)
+        assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor .T.T of a diagonal {label}", d.T.T.reveal(mpc, T=float), array(x), error=1e-3)
+        dt = d.diagonal_transpose(mpc)
+        assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor diagonal_transpose of a diagonal {label}", dt.reveal(mpc, T=float), array(_transposed_list(x)), error=1e-3)
+        assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor diagonal_transpose and back of a diagonal {label}", dt.diagonal_transpose(mpc).reveal(mpc, T=float), array(x), error=1e-3)
+        assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor DT (the transpose's storage) of a {label}", _in_layout(mpc, x, 3, ctype=ckks.Ciphertext).reveal(mpc, T=float), array(x), error=1e-3)
+        back = d.via_mpc(mpc, lambda stensor: stensor, agree_with_cp0=False, S=Tuple[int, int])
+        assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor via_mpc of a diagonal {label}", back.reveal(mpc, T=float), array(x), error=1e-3)
+        aggregate = d.aggregate(mpc)
+        mirrored = aggregate.via_mpc(mpc, lambda stensor: stensor, mirrored=True, agree_with_cp0=False, encoding=ENC_DIAG, S=Tuple[int, int])
+        assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor via_mpc of a diagonal aggregate {label}, mirrored, back diagonal", mirrored.reveal(mpc, T=float), array(x) * float(mpc.comms.number_of_parties - 1), error=1e-2)
+        assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor via_mpc of a diagonal aggregate {label}, mirrored: flags, copies", (_layout_of(mirrored), same_at_every_party(mpc, mirrored._data)), ([False, True, cols < rows], True))
+        # Column sums: refused at the top for the new shapes (both kinds), right for the others
+        if new_shape:
+            assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor column sum of a diagonal {label} refuses", _refusal(lambda: d.sum(mpc, 0)), "NotImplementedError")
+            assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor row sums of a lazily transposed diagonal {label} refuse", _refusal(lambda: _in_layout(mpc, _transposed_list(x), 3, ctype=ckks.Ciphertext).sum(mpc, 1)), "NotImplementedError")
+        else:
+            assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor column sum of a diagonal {label}", d.sum(mpc, 0).reveal(mpc, T=float).flatten(), array(_column_sums(x)), error=1e-3)
+        assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor row sums of a diagonal {label} refuse", _refusal(lambda: d.sum(mpc, 1)), "NotImplementedError")
+        # Element-wise in every layout pair with a diagonal side (both ctypes for the second), the second unchanged, at
+        # three of the shapes (the ops by turn)
+        if new_shape and (k == 0 or k == 3 or k == 5):
+            y = others[k]
+            for first in range(4):
+                for second in range(4):
+                    if first < 2 and second < 2:
+                        continue
+                    op = ["+", "-", "*"][(first + second + k) % 3]
+                    want = [[(x[i][j] + y[i][j] if op == "+" else (x[i][j] - y[i][j] if op == "-" else x[i][j] * y[i][j])) for j in range(cols)] for i in range(rows)]
+                    pair = f"{LAYOUT_NAMES[first]} {op} {LAYOUT_NAMES[second]}, {label}"
+                    a = _in_layout(mpc, x, first, ctype=ckks.Ciphertext)
+                    b = _in_layout(mpc, y, second, ctype=ckks.Ciphertext)
+                    b_flags = _layout_of(b)
+                    result = a.add(mpc, b) if op == "+" else (a.sub(mpc, b) if op == "-" else a.mul(mpc, b))
+                    assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor tall layout pair {pair}", result.reveal(mpc, T=float), array(want), error=1e-2)
+                    assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor tall layout pair {pair}: second operand's flags", _layout_of(b), b_flags)
+                    assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor tall layout pair {pair}: second operand unchanged", b.reveal(mpc, T=float), array(y), error=1e-3)
+                    a = _in_layout(mpc, x, first, ctype=ckks.Ciphertext)
+                    bp = _in_layout(mpc, y, second, ctype=ckks.Plaintext)
+                    result = a.add(mpc, bp) if op == "+" else (a.sub(mpc, bp) if op == "-" else a.mul(mpc, bp))
+                    assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor tall layout pair {pair}, plaintext second", result.reveal(mpc, T=float), array(want), error=1e-2)
+        # Products whose factor or result has such a shape keep their routes and values
+        if new_shape:
+            b = array(x)
+            r = _in_layout(mpc, lefts[k], 0, ctype=ckks.Ciphertext)
+            route = r._ndarray_matmul_route([rows, cols], False, True, mpc.pid, debug=False)
+            assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor R @ ndarray with a tall {label} B: no M3", route == MATMUL_V3 or route == MATMUL_V3_11, False)
+            assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor R @ ndarray with a tall {label} B", r.matmul(mpc, b).reveal(mpc, T=float), array(lefts[k]) @ b, error=1e-2)
+            c = _in_layout(mpc, x, 1, ctype=ckks.Ciphertext)
+            square_values = [row[:cols] for row in others[k][:cols]]
+            right = _in_layout(mpc, square_values, 0, ctype=ckks.Ciphertext)
+            assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor C @ R with a {label} result: TN", Ciphertensor._ct_matmul_route(c, right)[0], MATMUL_TN)
+            assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor C @ R with a {label} result", c.matmul(mpc, right).reveal(mpc, T=float), array(x) @ array(square_values), error=1e-2)
+    if mpc.pid:
+        # Stored rows over two ciphertexts: enc, the reveal, .T, diagonal_transpose (rotations across ciphertexts), a sum
+        label = f"{slots + 3} x 3"
+        d = _in_layout(mpc, long_tall, 2, ctype=ckks.Ciphertext)
+        assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor ENC_DIAG of a {label}: two ciphertexts a stored row", len(d._data), 6)
+        assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor ENC_DIAG of a {label}", d.reveal(mpc, T=float), array(long_tall), error=1e-3)
+        assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor diagonal_transpose of a diagonal {label}", d.diagonal_transpose(mpc).reveal(mpc, T=float), array(_transposed_list(long_tall)), error=1e-3)
+        assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor D + D of a {label}", d.add(mpc, d).reveal(mpc, T=float), array(long_tall) * 2.0, error=1e-2)
+        assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor column sum of a diagonal {label} refuses", _refusal(lambda: d.sum(mpc, 0)), "NotImplementedError")
+    assert_parties_in_step(mpc, "Sequre MHE ciphertensor tall diagonal storage")
+
+
+def test_ciphertensor_diagonal_contig(mpc):
+    """L-082: Ciphertensor.diagonal_contig(mpc) of a tall matrix kept the [rows, cols] shape of the shares' diagonal_contig
+    and flagged it skinny, which a product read into wrong values (V3_01 at 4 x 2: every cell wrong). It returns the
+    matrix's diagonal storage now, as enc's ENC_DIAG stores it (stored [cols, rows], skinny), from row-wise and
+    column-wise sources, a party's own and an aggregate (which stays the same at every party), for wide, square and both
+    kinds of tall matrices: the reveal, the flags, actual_shape, .T, a second call a no-op; the product by it right where
+    V3_01 takes the shape and refused at every compute party elsewhere."""
+    shapes = [(2, 4), (3, 3), (4, 2), (6, 3), (5, 3), (7, 2)]
+    with mpc.randomness.global_stream():
+        data = [random_floats((r, c)) for r, c in shapes]
+        lefts = [random_floats((2, r)) for r, c in shapes]
+    # The conversions run among the compute parties alone (CP0 joins the closing round only)
+    for k in range(len(shapes) if mpc.pid else 0):
+        rows, cols = shapes[k]
+        x = data[k]
+        for source in range(2):
+            for aggregated in (False, True):
+                label = f"{rows} x {cols}, {LAYOUT_NAMES[source]} source{', an aggregate' if aggregated else ''}"
+                src = _in_layout(mpc, x, source, ctype=ckks.Ciphertext)
+                factor = float(mpc.comms.number_of_parties - 1) if aggregated else 1.0
+                if aggregated:
+                    src = src.aggregate(mpc)
+                d = src.diagonal_contig(mpc)
+                assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor diagonal_contig of a {label}: flags, storage, actual_shape", (_layout_of(d), d.shape, d.actual_shape, d._is_broadcast), ([False, True, cols < rows], [min(rows, cols), max(rows, cols)], [rows, cols], aggregated))
+                assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor diagonal_contig of a {label}", d.reveal(mpc, T=float), array(x) * factor, error=1e-2)
+                assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor diagonal_contig of a {label}: .T", d.T.reveal(mpc, T=float), array(_transposed_list(x)) * factor, error=1e-2)
+                if aggregated:
+                    assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor diagonal_contig of a {label}: the same at every party", same_at_every_party(mpc, d._data), True)
+                switches = mpc.stats.secure_mhe_mpc_switch_count
+                again = d.diagonal_contig(mpc)
+                assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor diagonal_contig of a {label}: a second call switches nothing", (mpc.stats.secure_mhe_mpc_switch_count - switches, _layout_of(again)), (0, _layout_of(d)))
+                a = _in_layout(mpc, lefts[k], 0, ctype=ckks.Ciphertext)
+                if aggregated:
+                    a = a.aggregate(mpc)
+                if Ciphertensor._v3_01_supported(rows, cols, False, mpc.mhe.crypto_params.params.slots()):
+                    assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor R @ diagonal_contig of a {label} (V3_01)", a.matmul(mpc, d).reveal(mpc, T=float), (array(lefts[k]) @ array(x)) * factor * factor, error=1e-1)
+                else:
+                    assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor R @ diagonal_contig of a {label} refuses", _refusal(lambda: a.matmul(mpc, d)), "ValueError")
+    assert_parties_in_step(mpc, "Sequre MHE ciphertensor diagonal_contig")
+
+
 def test_ciphertensor_ambient_encoding(mpc):
     """The ambient encoding is the default layout of a program's own matrix, read where one is encrypted without an
     encoding, and nowhere else. M-MHE-13: vectors are encoded row-wise whatever it is (enc and enc_public of a vector
     asserted under ENC_COL and ENC_DIAG, and resize's mask and the plaintext reduce_add with them); an explicit encoding
-    other than ENC_ROW for a vector still raises. M-MHE-20 (enc's part): under ENC_DIAG a matrix that diagonal storage
-    cannot hold gets the layout it gets with no default (column-wise for a tall one). L-332: a list of arrays takes its
+    other than ENC_ROW for a vector still raises. M-MHE-20 (enc's part): under ENC_DIAG a matrix that the diagonal
+    kernels do not take (a tall one whose columns do not divide its rows) gets the layout it gets with no default
+    (column-wise for a tall one). L-332: a list of arrays takes its
     matrix's shape default (a list of 3 arrays of 2 went row-wise, where the same data as an array goes column-wise).
     M-MHE-32: a column-wise tensor's get_actual is row-wise under every ambient encoding."""
     if mpc.pid == 0:
@@ -1394,7 +1570,7 @@ def test_ciphertensor_ambient_encoding(mpc):
 
             t = Ciphertensor[ckks.Ciphertext].enc(mpc, tall)
             want_flags = [False, False, False] if ambient == ENC_ROW else [True, False, False]
-            assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor enc of a tall 5 x 2 that diagonal storage cannot hold: layout, {label}", _layout_of(t), want_flags)
+            assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor enc of a tall 5 x 2 that the diagonal kernels do not take: layout, {label}", _layout_of(t), want_flags)
             assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE ciphertensor enc of a tall 5 x 2, {label}", t.reveal(mpc, T=float), array(tall), error=1e-3)
             actual = Ciphertensor[ckks.Ciphertext].enc(mpc, tall, encoding=ENC_COL).get_actual(mpc)
             assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor get_actual of a column-wise tensor is row-wise, {label}", _layout_of(actual), [False, False, False])
@@ -1414,9 +1590,10 @@ def test_ciphertensor_ambient_encoding(mpc):
 
 def test_ciphertensor_from_shares(mpc):
     """M-MHE-20: Sharetensor.to_ciphertensor under an ambient ENC_DIAG stored the cyclic diagonals of any matrix, which
-    diagonal storage cannot hold for a tall one whose column count does not divide its row count (a 5 x 2 came back with
-    [0][1] holding [0][0]'s value, a 7 x 3 lost three cells): such a matrix now takes its layout with no default, and an
-    explicit ENC_DIAG for it raises at every party that calls, before the switch. M-MHE-29 (the user's decision,
+    the diagonal kernels do not take for a tall one whose column count does not divide its row count: such a matrix
+    takes its layout with no default. M-MHE-33: the diagonal storage itself lost cells of such a matrix (a 5 x 2 came
+    back with [0][1] holding [0][0]'s value, a 7 x 3 lost three cells), and an explicit ENC_DIAG for it raised; it now
+    stores every matrix whole. M-MHE-29 (the user's decision,
     2026-12-05): with no default a matrix takes Ciphertensor.enc's layout, column-wise for a tall one (one ciphertext per
     column; row-wise, as at the parent, it took one per row). L-344: CP0's stand-in is a placeholder with the result's
     flags (zero ciphertexts at the parent). The flags describe the storage under every ambient encoding, a vector is
@@ -1446,13 +1623,13 @@ def test_ciphertensor_from_shares(mpc):
                 else:
                     assert_eq(f"CP{mpc.pid}:\tSequre MHE Sharetensor.to_ciphertensor of a {label}: CP0's stand-in a placeholder", placeholders_intact(ct), True)
                 check_contract(mpc, f"Sequre MHE Sharetensor.to_ciphertensor of a {label}: the source afterwards", st, values)
-                if not holdable:
-                    raised = False
-                    try:
-                        st.to_ciphertensor(mpc, encoding=ENC_DIAG)
-                    except ValueError:
-                        raised = True
-                    assert_eq(f"CP{mpc.pid}:\tSequre MHE Sharetensor.to_ciphertensor of a {label} with ENC_DIAG raises", raised, True)
+                # An explicit ENC_DIAG stores every matrix whole (M-MHE-33: a tall one whose columns do not divide its
+                # rows raised here), whatever the ambient encoding
+                diagonal = st.to_ciphertensor(mpc, encoding=ENC_DIAG)
+                assert_eq(f"CP{mpc.pid}:\tSequre MHE Sharetensor.to_ciphertensor of a {label} with ENC_DIAG: layout", _layout_of(diagonal), [False, True, cols < rows])
+                if mpc.pid:
+                    assert_eq_approx(f"CP{mpc.pid}:\tSequre MHE Sharetensor.to_ciphertensor of a {label} with ENC_DIAG", diagonal.reveal(mpc, T=float), array(values), error=1e-3)
+                check_contract(mpc, f"Sequre MHE Sharetensor.to_ciphertensor of a {label} with ENC_DIAG: the source afterwards", st, values)
             vector = Sharetensor.enc(mpc, [1.0, 2.0, 3.0])
             assert_eq(f"CP{mpc.pid}:\tSequre MHE Sharetensor.to_ciphertensor of a vector is row-wise, ambient '{ambient}'", _layout_of(vector.to_ciphertensor(mpc)), [False, False, False])
     assert_parties_in_step(mpc, "Sequre MHE Sharetensor.to_ciphertensor")
@@ -2541,6 +2718,8 @@ def test_ciphertensor(mpc):
     test_ciphertensor_layout_pairs(mpc)
     test_ciphertensor_ambient_encoding(mpc)
     test_ciphertensor_from_shares(mpc)
+    test_ciphertensor_tall_diagonal_storage(mpc)
+    test_ciphertensor_diagonal_contig(mpc)
     test_ciphertensor_layouts_back(mpc)
     test_ciphertensor_via_mpc_slots(mpc)
     test_ciphertensor_via_mpc_broadcast_flags(mpc)

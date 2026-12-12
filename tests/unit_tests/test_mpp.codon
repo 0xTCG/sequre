@@ -9,7 +9,7 @@ from sequre.lattiseq.ckks import Ciphertext
 from sequre.mpc.env import MPCEnv
 from sequre.types.ciphertensor import Ciphertensor
 from sequre.types.multiparty_aggregate import MPA
-from sequre.types.multiparty_partition import MPP, ROW_T_V1, ROW_T_CONVERTED, ROW_T_V2, _cheapest
+from sequre.types.multiparty_partition import MPP, ROW_T_V1, ROW_T_CONVERTED, ROW_T_V2, _cheapest, LAYOUT_DIAG, LAYOUT_DIAG_T
 from sequre.types.multiparty_union import MPU
 from sequre.types.sharetensor import Sharetensor
 from sequre.utils.testing import assert_eq, assert_eq_approx
@@ -1052,6 +1052,114 @@ def _diagonal_transposed_at(mpc, matrix, ratios: List[int], at: int) -> MPP[Tupl
     else:
         encryption = Ciphertensor[Ciphertext].enc(mpc, own, encoding=ENC_DIAG)
     return MPP[Tuple[int, int], float](_mpc=mpc, _ratios=ratios, _encryption_unified=encryption)
+
+
+def _partition_diagonal(mpp: MPP[Tuple[int, int], float]) -> bool:
+    # Whether this compute party's partition is held in diagonal storage
+    return mpp.has_unified_encryption() and mpp._encryption_unified._diagonal_contiguous
+
+
+def test_mpp_diagonal_partitions(mpc):
+    """L-348: P @ W (W public) of diagonal-encoded partitions raised at the compute parties only (a product with
+    partitions in the clear or empty ones, or a cohort the aligner cannot pad at unequal ratios), after the aligner's
+    round, CP0 having returned its zeros. The partitions are now switched to row-wise ones first, through the counted
+    switch among the compute parties, decided from the descriptors of the aligner's round (taken before it and handed
+    to it: no round of its own), and the MPP keeps them; a second product switches nothing. M-MHE-33 (note 6): the column
+    sum of a diagonal partition whose column count does not divide its row count, which the storage's sum refuses, is
+    switched the same way inside the sum's round; the others sum in their storage as before. The row sums of a lazily
+    transposed diagonal partition (DT) whose transpose's storage refuses its column sums switch it to column-wise
+    storage, whose sum along the held rows adds whole ciphertexts as the round reports (review c33-r1-1: switched
+    row-wise, one council per row that no other party shadowed). Equal and unequal ratios, a party without rows, wide
+    and tall partitions, a party whose partition does not convert beside ones that do; MPP._switched_into in both
+    diagonal layouts and an MPP with such partitions (reveal, element-wise with row-wise and DT partitions). Values
+    against plaintext, every party in step."""
+    n_cp = mpc.comms.number_of_parties - 1
+    for ratios in ([4 for _ in range(n_cp)], unequal_ratios(n_cp), ratios_with_empty(n_cp)):
+        total = ratios.sum()
+        start, stop = own_rows(mpc, ratios)
+        held = stop - start
+        for cols in (8, 3):
+            e = cohort_matrix(mpc, total, cols) * 0.25
+            with mpc.randomness.global_stream():
+                w = array(random_ints((cols, 3), 0, 4)).astype(float) * 0.5
+            label = f"MPP diagonal-encoded partitions, ratios {ratios}, {cols} columns"
+            x = diagonal_partition(mpc, e, ratios)
+            product = x @ w
+            got = product.reveal()
+            switches = mpc.stats.secure_mhe_mpc_switch_count
+            again = x @ w
+            moved = mpc.stats.secure_mhe_mpc_switch_count - switches
+            got_again = again.reveal()
+            assert_parties_in_step(mpc, f"{label}: P @ W")
+            if mpc.pid:
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: P @ W", got, e @ w, error=0.05)
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: P @ W again", got_again, e @ w, error=0.05)
+                assert_eq(f"CP{mpc.pid}:\t{label}: P @ W: the partition row-wise afterwards, a second product switching nothing", (_partition_diagonal(x), x.has_unified_encryption() and x._encryption_unified._transposed, moved), (False, False, 0))
+
+            x = diagonal_partition(mpc, e, ratios)
+            converts = held > cols and held % cols != 0
+            sums = x.sum(axis=0)
+            got = sums.reveal()
+            assert_parties_in_step(mpc, f"{label}: column sums")
+            if mpc.pid:
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: column sums", got, e.sum(axis=0), error=0.05)
+                if held:
+                    assert_eq(f"CP{mpc.pid}:\t{label}: column sums: the partition {'switched to row-wise' if converts else 'still diagonal'}", _partition_diagonal(x), not converts)
+
+    # DT partitions of 5 columns summed along their held rows: a partition of 2 or 3 rows (its transpose 5 x 2 or 5 x 3,
+    # tall, the columns not dividing the rows) is switched to column-wise storage, one of 5 or 8 rows sums in its
+    # storage; a second sum switches nothing
+    for ratios in ([2 for _ in range(n_cp)], [2 + 3 * q for q in range(n_cp)], [3 for _ in range(n_cp)]):
+        cols = 5
+        start, stop = own_rows(mpc, ratios)
+        held = stop - start
+        e = cohort_matrix(mpc, ratios.sum(), cols) * 0.25
+        x = _diagonal_transposed_at(mpc, e, ratios, mpc.pid)
+        converts = held < cols and cols % held != 0
+        label = f"MPP DT partitions of {cols} columns, ratios {ratios}: row sums"
+        sums = x.sum(axis=1)
+        switches = mpc.stats.secure_mhe_mpc_switch_count
+        again = x.sum(axis=1)
+        moved = mpc.stats.secure_mhe_mpc_switch_count - switches
+        got = sums.reveal()
+        got_again = again.reveal()
+        assert_parties_in_step(mpc, label)
+        if mpc.pid:
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}", got, e.sum(axis=1), error=0.05)
+            assert_eq_approx(f"CP{mpc.pid}:\t{label} again", got_again, e.sum(axis=1), error=0.05)
+            assert_eq(f"CP{mpc.pid}:\t{label}: the partition {'column-wise' if converts else 'still DT'} afterwards, a second sum switching nothing", (_partition_diagonal(x), x._encryption_unified._transposed, moved), (not converts, True, 0))
+
+    # MPP._switched_into in both diagonal layouts, of tall matrices whose columns do not divide their rows (M-MHE-33),
+    # and an MPP of such partitions: reveal, element-wise with row-wise and DT partitions
+    for rows, cols in ((5, 3), (7, 2)):
+        values = cohort_matrix(mpc, rows, cols) * 0.25
+        stensor = Sharetensor.enc(mpc, values)
+        diagonal = MPP[Tuple[int, int], float]._switched_into(mpc, stensor, LAYOUT_DIAG)
+        transposed = MPP[Tuple[int, int], float]._switched_into(mpc, stensor, LAYOUT_DIAG_T)
+        if mpc.pid:
+            label = f"MPP._switched_into a {rows} x {cols}"
+            assert_eq(f"CP{mpc.pid}:\t{label}: flags", ((diagonal._transposed, diagonal._diagonal_contiguous, diagonal._skinny, diagonal.shape), (transposed._transposed, transposed._diagonal_contiguous)), ((False, True, True, [cols, rows]), (True, True)))
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}, diagonal", diagonal.reveal(mpc, T=float), values, error=1e-3)
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}, the transpose's diagonals flagged transposed", transposed.reveal(mpc, T=float), values, error=1e-3)
+        assert_parties_in_step(mpc, f"MPP._switched_into a {rows} x {cols}")
+    ratios = [5 for _ in range(n_cp)]
+    total = ratios.sum()
+    e = cohort_matrix(mpc, total, 3) * 0.25
+    f = cohort_matrix(mpc, total, 3) * 0.25
+    x = diagonal_partition(mpc, e, ratios)
+    label = "MPP of diagonal-encoded 5 x 3 partitions"
+    got = x.reveal()
+    start, stop = own_rows(mpc, ratios)
+    rows_q = MPP(mpc, f[start:stop] if mpc.pid else f, ratios)
+    rows_q.encrypt()
+    with_rows = (x + rows_q).reveal()
+    # DT at every party: with DT at some parties only the sum leaves the parties out of step (M-MP-41, not this cluster's)
+    with_dt = (diagonal_partition(mpc, e, ratios) + _diagonal_transposed_at(mpc, f, ratios, mpc.pid)).reveal()
+    assert_parties_in_step(mpc, label)
+    if mpc.pid:
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}", got, e, error=0.01)
+        assert_eq_approx(f"CP{mpc.pid}:\t{label} + row-wise partitions", with_rows, e + f, error=0.01)
+        assert_eq_approx(f"CP{mpc.pid}:\t{label} + DT partitions", with_dt, e + f, error=0.01)
 
 
 def test_mpp_diagonal_conversions(mpc):
@@ -2329,8 +2437,8 @@ def test_mpp_column_wise_products(mpc):
     than X), X @ G and X.T @ G, with the clear and row-wise kinds alongside. Each party's product is cut back to its rows
     by MPPAligner, and TNT's diagonal-encoded result was cut by its diagonals: wrong rows at every party holding fewer
     rows than the most, with the parties left in different layouts. The ratios and _transposed alike at every party,
-    one encrypted layout. A diagonal-encoded partition at a party that would be padded and cut raises at every compute
-    party alike (CP0 returns its placeholder before, as for the compute parties' other errors)."""
+    one encrypted layout. A diagonal-encoded partition at a party that would be padded and cut raised at the compute
+    parties (CP0 had returned its placeholder); the partitions are switched to row-wise first now (L-348)."""
     n_cp = mpc.comms.number_of_parties - 1
     k = 3
     for ratios in ([4 for _ in range(n_cp)], unequal_ratios(n_cp), ratios_with_empty(n_cp)):
@@ -2389,19 +2497,21 @@ def test_mpp_column_wise_products(mpc):
                 assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, x.T @ g, error=1e-2)
             assert_parties_in_step(mpc, label)
 
-    # A diagonal-encoded partition where a party is padded to the most rows and cut back: raised alike
+    # A diagonal-encoded partition where a party is padded to the most rows and cut back: it raised alike; the
+    # partitions are switched to row-wise first now, and the product runs (L-348, cluster 33)
     ratios = unequal_ratios(n_cp)
     wide = cohort_matrix(mpc, ratios.sum(), 6) * 0.5
     diag = partition(mpc, wide.copy(), ratios)
     if mpc.pid and not diag.is_empty():
         diag._encryption_unified = Ciphertensor[Ciphertext].enc(mpc, diag._local_data, encoding=ENC_DIAG)
         diag._local_data = empty_ndarray(float, 2)
-    raised = False
-    try:
-        diag @ cohort_matrix(mpc, 6, 2)
-    except NotImplementedError:
-        raised = True
-    raised_alike(mpc, f"MPP X @ M with X diagonal-encoded at {ratios}", raised)
+    m = cohort_matrix(mpc, 6, 2)
+    label = f"MPP X @ M with X diagonal-encoded at {ratios}"
+    revealed = (diag @ m).reveal()
+    assert_parties_in_step(mpc, label)
+    if mpc.pid:
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, wide @ m, error=1e-2)
+        assert_eq(f"CP{mpc.pid}:\t{label}: the partition row-wise afterwards", diag.has_unified_encryption() and diag._encryption_unified._diagonal_contiguous, False)
 
 
 def test_mpp_empty_reveal(mpc):
@@ -2467,6 +2577,7 @@ def test_mpp[TP](mpc: MPCEnv[TP], modulus: TP):
     test_mpp_vector_reveals(mpc)
     test_mpp_ambient_partitions(mpc)
     test_mpp_diagonal_conversions(mpc)
+    test_mpp_diagonal_partitions(mpc)
     test_mpp_mixed_products(mpc)
     test_mpp_sums(mpc)
     test_mpp_sum_vectors(mpc)

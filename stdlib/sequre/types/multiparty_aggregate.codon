@@ -11,7 +11,7 @@ from sequre.mpc.env import MPCEnv
 from sequre.lattiseq.ckks import Ciphertext
 from sequre.stdlib.builtin import sign
 from sequre.types.builtin import *
-from sequre.types.ciphertensor import Ciphertensor, MATMUL_VIA_MPC, MATMUL_V3
+from sequre.types.ciphertensor import Ciphertensor, MATMUL_VIA_MPC, MATMUL_V3, MATMUL_UNSUPPORTED
 from sequre.utils.io import read_ndarray
 from sequre.types.utils import double_to_fp, fp_to_double
 from sequre.constants import HE_ENC_COST_ESTIMATE, MHE_MUL_TO_ADD_THRESHOLD, MPC_MODULUS_BITS, MPC_NBIT_F, ENC_ROW, ENC_COL, ENC_DIAG
@@ -136,6 +136,8 @@ class MPA[S, dtype]:
         if mpc.pid == 0:
             return MPA[type(_plain.shape), dtype]._from_plain(mpc, _plain)
         
+        # Diagonal storage cannot be sliced: converted once, kept (_without_diagonal_storage)
+        self._without_diagonal_storage()
         return MPA[type(_plain.shape), dtype]._from_parts(
             self._mpc,
             _plain,
@@ -175,30 +177,39 @@ class MPA[S, dtype]:
             self._hold_only(plain, Ciphertensor[Ciphertext](), Ciphertensor[Ciphertext]())
             return
 
-        aggregates = (self.has_aggregate() and other.has_aggregate()) or not (self.has_distributed() and other.has_distributed())
         shape = self.shape
         selected = MPA[S, dtype]._region_shape(adj_index, shape)
         value_shape = list(other.shape)
         if MPA[S, dtype]._without_leading_ones(value_shape) != MPA[S, dtype]._without_leading_ones(selected):
             raise ValueError(f"MPA: cannot set a value of shape {value_shape} into a selection of shape {selected}")
+        # Diagonal storage takes no setitem: both sides out of it, kept (_without_diagonal_storage). W is chosen from what
+        # each side holds on entry, a diagonal cache included, as the rule above reads (review c33-r2-1: dropped first,
+        # a target's diagonal aggregate beside its shares turned W into encrypted shares). Shares in the clear then drop
+        # a diagonal cache beside them, at no cost (W built from the shares); the others are converted after the sources
+        # are chosen from the layouts their conversions give (_out_of_diagonal_layout), so that a refusal still raises
+        # before any HE work
+        aggregates = (self.has_aggregate() and other.has_aggregate()) or not (self.has_distributed() and other.has_distributed())
+        if self.has_plain():
+            self._without_diagonal_storage()
+        if other.has_plain():
+            other._without_diagonal_storage()
 
         # Where each side's W comes from, as (source, its ciphertexts or the layout of the ones to make). Tried in order:
         # what both hold (for an aggregate, an encryption is summed), then a share in the clear encrypted in the layout
         # of the other side's
         target_held = self._setitem_source(aggregates)
         value_held = other._setitem_source(aggregates)
-        sources = List[Tuple[Tuple[int, Ciphertensor[Ciphertext]], Tuple[int, Ciphertensor[Ciphertext]]]]()
-        if target_held[0] != MPA_SETITEM_NONE and value_held[0] != MPA_SETITEM_NONE:
-            sources.append((target_held, value_held))
-        if target_held[0] != MPA_SETITEM_NONE and other.has_plain():
-            sources.append((target_held, (MPA_SETITEM_CLEAR, other._share_layout(target_held[1], True))))
-        if self.has_plain() and value_held[0] != MPA_SETITEM_NONE:
-            sources.append(((MPA_SETITEM_CLEAR, self._share_layout(value_held[1], False)), value_held))
+        planned = self._setitem_sources(other, (target_held[0], MPA._out_of_diagonal_layout(target_held[1])), (value_held[0], MPA._out_of_diagonal_layout(value_held[1])))
         chosen = 0
-        while chosen < len(sources) and not MPA[S, dtype]._setitem_fits(mpc, adj_index, shape[0], sources[chosen][0][1], sources[chosen][1][1]):
+        while chosen < len(planned) and not MPA[S, dtype]._setitem_fits(mpc, adj_index, shape[0], planned[chosen][0][1], planned[chosen][1][1]):
             chosen += 1
-        if chosen == len(sources):
-            raise NotImplementedError("MPA: setting a value of this layout is not implemented (diagonal storage; a row-wise encrypted row into column-wise storage or the reverse, with no share in the clear to encrypt in the other's layout; two or more elements of a row of column-wise shares into a vector stored otherwise, whose share in the clear is encrypted as a vector)")
+        if chosen == len(planned):
+            raise NotImplementedError("MPA: setting a value of this layout is not implemented (a row-wise encrypted row into column-wise storage or the reverse, with no share in the clear to encrypt in the other's layout; two or more elements of a row of column-wise shares into a vector stored otherwise, whose share in the clear is encrypted as a vector)")
+        if target_held[1]._diagonal_contiguous:
+            self._without_diagonal_storage()
+        if value_held[1]._diagonal_contiguous:
+            other._without_diagonal_storage()
+        sources = self._setitem_sources(other, self._setitem_source(aggregates), other._setitem_source(aggregates))
 
         t, v = MPA[S, dtype]._storage_operands(
             self._setitem_operand(sources[chosen][0], aggregates, False),
@@ -218,6 +229,123 @@ class MPA[S, dtype]:
         self._plain = plain
         self._encryption = encryption
         self._aggregate = aggregate
+
+    def _without_diagonal_storage(self, rebuild_encryption: bool = False, rebuild_aggregate: bool = False):
+        # The MPA out of diagonal storage, for an operation that diagonal storage refuses (slices, setitems, sums along
+        # the stored rows and the column sums of note 6's shapes, padding, products outside the kernels' shapes, the MPU
+        # operations that slice or align the aggregate): the user's decision of 2026-12-10, "a diagonal MPA converts
+        # once and keeps it" (M-MHE-34, L-348). The refusals raised at the compute parties only, where CP0, holding its
+        # stand-in in the clear and no record of the layouts, had returned and went on alone. At the compute parties
+        # (CP0 holds nothing to convert): each diagonal representation held is replaced, the aggregate converted once
+        # and mirrored (the same ciphertexts at every compute party afterwards, as _without_diagonal converts TNT's
+        # result), encrypted shares each party's own (_out_of_diagonal), with no CP0, no round with it and nothing
+        # opened. Shares in the clear beside a diagonal encryption or aggregate keep the shares and drop the caches
+        # ("write one, drop stale", as the setitems do): the operation runs on the shares, and aggregate() or encrypt()
+        # builds a cache again where an operation needs one; for an operation that reads one at once (a product), with
+        # rebuild_encryption or rebuild_aggregate the dropped cache is built again from the shares in the named layout
+        # (encrypted locally; aggregated in aggregate()'s round among the compute parties), since under
+        # default_encoding(ENC_DIAG) encrypt() and aggregate() would store it diagonal-wise again. Decided by the MPA's
+        # own flags, the same at every compute party (an aggregate's are; encrypted shares are held in one layout,
+        # M-MP-28). A second call converts nothing.
+        mpc = self._mpc
+        if mpc.pid == 0 or static.len(S) != 2:
+            return
+        aggregate = self.has_aggregate() and self._aggregate._diagonal_contiguous
+        encryption = self.has_encryption() and self._encryption._diagonal_contiguous
+        if not aggregate and not encryption:
+            return
+        if self.has_plain():
+            if encryption:
+                self._encryption = Ciphertensor[Ciphertext]()
+                if rebuild_encryption:
+                    self._encryption = MPA[S, dtype]._named_share(mpc, self._plain)
+            if aggregate:
+                self._aggregate = Ciphertensor[Ciphertext]()
+                if rebuild_aggregate:
+                    share = self._encryption if self.has_encryption() else MPA[S, dtype]._named_share(mpc, self._plain)
+                    self._aggregate = share.aggregate(mpc)
+            return
+        if aggregate:
+            self._aggregate = MPA._out_of_diagonal(mpc, self._aggregate, True)
+        if encryption:
+            self._encryption = MPA._out_of_diagonal(mpc, self._encryption, False)
+
+    def _aggregate_out_of_diagonal(self):
+        # aggregate(), then out of diagonal storage with the aggregate built again where it was dropped
+        # (_without_diagonal_storage(rebuild_aggregate=True)), for an operation that reads the aggregate at once. Where
+        # the MPA holds shares in the clear and no aggregate, one that aggregate() would store diagonal-wise (from a
+        # diagonal encryption beside the shares, dropped; or under default_encoding(ENC_DIAG)) is built in the named
+        # layout at once, not built and built again: one round among the compute parties fewer (review c33-r2-3)
+        mpc = self._mpc
+        if mpc.pid == 0:
+            return
+        if static.len(S) == 2 and self.has_plain() and not self.has_aggregate():
+            if self.has_encryption():
+                diagonal = self._encryption._diagonal_contiguous
+            else:
+                rows, cols = self._plain.shape
+                diagonal = Ciphertensor[Ciphertext]._ambient_encoding(mpc, rows, cols) == ENC_DIAG
+            if diagonal:
+                self._encryption = Ciphertensor[Ciphertext]()
+                self._aggregate = MPA[S, dtype]._named_share(mpc, self._plain).aggregate(mpc)
+                return
+        self.aggregate()
+        self._without_diagonal_storage(rebuild_aggregate=True)
+
+    @staticmethod
+    def _named_share(mpc, plain: ndarray) -> Ciphertensor[Ciphertext]:
+        # A matrix share in the clear encrypted out of diagonal storage, in the layout _out_of_diagonal names (a vector
+        # row-wise, its only layout)
+        if static.len(S) == 1:
+            return Ciphertensor[Ciphertext].enc(mpc, plain, encoding=ENC_ROW)
+        rows, cols = plain.shape
+        return Ciphertensor[Ciphertext].enc(mpc, plain, encoding=ENC_COL if rows > cols else ENC_ROW)
+
+    @staticmethod
+    def _out_of_diagonal(mpc, ct: Ciphertensor[Ciphertext], aggregate: bool) -> Ciphertensor[Ciphertext]:
+        # A diagonal-encoded matrix (an aggregate, or a party's encrypted shares) in the layout an MPA's operations take:
+        # row-wise for a wide or square matrix and column-wise for a tall one, as _without_diagonal and MPP's products
+        # name it, whatever the ambient encoding (which would hand the diagonal storage back). Switched once among the
+        # compute parties (_converted: mirrored for an aggregate). A 1 x n matrix's one diagonal is its row: the same
+        # ciphertexts, flagged row-wise, as _storage_operands takes them
+        if not ct._diagonal_layout():
+            out = ct.copy(shallow=True)
+            out._diagonal_contiguous = False
+            out._skinny = False
+            return out
+        ct._is_broadcast = aggregate
+        shape = ct.actual_shape
+        out = ct._converted(mpc, lambda stensor: stensor, ENC_COL if shape[0] > shape[1] else ENC_ROW)
+        out._is_broadcast = aggregate
+        return out
+
+    def _setitem_sources(self, other: MPA, target_held: Tuple[int, Ciphertensor[Ciphertext]], value_held: Tuple[int, Ciphertensor[Ciphertext]]) -> List[Tuple[Tuple[int, Ciphertensor[Ciphertext]], Tuple[int, Ciphertensor[Ciphertext]]]]:
+        # The candidate (target, value) sources of an MPA-valued setitem, in the order tried, from what each side holds
+        # (target_held and value_held, as _setitem_source gives them, or their layouts)
+        sources = List[Tuple[Tuple[int, Ciphertensor[Ciphertext]], Tuple[int, Ciphertensor[Ciphertext]]]]()
+        if target_held[0] != MPA_SETITEM_NONE and value_held[0] != MPA_SETITEM_NONE:
+            sources.append((target_held, value_held))
+        if target_held[0] != MPA_SETITEM_NONE and other.has_plain():
+            sources.append((target_held, (MPA_SETITEM_CLEAR, other._share_layout(target_held[1], True))))
+        if self.has_plain() and value_held[0] != MPA_SETITEM_NONE:
+            sources.append(((MPA_SETITEM_CLEAR, self._share_layout(value_held[1], False)), value_held))
+        return sources
+
+    @staticmethod
+    def _out_of_diagonal_layout(ct: Ciphertensor[Ciphertext]) -> Ciphertensor[Ciphertext]:
+        # The layout (a placeholder) _out_of_diagonal gives a diagonal-encoded matrix, read before converting it; any
+        # other tensor as it is
+        if ct.ndim != 2 or not ct._diagonal_contiguous:
+            return ct
+        if not ct._diagonal_layout():
+            out = ct.copy(shallow=True)
+            out._diagonal_contiguous = False
+            out._skinny = False
+            return out
+        rows, cols = ct.actual_shape[0], ct.actual_shape[1]
+        layout = Ciphertensor[Ciphertext].placeholder([cols, rows] if rows > cols else [rows, cols], ct.slots)
+        layout._transposed = rows > cols
+        return layout
 
     def _setitem_source(self, aggregates: bool) -> Tuple[int, Ciphertensor[Ciphertext]]:
         # What an MPA-valued setitem takes from this MPA as it holds it: with aggregates (W the aggregate), the
@@ -388,6 +516,8 @@ class MPA[S, dtype]:
         if mpc.pid == 0:
             return
 
+        # Diagonal storage takes no setitem: converted once, kept (_without_diagonal_storage)
+        self._without_diagonal_storage()
         share_value = other if mpc.pid == mpc.comms.hub_pid else type(other)(0)
         if self.has_plain():
             self._plain = self._plain.copy()
@@ -499,6 +629,7 @@ class MPA[S, dtype]:
     def __matmul__(self, other):
         _self, _other = self._check_binary_operands(other)
         if isinstance(_other, ndarray) and static.len(S) == 2:
+            _self._without_diagonal_for_public_product(list(_other.shape))
             layout = _self._public_matmul_via_mpc(list(_other.shape))
             if layout >= 0:
                 # One conversion of the whole MPA (the aggregate, or the sum of the encrypted shares) to MPC and back to
@@ -884,19 +1015,73 @@ class MPA[S, dtype]:
         
         if self.has_plain():
             return MPA[Tuple[int], dtype]._from_plain(mpc, self._plain.sum_axis(axis=axis)) 
-        elif self.has_encryption():
+        self._without_diagonal_sum_storage(axis)
+        if self.has_encryption():
             return MPA[Tuple[int], dtype](mpc, self._encryption.sum(mpc, axis=axis))
         elif self.has_aggregate():
             return MPA[Tuple[int], dtype](mpc, self._aggregate.sum(mpc, axis=axis), aggregate=True)
         else: # MPA is empty
             return MPA[Tuple[int], dtype](mpc)
     
+    def _without_diagonal_sum_storage(self, axis: int):
+        # Out of diagonal storage (_without_diagonal_storage) where the sum along axis refuses the representation the
+        # sum reads, the encrypted shares or else the aggregate (Ciphertensor._diagonal_sum_refusal): along the stored
+        # rows, and the column sums of a tall matrix whose column count does not divide its row count
+        if static.len(S) != 2 or self._mpc.pid == 0 or self.has_plain():
+            return
+        held = self._encryption if self.has_encryption() else self._aggregate
+        if held._diagonal_sum_refusal(axis ^ int(held._transposed)):
+            self._without_diagonal_storage()
+
     def dot(self, axis: int) -> MPA[Tuple[int], dtype]:
         if static.len(S) != 2 and static.len(S) != 1:
             compile_error("MPA: invalid shape for dot product")
         
+        # The MPA itself out of diagonal storage where its square would convert on every call, so that it keeps it
+        # (_square_converts; review c33-r2-2: the product, a temporary, was converted on every call): shares in the clear
+        # keep theirs and the encryption and aggregate the square reads are built (again) from them in the named layout
+        # (note 13); otherwise the representations held are converted once (_without_diagonal_storage). Where the
+        # square's sum takes its diagonal storage (dot(axis=0) of a wide or square matrix), it keeps its route
+        if self._square_converts(axis):
+            if self.has_plain():
+                mpc = self._mpc
+                if not self.has_encryption() or self._encryption._diagonal_contiguous:
+                    self._encryption = MPA[S, dtype]._named_share(mpc, self._plain)
+                if not self.has_aggregate() or self._aggregate._diagonal_contiguous:
+                    self._aggregate = self._encryption.aggregate(mpc)
+            else:
+                self._without_diagonal_storage()
         return (self * self).sum(axis)
-    
+
+    def _square_converts(self, axis: int) -> bool:
+        # Whether the square that dot sums converts a diagonal-encoded operand or product: _mul multiplies the encryption
+        # (held, or the one encrypt() builds from the shares in the clear in the ambient encoding) by the aggregate (held,
+        # or the encryption's sum, aggregate() builds) where the MPA holds shares, else the aggregate by itself. The
+        # element-wise product converts the diagonal one of two operands in different storage (a temporary, each call),
+        # and the sum along axis refuses a diagonal product's storage (Ciphertensor._diagonal_sum_refusal: the stored
+        # rows, and the column sums of a tall matrix whose columns do not divide its rows). Decided by the MPA's own
+        # flags and the ambient encoding, the same at every compute party (an aggregate's flags are; encrypted shares
+        # and shares in the clear are held alike, M-MP-28)
+        mpc = self._mpc
+        if static.len(S) != 2 or mpc.pid == 0:
+            return False
+        if self.has_distributed():
+            if self.has_encryption():
+                factor = self._encryption
+            else:
+                rows, cols = self._plain.shape
+                factor = Ciphertensor[Ciphertext].placeholder([cols, rows] if rows > cols else [rows, cols], mpc.mhe.crypto_params.params.slots())
+                factor._diagonal_contiguous = Ciphertensor[Ciphertext]._ambient_encoding(mpc, rows, cols) == ENC_DIAG
+                factor._skinny = factor._diagonal_contiguous and rows > cols
+            aggregate_diagonal = self._aggregate._diagonal_contiguous if self.has_aggregate() else factor._diagonal_contiguous
+            if factor._diagonal_contiguous != aggregate_diagonal:
+                return True
+        elif self.has_aggregate():
+            factor = self._aggregate
+        else:
+            return False
+        return bool(factor._diagonal_sum_refusal(axis ^ int(factor._transposed)))
+
     def via_mpc(self, foo, *args, encoding: str = ""):
         # foo on the MPA's value as shares, back as an aggregate: in the layout encoding names; without one in the
         # layout of the MPA's aggregate (to_sharetensor leaves one unless every share is in the clear) where foo keeps
@@ -939,6 +1124,8 @@ class MPA[S, dtype]:
         
         assert axis == 1, "Not implemented yet: MPA pad_with_value over 0-axes"
         assert not self.is_empty(), "MPA: empty MPA"
+        # Diagonal storage is not padded: converted once, kept (_without_diagonal_storage)
+        self._without_diagonal_storage()
 
         # The new entries add up to val over the compute parties. Each representation present is padded and kept as
         # what it is: a share in the clear and its encryption with val at the hub (CP1) and 0 elsewhere; the aggregate,
@@ -1271,6 +1458,7 @@ class MPA[S, dtype]:
     def _matmul_public[S, dtype](mpc, self: MPA[S, dtype], other: ndarray) -> MPA[S, dtype]:
         if mpc.pid == 0 or self.has_plain():
             return MPA[S, dtype](mpc, self._plain @ other)
+        self._without_diagonal_for_public_product(list(other.shape))
 
         # Whether to switch to MPC was decided for the whole MPA (_matmul): this product stays in HE, as a switch here
         # would need CP0 and would convert every party's copy of an aggregate. No diagonal-encoded result, which slices,
@@ -1302,6 +1490,21 @@ class MPA[S, dtype]:
             mpc.default_allow_mpc_switch = allow_mpc_switch
             mpc.default_allow_diagonal_results = allow_diagonal
         return result
+
+    def _without_diagonal_for_public_product(self, other_shape: List[int]):
+        # Out of diagonal storage (_without_diagonal_storage) where the product by a plaintext of other_shape would read
+        # a diagonal-encoded representation (the aggregate, or else the encrypted shares, as _matmul_public reads them)
+        # that M3 v11 does not take (the plaintext encoded diagonal-wise: Ciphertensor._ndarray_matmul_route); inside
+        # V3_11's shapes the product runs on the diagonal storage and its result stays diagonal, as before. Called before
+        # anything reads the layout: _public_matmul_via_mpc's round under allow_mpc_switch, and the route
+        if static.len(S) != 2 or self._mpc.pid == 0 or self.has_plain() or len(other_shape) != 2:
+            return
+        held = self._aggregate if self.has_aggregate() else self._encryption
+        if not held._diagonal_contiguous:
+            return
+        shape = held.actual_shape
+        if not Ciphertensor._v3_11_supported(shape[0], shape[1], other_shape[1], held.slots):
+            self._without_diagonal_storage()
 
     def _public_matmul_via_mpc(self, other_shape: List[int]) -> int:
         # Under allow_mpc_switch: whether the product with a plaintext matrix of other_shape switches to MPC (H-53), and
@@ -1347,15 +1550,54 @@ class MPA[S, dtype]:
         if self.has_distributed():
             self.encrypt()
             other.aggregate()
+            self._without_refused_diagonal_factors(other, False, True)
             return MPA[S, dtype](mpc, MPA[S, dtype]._encrypted_product(mpc, self._encryption, other._aggregate, False, True, False))
         
         if other.has_distributed():
             other.encrypt()
             self.aggregate()
+            self._without_refused_diagonal_factors(other, True, False)
             return MPA[S, dtype](mpc, MPA[S, dtype]._encrypted_product(mpc, self._aggregate, other._encryption, True, False, False))
 
         assert self.is_aggregate() and other.is_aggregate(), "MPA: invalid/empty factor"
+        self._without_refused_diagonal_factors(other, True, True)
         return MPA[S, dtype](mpc, MPA[S, dtype]._encrypted_product(mpc, self._aggregate, other._aggregate, True, True, True), aggregate=True)
+
+    def _without_refused_diagonal_factors(self, other, self_aggregate: bool, other_aggregate: bool):
+        # Where the product of the factors' representations (self's and other's aggregate, or encrypted shares) has no
+        # kernel with a diagonal-encoded factor (_diagonal_product_refused), the factors out of diagonal storage
+        # (_without_diagonal_storage) by a rule of flags and shapes alone, the same at every compute party, with as few
+        # conversions as it takes: the first factor where it is diagonal-encoded, then the second if the pair is still
+        # refused, or if the first came out column-wise (a tall one): a column-wise first factor by a diagonal second has
+        # no kernel either, and _multipliable would convert the second again for every product (review c33-r1-5).
+        # Whichever MPA is converted keeps it (the user's decision of 2026-12-10). The pairs that run today keep their
+        # routes: products inside M3's shapes, and those _encrypted_product and _multipliable convert for the product
+        # alone (a diagonal first factor by a non-diagonal second, a column-wise first by a diagonal second)
+        if static.len(S) != 2:
+            return
+        first = self._aggregate if self_aggregate else self._encryption
+        second = other._aggregate if other_aggregate else other._encryption
+        if not MPA._diagonal_product_refused(first, second):
+            return
+        if first._diagonal_contiguous:
+            self._without_diagonal_storage(rebuild_encryption=not self_aggregate, rebuild_aggregate=self_aggregate)
+            first = self._aggregate if self_aggregate else self._encryption
+            column_wise = first.ndim == 2 and first._transposed and not first._diagonal_contiguous
+            if not column_wise and not MPA._diagonal_product_refused(first, second):
+                return
+        other._without_diagonal_storage(rebuild_encryption=not other_aggregate, rebuild_aggregate=other_aggregate)
+
+    @staticmethod
+    def _diagonal_product_refused(first: Ciphertensor[Ciphertext], other: Ciphertensor[Ciphertext]) -> bool:
+        # Whether first @ other, with a diagonal-encoded second factor, has no kernel: two diagonal-encoded factors
+        # outside M3 v11's shapes, or a row-wise first factor by a diagonal-encoded second outside M3 v01's (the router's
+        # MATMUL_UNSUPPORTED). A column-wise first factor by a diagonal-encoded second, and a diagonal-encoded first by a
+        # non-diagonal second, are converted for the product alone (_multipliable, _encrypted_product)
+        if first.ndim != 2 or other.ndim != 2 or not other._diagonal_contiguous:
+            return False
+        if first._transposed and not first._diagonal_contiguous:
+            return False
+        return Ciphertensor[Ciphertext]._ct_matmul_route(first, other)[0] == MATMUL_UNSUPPORTED
 
     @staticmethod
     def _encrypted_product(mpc, first: Ciphertensor[Ciphertext], other: Ciphertensor[Ciphertext], first_aggregate: bool, other_aggregate: bool, aggregate: bool) -> Ciphertensor[Ciphertext]:

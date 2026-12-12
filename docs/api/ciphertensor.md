@@ -35,7 +35,7 @@ ct = Ciphertensor[Ciphertext].enc_row_wise(mpc, my_array, padding=16)
 | `Ciphertensor.enc(mpc, data, padding=0, encoding="")` | Encrypt and encode plaintext data into a ciphertensor |
 | `Ciphertensor.enc_public(mpc, data, padding=0, encoding="")` | Encode public data (the same at every party) in `enc`'s layout as trivial encryptions `(Encode(v), 0)`: identical at every party, noiseless, no public-key encryption. Private data needs `enc` |
 | `Ciphertensor.enc_row_wise(mpc, data, padding=0)` | Encrypt in row-wise encoding |
-| `Ciphertensor.enc_diag_wise(mpc, data, padding=0)` | Encrypt 2-D data in diagonal-contiguous encoding (a tall matrix needs its column count to divide its row count) |
+| `Ciphertensor.enc_diag_wise(mpc, data, padding=0)` | Encrypt 2-D data in diagonal-contiguous encoding |
 | `Ciphertensor.enc_replicate(mpc, value, shape)` | Create ciphertensor with a scalar replicated across shape |
 | `Ciphertensor.enc_alpern(mpc, data)` | Encode 3-D arrays in Alpern order |
 | `Ciphertensor.zeros(mpc, shape)` | Zero-initialized ciphertensor with given shape |

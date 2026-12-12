@@ -818,7 +818,7 @@ class MPU[S, dtype]:
         if self.shape == other.shape:
             return MPU[S, dtype](
                 _mpp=MPP[S, dtype](self._mpa._mpc),
-                _mpa=MPU[S, dtype]._add_mpa_mpp(-other._mpa, self._mpp))
+                _mpa=MPU[S, dtype]._add_mpa_mpp(other._mpa, self._mpp, negate=True))
         
         if static.len(S) == 2:  # Broadcasting non-2-dimensional MPUs is not implemented yet
             # Broadcast cases
@@ -922,8 +922,8 @@ class MPU[S, dtype]:
             _mpp=self._mpp @ other,
             _mpa=MPA[S, dtype](self._mpp._mpc))
     
-    def _add_mpa_mpp(mpa: MPA[S, dtype], mpp: MPP[S, dtype], subtract: bool = False) -> MPA[S, dtype]:
-        # mpa + mpp (mpa - mpp with subtract), as the user chose on 2026-11-15 (H-23, M-MP-31):
+    def _add_mpa_mpp(mpa: MPA[S, dtype], mpp: MPP[S, dtype], subtract: bool = False, negate: bool = False) -> MPA[S, dtype]:
+        # mpa + mpp (mpa - mpp with subtract; -mpa + mpp with negate), as the user chose on 2026-11-15 (H-23, M-MP-31):
         # - an MPA that is only an aggregate: every partition's encryption goes to every party (one round) and each is
         #   added into the aggregate at its rows, at every party alike; the result is still only an aggregate;
         # - otherwise each compute party adds its partition into its own share: in the clear if every share is in the
@@ -938,11 +938,17 @@ class MPU[S, dtype]:
         # same path as the others (M-MP-09, M-MP-28). The MPA is copied, never viewed (M-MP-10). A partition in another
         # layout than the shares or the aggregate is converted as it is added (Ciphertensor._add_rows: one masked move
         # per value), where that layout is fixed; diagonal storage raises NotImplementedError at every compute party.
+        # A diagonal-encoded MPA that the sum would read (only an aggregate, or shares held only encrypted) is converted
+        # once at the compute parties and kept (MPA._without_diagonal_storage: CP0 had returned where these refusals
+        # raised), decided from the agreed round, the same at every compute party: where every party holds only a
+        # diagonal aggregate, or every party its shares only encrypted, diagonal-wise (_converts_diagonal_mpa). Shares in
+        # the clear take none: the sum reads them, and their caches stay (the user, 2026-12-11, review c33-r1-3); a
+        # cohort whose parties hold their shares differently keeps the refusals, at every compute party alike.
         mpc = mpa._mpc
         if mpc.pid == 0:
-            return mpa.copy()
+            return -mpa if negate else mpa.copy()
         transposed = static.len(S) == 2 and mpp._transposed
-        work = mpa.copy().T if transposed else mpa.copy()
+        work = MPU[S, dtype]._addend_work(mpa, transposed, negate)
 
         mine = _partition_descriptor(mpp)
         mine.extend([int(work.has_plain()), int(work.has_encryption()), int(work.has_aggregate()), MPU[S, dtype]._layout_code(work._encryption), mpp._held_width()])
@@ -950,6 +956,13 @@ class MPU[S, dtype]:
         descriptors = [d[:D_SIZE] for d in agreed]
         states = [d[D_SIZE:] for d in agreed]
         MPU[S, dtype]._check_addend_shapes(work, mpp, descriptors, states)
+        if MPU[S, dtype]._converts_diagonal_mpa(work, states):
+            mpa._without_diagonal_storage()
+            work = MPU[S, dtype]._addend_work(mpa, transposed, negate)
+            code = MPU[S, dtype]._layout_code(work._encryption)
+            for st in states:
+                if st[1]:
+                    st[3] = code
 
         aggregate_only = [bool(st[2]) and not st[0] and not st[1] for st in states]
         if any(aggregate_only):
@@ -989,6 +1002,25 @@ class MPU[S, dtype]:
             share._add_rows(mpc, start, addend, subtract, refresh=False)
         result = MPA[S, dtype](mpc, share)
         return result.T if transposed else result
+
+    @staticmethod
+    def _addend_work(mpa: MPA[S, dtype], transposed: bool, negate: bool) -> MPA[S, dtype]:
+        # The MPA as _add_mpa_mpp adds into it: a copy (never a view, M-MP-10), negated with negate, transposed as the
+        # partitions hold their rows
+        work = -mpa if negate else mpa.copy()
+        return work.T if transposed else work
+
+    @staticmethod
+    def _converts_diagonal_mpa(work: MPA[S, dtype], states: List[List[int]]) -> bool:
+        # Whether _add_mpa_mpp converts the MPA out of diagonal storage, from the agreed round (states: each compute
+        # party's [plain, encrypted, aggregate, layout code, width]) and the aggregate's flags (the same at every compute
+        # party): every party holds only an aggregate, diagonal-encoded, or every party holds its shares only encrypted,
+        # diagonal-wise (code 3). The conversion's switches are collective, so a cohort held differently converts nothing
+        if static.len(S) != 2:
+            return False
+        if all(bool(st[2]) and not st[0] and not st[1] for st in states):
+            return work._aggregate._diagonal_contiguous
+        return all(bool(st[1]) and not st[0] and st[3] == 3 for st in states)
 
     @staticmethod
     def _check_addend_shapes(work: MPA[S, dtype], mpp: MPP[S, dtype], descriptors: List[List[int]], states: List[List[int]]):
@@ -1125,6 +1157,9 @@ class MPU[S, dtype]:
             _mpa=MPA[S, dtype](mpc))
     
     def _matmul_mpa_mpp(mpc, mpa: MPA[S, dtype], mpp: MPP[S, dtype]) -> MPU[S, dtype]:
+        # A diagonal-encoded MPA converted once at the compute parties, before the routes read its aggregate, and kept
+        # (MPA._without_diagonal_storage: CP0 had returned where the diagonal aggregate's slices and products refused)
+        mpa._without_diagonal_storage()
         if mpp._transposed:
             return MPU[S, dtype](
                 _mpp=MPU[S, dtype]._matmul_mpa_mpp_t(mpc, mpa, mpp),
@@ -1208,7 +1243,9 @@ class MPU[S, dtype]:
                 _local_data=zeros((mpp._local_data.shape[0], mpa.shape[0]), dtype=dtype),
                 _transposed=True)
         
-        mpa.aggregate()
+        # Out of diagonal storage, as in _matmul_mpp_t_mpa (aggregate() stores shares in the clear diagonal-wise under
+        # default_encoding(ENC_DIAG); _matmul_mpa_mpp converted a diagonal MPA already)
+        mpa._aggregate_out_of_diagonal()
         _encryption = Ciphertensor[Ciphertext]()
         # Every compute party runs the same HE product: an MPP that some parties hold in the clear and others encrypted is
         # encrypted at every party for it (ALIGN_ENCRYPT; one round), since a product in the clear and one of an
@@ -1276,7 +1313,10 @@ class MPU[S, dtype]:
         if mpc.pid == 0:
             return MPA[S, dtype](mpc, zeros((mpp._local_data.shape[1], mpa._plain.shape[1]), dtype=dtype))
         
-        mpa.aggregate()
+        # The aggregate whose rows each party takes is out of diagonal storage: converted once and kept, or built (again)
+        # from shares in the clear in the named layout (MPA._aggregate_out_of_diagonal; aggregate() stores it
+        # diagonal-wise under default_encoding(ENC_DIAG))
+        mpa._aggregate_out_of_diagonal()
         other = MPP[S, dtype](
             _mpc=mpc,
             _ratios=mpp._ratios,
@@ -1312,7 +1352,8 @@ class MPU[S, dtype]:
         # (whose empty slice raised there only). A row-wise aggregate's rows are whole ciphertexts. Slicing the rows of a
         # column-wise one masks, and its refreshes (collective bootstraps, the aggregate being broadcast) depend on the
         # slice, so every party slices every party's rows, in party order, and keeps its own. Every party holds the same
-        # aggregate, so all take the same branch. (A diagonal-encoded aggregate raises at every party.)
+        # aggregate, so all take the same branch. (A diagonal-encoded aggregate is converted before this, at the compute
+        # parties: _matmul_mpp_t_mpa; its refusal here raised at the compute parties only, CP0 having returned.)
         own = Ciphertensor[Ciphertext]()
         start = 0
         row_wise = not aggregate._transposed and not aggregate._diagonal_contiguous
@@ -1341,6 +1382,14 @@ class MPU[S, dtype]:
                 _local_data=zeros((mpp._local_data.shape[0], mpa.shape[1]), dtype=dtype))
         
         mpa.aggregate()
+        # A diagonal aggregate whose stored matrix is tall with a column count that does not divide its row count (the
+        # storage M-MHE-33's fix added; lazily transposed or not) is no kernel's second factor, whatever a party's
+        # partition (V3_11 needs the sizes to divide, V3_01 leaves it out, a column-wise first factor has none): it is
+        # converted once among the compute parties and kept (MPA._without_diagonal_storage), decided from the
+        # aggregate's flags, the same at every compute party. Other diagonal aggregates keep their routes
+        aggregate = mpa._aggregate
+        if aggregate._diagonal_contiguous and aggregate._skinny and not Ciphertensor[Ciphertext]._slot_holds_column(aggregate.shape[1], aggregate.shape[0]):
+            mpa._without_diagonal_storage(rebuild_aggregate=True)
 
         _encryption = Ciphertensor[Ciphertext]()
         # As _matmul_mpa_mpp_t: a mixed MPP is encrypted at every party for the product, and TNT's diagonal-encoded result

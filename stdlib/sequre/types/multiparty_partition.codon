@@ -1778,17 +1778,40 @@ class MPP[S, dtype]:
         # (a party in the clear, with an empty partition, or with fewer rows makes fewer). A sum that some party cannot
         # compute raises at every compute party alike, before any sums (CP0 has returned its placeholder). Each party sums
         # its own partition: none is padded, and a mixed cohort keeps each party's representation (M-MP-23).
+        # A unified diagonal-encoded partition whose column sums its storage refuses (Ciphertensor._diagonal_sum_refusal:
+        # a tall one whose column count does not divide its row count, or whose rows span several ciphertexts) is
+        # switched first and kept (_without_diagonal_partitions), in the same round: each party says whether its
+        # partition converts. It is switched to the storage that sums along the same storage axis, row-wise (column-wise
+        # for a lazily transposed one, summed along its held rows), whose sum adds whole ciphertexts with no refresh,
+        # as each converting party reports
         mpc = self._mpc
+        convert = self._sum_converts(axis)
         mine = _partition_descriptor(self)
-        mine.append(self._own_sum_refreshes(axis, across))
+        mine.append(0 if convert else self._own_sum_refreshes(axis, across))
         mine.append(self._own_sum_length(axis))
+        mine.append(int(convert))
         everyone = mpc.comms.collect(mine)
         refreshes = [d[D_SIZE] for d in everyone]
         if any(r < 0 for r in refreshes):
-            raise NotImplementedError("MPP: this sum of an encrypted partition is not implemented yet (along the rows of a diagonal storage; a skinny diagonal storage whose rows span several ciphertexts it cannot fold; a semi-encrypted partition's blocks that are not column-wise, summed across the partitions; or as many storage rows to reduce as there are slots)")
+            raise NotImplementedError("MPP: this sum of an encrypted partition is not implemented yet (along the rows of a diagonal storage; a semi-encrypted partition's diagonal-encoded blocks whose sum their storage refuses; a semi-encrypted partition's blocks that are not column-wise, summed across the partitions; or as many storage rows to reduce as there are slots)")
+        descriptors = [d[:D_SIZE] for d in everyone]
+        if any(bool(d[D_SIZE + 2]) for d in everyone):
+            descriptors = self._without_diagonal_partitions(descriptors, [bool(d[D_SIZE + 2]) for d in everyone], True)
         local, encryption = self._own_sum(axis, across)
         MPP._shadow_sum_refreshes(mpc, max(refreshes) - refreshes[mpc.pid - 1])
-        return local, encryption, [d[:D_SIZE] for d in everyone], max(d[D_SIZE + 1] for d in everyone)
+        return local, encryption, descriptors, max(d[D_SIZE + 1] for d in everyone)
+
+    def _sum_converts(self, axis: int) -> bool:
+        # Whether _sum_partitions switches this party's partition out of diagonal storage first: a unified
+        # diagonal-encoded encryption whose sum down its stored rows (axis 0 of its storage: the column sums as held, or
+        # the row sums of a lazily transposed one) Ciphertensor.sum refuses. Switched to row-wise storage (column-wise
+        # for a lazily transposed one), the same sum adds whole ciphertexts, with no refresh. Sums along the stored rows
+        # of a diagonal storage stay refused (the MPP's documented refusal at the compute parties)
+        if static.len(S) != 2 or self.is_empty() or self.is_local() or not self.has_unified_encryption():
+            return False
+        encryption = self._encryption_unified
+        storage_axis = axis ^ int(encryption._transposed)
+        return encryption._diagonal_contiguous and storage_axis == 0 and encryption._diagonal_sum_refusal(storage_axis) != ""
 
     def _own_sum(self, axis: int, across: bool) -> Tuple[ndarray[dtype, 1], Ciphertensor[Ciphertext]]:
         # This compute party's partition summed along axis (of the partition as held), as it holds it: in the clear, its
@@ -1857,18 +1880,14 @@ class MPP[S, dtype]:
         # Ciphertensor.sum's refreshes along axis (of the encryption as held) of a 2-dim encryption: along its ciphertext
         # rows (axis 1 of its storage) one for each row it reduces, fewer than the slots; down its rows none. A diagonal
         # storage sums only down its rows: a wide one adds its diagonals, a skinny one then folds them (reduce_add_tiled:
-        # one masked product of one diagonal, or two refreshes of mhe.mul for more, which raises for a storage row over
-        # several ciphertexts it cannot fold).
+        # one masked product of one diagonal, or two refreshes of mhe.mul for more), where Ciphertensor.sum takes it
+        # (_diagonal_sum_refusal: -1 where it refuses).
         if encryption._diagonal_contiguous:
-            if axis ^ int(encryption._transposed) == 1:
+            if encryption._diagonal_sum_refusal(axis ^ int(encryption._transposed)):
                 return -1
             if not encryption._skinny:
                 return 0
-            tile = min(encryption.shape)
-            if tile == 1:
-                return 1
-            row = encryption.shape[-1]
-            return -1 if row > slots and (row % slots or slots % tile) else 2
+            return 1 if min(encryption.shape) == 1 else 2
         if axis ^ int(encryption._transposed) == 0:
             return 0
         return MPP._storage_row_refreshes(encryption.shape[0], slots)
@@ -2498,7 +2517,13 @@ class MPP[S, dtype]:
         # and TNT's diagonal-encoded result was cut by its diagonals (H-60: wrong rows at every party holding fewer rows
         # than the most). V2_T measured faster than TNT for up to about a hundred result columns (X 5 x 3 times 3 x q:
         # 0.28-3.7 s against 1.39-4.74 s for q = 5 to 64), slower beyond (7.5 against 5.9 s at q = 128).
-        with first.partition_aligner(ALIGN_UNIFORM) as aligner:
+        # Diagonal-encoded partitions are switched to row-wise ones first and kept (L-348: their product refused at the
+        # compute parties, after the aligner's round, CP0 having returned): decided from the descriptors of that round,
+        # taken here and handed to the aligner, so a cohort without them makes the one round it made before
+        descriptors = mpc.comms.collect(_partition_descriptor(first))
+        if _any_diagonal_descriptor(descriptors):
+            descriptors = first._without_diagonal_partitions(descriptors, [True for _ in descriptors])
+        with first.partition_aligner(ALIGN_UNIFORM, descriptors) as aligner:
             kind = aligner.own_kind()
             shadow = MPP._shadow_operand(mpc, aligner.descriptors, max(first._ratios), other.shape[0])
             allow_mpc_switch = mpc.default_allow_mpc_switch
@@ -3371,23 +3396,77 @@ class MPP[S, dtype]:
         # in turn at every compute party, each into its plan's layout and back to its owner alone (every party received
         # every result and dropped the others': M-MHE-23); each party keeps its own results (per-party tensors).
         # Compute parties only: the switches do not need CP0.
+        return MPP._converted_counted_shapes(mpc, tensors, plans)[0]
+
+    @staticmethod
+    def _converted_counted_shapes(mpc, tensors: List[Ciphertensor[Ciphertext]], plans: List[List[int]]) -> Tuple[List[Ciphertensor[Ciphertext]], List[List[List[int]]]]:
+        # _converted_counted, and the logical shape of every party's switched matrices (by party, in its plan's order),
+        # which every compute party sees in the switch: a caller updates the agreed descriptors with no round of its own
         collected = mpc.comms.collect(tensors)
         out = List[Ciphertensor[Ciphertext]]()
+        shapes = List[List[List[int]]]()
         for q in range(1, mpc.comms.number_of_parties):
+            shapes.append(List[List[int]]())
             for k in range(len(plans[q - 1])):
                 stensor = collected[q - 1][k].to_sharetensor(mpc, modulus=mpc.default_mpc_modulus, source_pid=-1, S=Tuple[int, int], dtype=float)
+                shapes[q - 1].append(list(stensor.shape))
                 converted = MPP._switched_into(mpc, stensor, plans[q - 1][k] % 4, q)
                 if q == mpc.pid:
                     out.append(converted)
-        return out
+        return out, shapes
+
+    def _without_diagonal_partitions(self, descriptors: List[List[int]], convert: List[bool], keep_orientation: bool = False) -> List[List[int]]:
+        # The partitions out of diagonal storage, at the compute parties, for an operation that diagonal storage refuses
+        # (L-348: P @ W; the column sums of note 6's shapes): every diagonal-encoded encryption of a partition CPq holds
+        # where convert[q - 1] (a unified one, or a semi-encrypted one's blocks) switched to row-wise storage (with
+        # keep_orientation, a lazily transposed one to column-wise storage: a sum then runs along the same storage
+        # axis) through the counted switch (_converted_counted: one collect among the compute parties, each party's tensors back to
+        # it alone), and kept by the MPP. Decided from descriptors the compute parties agree on (and convert, which they
+        # agree on with them), so every compute party takes the same switches; no CP0, no round with it. Returns the
+        # descriptors as they read after the switch, updated alike at every party from the switched shapes, which the
+        # operation's aligner then takes in place of its own round.
+        mpc = self._mpc
+        fields = [D_UNIFIED, D_LEFT, D_RIGHT]
+        parts = [CONV_SELF_UNIFIED, CONV_SELF_LEFT, CONV_SELF_RIGHT]
+        plans = List[List[int]]()
+        for q in range(len(descriptors)):
+            plan = List[int]()
+            if convert[q]:
+                for i in range(3):
+                    if descriptors[q][fields[i]] and descriptors[q][fields[i] + 3]:
+                        column_wise = keep_orientation and bool(descriptors[q][fields[i] + 2])
+                        plan.append(parts[i] * 4 + (LAYOUT_COL if column_wise else LAYOUT_ROW))
+            plans.append(plan)
+        agreed = [d.copy() for d in descriptors]
+        if not any(bool(plan) for plan in plans):
+            return agreed
+        own = plans[mpc.pid - 1]
+        tensors = List[Ciphertensor[Ciphertext]]()
+        for code in own:
+            part = code // 4
+            tensors.append(self._encryption_unified if part == CONV_SELF_UNIFIED else (self._encryption_left if part == CONV_SELF_LEFT else self._encryption_right))
+        converted, shapes = MPP._converted_counted_shapes(mpc, tensors, plans)
+        for k in range(len(own)):
+            part = own[k] // 4
+            if part == CONV_SELF_UNIFIED:
+                self._encryption_unified = converted[k]
+            elif part == CONV_SELF_LEFT:
+                self._encryption_left = converted[k]
+            else:
+                self._encryption_right = converted[k]
+        for q in range(len(agreed)):
+            for k in range(len(plans[q])):
+                field = fields[plans[q][k] // 4]
+                agreed[q][field + 1] = shapes[q][k][1]
+                agreed[q][field + 2] = int(plans[q][k] % 4 == LAYOUT_COL)
+                agreed[q][field + 3] = 0
+        return agreed
 
     @staticmethod
     def _switched_into(mpc, stensor, layout: int, target_pid: int = -1) -> Ciphertensor[Ciphertext]:
         # A matrix's shares encrypted back in a layout (LAYOUT_*), for target_pid alone (every compute party with -1):
         # row-wise, column-wise, or the diagonal storage of the matrix (or of its transpose, flagged transposed),
-        # cyclic_diag's rows as enc's ENC_DIAG stores them. The shares' diagonal_contig keeps a tall matrix's shape, which
-        # is not its diagonal storage (L-082; review c31-r1-3). The diagonal layouts come from an operand already so
-        # stored, so the matrix fits diagonal storage.
+        # cyclic_diag's rows as enc's ENC_DIAG stores them, which hold every shape (M-MHE-33).
         if layout == LAYOUT_ROW:
             return stensor.to_ciphertensor(mpc, target_pid, ENC_ROW)
         if layout == LAYOUT_COL:

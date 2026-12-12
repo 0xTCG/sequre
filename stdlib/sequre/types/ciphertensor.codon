@@ -534,9 +534,10 @@ class Ciphertensor[ctype]:
             ct._diagonal_contiguous = True
             return ct
         
-        # Row d holds cyclic_diag(d): M[(t + d) % rows][t % cols] for t < max(rows, cols). A wide matrix is stored
-        # whole; a tall one only when its column count divides its row count (otherwise cells are lost).
-        assert Ciphertensor._diagonal_storage_ok(data.shape[0], data.shape[1]), f"Ciphertensor: cannot diagonal-encode a tall {data.shape[0]} x {data.shape[1]} matrix: the diagonal storage of a tall matrix needs its column count to divide its row count"
+        # Row d holds cyclic_diag(d), t < max(rows, cols): M[(t + d) % rows][t] for a wide or square matrix,
+        # M[r][(r - d) mod cols] with r = (t + d) % rows for a tall one, stored [cols, rows] and flagged skinny. Every
+        # shape is stored whole; the kernels that read slot t as column t % cols take the shapes where the two agree
+        # (_slot_holds_column)
         diagonals = zeros((min(data.shape), max(data.shape)), dtype=dtype)
         
         for i in range(min(data.shape)):
@@ -760,7 +761,8 @@ class Ciphertensor[ctype]:
             compile_error("Ciphertensor: pad_with_value pads encrypted tensors only")
         assert -1 < axis < 2, "Ciphertensor: pad_with_value axis does not match the dimension"
         assert self.ndim == 2, "Ciphertensor: pad_with_value pads 2-dim ciphertensors only"
-        assert not self._diagonal_contiguous, "Not implemented yet: padding a diagonal-encoded ciphertensor"
+        if self._diagonal_contiguous:
+            raise NotImplementedError("Ciphertensor: padding a diagonal-encoded ciphertensor is not implemented")
         assert size >= 0, f"Ciphertensor: cannot pad by {size}"
 
         if size == 0:
@@ -1051,7 +1053,13 @@ class Ciphertensor[ctype]:
     
     def irotate(self, mpc, step: int) -> Ciphertensor[ctype]:
         # Rotates left along the last logical axis, in place: out[..., i] = in[..., (i + step) % n] for any step, either
-        # sign. CP0 holds placeholders and does no HE.
+        # sign. CP0 holds placeholders and does no HE. A tall or lazily transposed diagonal-encoded matrix is refused at
+        # every party, CP0 included (its placeholder carries the flags), before any work: CP0 returned before the
+        # refusal and went on alone (L-347)
+        if self.shape and self._diagonal_contiguous and (self._skinny or self._transposed or self.ndim != 2):
+            n = self.actual_shape[-1]
+            if ((step % n) + n) % n:
+                raise NotImplementedError("Ciphertensor: rotating a tall or transposed diagonal-encoded tensor is not implemented")
         if mpc.pid == 0 or not self._data:
             return self
         n = self.actual_shape[-1]
@@ -1106,8 +1114,7 @@ class Ciphertensor[ctype]:
         # differently.
         if isinstance(ctype, Plaintext):
             compile_error("Not implemented yet: rotating a plaintext tensor")
-        if self._skinny or self._transposed or self.ndim != 2:
-            raise NotImplementedError("Ciphertensor: rotating a tall or transposed diagonal-encoded tensor is not implemented")
+        assert not (self._skinny or self._transposed or self.ndim != 2), "Ciphertensor: irotate refuses a tall or transposed diagonal-encoded tensor before this"
 
         rows, cols = self.shape[0], self.shape[1]
         chunk = self._chunk_size
@@ -1408,6 +1415,26 @@ class Ciphertensor[ctype]:
             _skinny=False,
             _is_broadcast=self._is_broadcast)
     
+    def _diagonal_sum_refusal(self, storage_axis: int) -> str:
+        # Why sum refuses this diagonal-encoded matrix along storage_axis (of its storage: a lazily transposed tensor's
+        # axes swapped), or "" where it sums it (and for any other tensor): the sums along the stored rows (axis 1), and
+        # for a tall matrix (skinny, stored [cols, rows]) the column sums whose fold of the summed stored rows reads slot
+        # t as column t % cols (a column count that does not divide the row count: _slot_holds_column) or cannot fold
+        # stored rows that span several ciphertexts (reduce_add_tiled). The MP types read it to convert such storage
+        # first (MPA._without_diagonal_storage; MPP._encryption_sum_refreshes mirrors it)
+        if not self._diagonal_contiguous or self.ndim != 2:
+            return ""
+        if storage_axis == 1:
+            return "Ciphertensor: the sum along the rows (axis 1) of a diagonal-encoded matrix is not implemented"
+        if not self._skinny:
+            return ""
+        cols, rows = self.shape[0], self.shape[1]
+        if not Ciphertensor._slot_holds_column(rows, cols):
+            return f"Ciphertensor: the column sum of a diagonal-encoded tall {rows} x {cols} matrix whose column count does not divide its row count is not implemented"
+        if cols > 1 and rows > self.slots and (rows % self.slots or self.slots % cols):
+            return f"Ciphertensor: the column sum of a diagonal-encoded tall {rows} x {cols} matrix whose rows span several ciphertexts needs the row count to be a multiple of the slots ({self.slots}) and the column count to divide the slots"
+        return ""
+
     def sum(self, mpc, axis: int) -> Ciphertensor[ctype]:
         assert mpc.pid, "Not implemented yet: sum at CP0"
         assert 0 < self.ndim < 3, "Ciphertensor: can sum only for 1-dimensional and 2-dimensional ciphertensors"
@@ -1421,6 +1448,11 @@ class Ciphertensor[ctype]:
         if self._transposed:
             axis ^= 1
         
+        # Refused before any HE work (a direct sum is a compute-party call: every party that can call it raises)
+        refusal = self._diagonal_sum_refusal(axis)
+        if refusal:
+            raise NotImplementedError(refusal)
+
         if axis == 0:
             _sum = self._get_rows_raw(0).copy()
             for i in range(1, self.shape[0]):
@@ -1432,7 +1464,6 @@ class Ciphertensor[ctype]:
             return _sum
         
         if axis == 1:
-            assert not self._diagonal_contiguous, "Not implemented yet: Sum of diagonal-contiguous ciphertensor over axis 1"
             assert self.shape[0] < self.slots, "Not implemented yet: ciphertensor sum over axis 1: case number of rows greater than the number of slots"
             
             _sum_data = self._get_rows_raw(0).sum(mpc, axis=0)._data
@@ -1455,6 +1486,14 @@ class Ciphertensor[ctype]:
         raise ValueError("invalid axis for ciphertensor.sum")
     
     def dot(self, mpc, other: Ciphertensor, axis: int) -> Ciphertensor[ctype]:
+        # The product keeps self's diagonal storage where other is diagonal-encoded too (a non-diagonal other converts
+        # self to row-wise storage first, whose sums every layout takes): where that storage's sum refuses
+        # (_diagonal_sum_refusal), every party raises before any work, CP0 included (its placeholder carries the
+        # flags), as rotate's refusal does (L-347): CP0 returned before the refusal and went on alone (review c33-r1-6)
+        if self.ndim == 2 and self._diagonal_contiguous and other._diagonal_contiguous and 0 <= axis < 2:
+            refusal = self._diagonal_sum_refusal(axis ^ int(self._transposed))
+            if refusal:
+                raise NotImplementedError(refusal)
         if mpc.pid == 0:
             new_shape = self.shape.copy()
             new_shape[-1] = 1
@@ -1668,14 +1707,11 @@ class Ciphertensor[ctype]:
             # TODO: Read dtype from self (add dtype static to Ciphertensor class)
             return Ciphertensor[Plaintext].enc(mpc, actual_plain, encoding=ENC_DIAG)
         
-        # The diagonals come back as the rows of a matrix, stored row-wise: diagonal storage
-        diag_ct = self._converted(mpc, lambda stensor: stensor.diagonal_contig(), ENC_ROW)
-        diag_ct._diagonal_contiguous = True
-        
-        m, n = self.actual_shape
-        diag_ct._skinny = n < m
-
-        return diag_ct
+        # The matrix's diagonal storage, as enc's ENC_DIAG stores it: the shares' cyclic_diag rows, stored [cols, rows]
+        # and flagged skinny for a tall matrix. The shares' diagonal_contig is that storage only for a wide or square
+        # matrix: a tall one's kept the [rows, cols] shape, flagged skinny, which a product read into wrong values
+        # (L-082). Compute parties only, as _converted; a broadcast tensor stays broadcast
+        return self._converted(mpc, lambda stensor: stensor, ENC_DIAG)
     
     def via_mpc[S](self, mpc, foo, *args, mirrored=False, exclude_parties=Set[int](), agree_with_cp0: bool = True, encoding: str = "", joined: Static[int] = VIA_MPC_EACH):
         # foo runs on shares (its MPC protocol may need CP0, which deals randomness). The default mode switches every
@@ -2077,9 +2113,13 @@ class Ciphertensor[ctype]:
         return max(a, b) % min(a, b) == 0
 
     @staticmethod
-    def _diagonal_storage_ok(rows: int, cols: int) -> bool:
-        # The diagonal storage (cyclic_diag rows) of a rows x cols matrix holds every cell exactly once: always for a
-        # wide matrix, and for a tall one when its column count divides its row count.
+    def _slot_holds_column(rows: int, cols: int) -> bool:
+        # Whether slot t of every stored row of a rows x cols matrix's diagonal storage holds column t % cols: for a wide
+        # or square matrix, and for a tall one whose column count divides its row count. A tall matrix's slot holds
+        # column (r - d) mod cols (cyclic_diag), which is t % cols only then. Not a limit of the storage, which holds
+        # every shape (M-MHE-33): the domain of what reads or writes the storage by the slot's column, _matmul_v3_01's
+        # fold, _matmul_tnt's result and the column sum's tile fold, and of the ambient ENC_DIAG (the user's decision
+        # of 2026-12-10: storage only; those kernels on other tall shapes are BOSTAN's)
         return rows <= cols or rows % cols == 0
 
     @staticmethod
@@ -2096,10 +2136,12 @@ class Ciphertensor[ctype]:
     @staticmethod
     def _ambient_encoding(mpc, rows: int, cols: int) -> str:
         # The layout of a rows x cols matrix that a program encrypts without naming one: the ambient encoding
-        # (mpc.default_encoding), unless it is diagonal and diagonal storage cannot hold the matrix (M-MHE-20); with
-        # none, row-wise for a wide or square matrix and column-wise for a tall one
+        # (mpc.default_encoding), unless it is diagonal and the matrix is tall with a column count that does not divide
+        # its row count, whose diagonal storage the diagonal products and column sums do not take (_slot_holds_column;
+        # M-MHE-20, and the user's decision on M-MHE-33, 2026-12-10); with none, row-wise for a wide or square matrix
+        # and column-wise for a tall one
         encoding = mpc.default_ciphertensor_encoding
-        if encoding == ENC_DIAG and not Ciphertensor._diagonal_storage_ok(rows, cols):
+        if encoding == ENC_DIAG and not Ciphertensor._slot_holds_column(rows, cols):
             encoding = ""
         if not encoding:
             encoding = ENC_ROW if rows <= cols else ENC_COL
@@ -2108,22 +2150,25 @@ class Ciphertensor[ctype]:
     @staticmethod
     def _tnt_supported(n: int, q: int, slots: int) -> bool:
         # _matmul_tnt for A (n x m, column-wise) @ B (m x q): A's replicated rows (the rotation margin,
-        # max(n, q) + min(n, q) - 1 slots) fit one ciphertext, and the diagonal storage of the n x q result is faithful.
+        # max(n, q) + min(n, q) - 1 slots) fit one ciphertext, and the kernel writes the n x q result's diagonal
+        # storage with column t % q at slot t, which is that storage only where _slot_holds_column takes the shape.
         if n <= 0 or q <= 0:
             return False
-        return max(n, q) + min(n, q) - 1 <= slots and Ciphertensor._diagonal_storage_ok(n, q)
+        return max(n, q) + min(n, q) - 1 <= slots and Ciphertensor._slot_holds_column(n, q)
 
     @staticmethod
     def _v3_01_supported(m: int, q: int, other_transposed: bool, slots: int) -> bool:
-        # _matmul_v3_01 for A (p x m, row-wise) @ B (m x q, diagonal-encoded): faithful storage of B (and of B^T, which
-        # a lazily transposed operand holds), one ciphertext per diagonal, and A's replicated rows covering the
-        # rotation margin (max(m, q) + min(m, q) - 1 slots) or, when m divides the slots, the whole ciphertext, where
-        # slot rotations are cyclic with period m.
+        # _matmul_v3_01 for A (p x m, row-wise) @ B (m x q, diagonal-encoded): B's storage with column t % q at slot t,
+        # which the kernel's fold reads (_slot_holds_column), one ciphertext per diagonal, and A's replicated rows
+        # covering the rotation margin (max(m, q) + min(m, q) - 1 slots) or, when m divides the slots, the whole
+        # ciphertext, where slot rotations are cyclic with period m. A lazily transposed B (B^T's storage, which the
+        # kernel transposes by rotations) also needs the rule for B^T, as when the encoder lost cells of tall matrices:
+        # the route stays as the dispatch set it (wide Bs it leaves out, now stored right, are BOSTAN's).
         if m <= 0 or q <= 0:
             return False
-        if not Ciphertensor._diagonal_storage_ok(m, q):
+        if not Ciphertensor._slot_holds_column(m, q):
             return False
-        if other_transposed and not Ciphertensor._diagonal_storage_ok(q, m):
+        if other_transposed and not Ciphertensor._slot_holds_column(q, m):
             return False
         width = max(m, q)
         if width > slots:
@@ -2622,12 +2667,14 @@ class Ciphertensor[ctype]:
     
     def _matmul_v3_01(self, mpc, other: Ciphertensor, debug: Static[bool]):
         """
-        M3 method from https://arxiv.org/pdf/2304.00129.pdf: A (p x m, row-wise) @ B (m x q, diagonal-encoded:
-        D_d[t] = B[(t + d) % m][t % q] for t < W = max(m, q), d < D = min(m, q)). Row i of the result is
+        M3 method from https://arxiv.org/pdf/2304.00129.pdf: A (p x m, row-wise) @ B (m x q, diagonal-encoded,
+        read as D_d[t] = B[(t + d) % m][t % q] for t < W = max(m, q), d < D = min(m, q)). Row i of the result is
             r_i[t] = sum_{d < D} rot(a_i, d)[t] * D_d[t] = sum_d A[i][(t + d) % m] * B[(t + d) % m][t % q],  t < W,
         with a_i replicated with its own period m over W + D - 1 slots (the rotation margin), or over the whole
         ciphertext when m divides the slots (rotations are then cyclic with period m). For a tall B (q < W = m) the
-        m / q tiles of r_i are summed into its q columns. Domain: _v3_01_supported.
+        m / q tiles of r_i are summed into its q columns. Domain: _v3_01_supported. That reading is B's diagonal storage
+        (cyclic_diag) where q divides m or B is not tall (_slot_holds_column); other tall Bs' wrapped slots hold column
+        (t - m) % q, which this fold misplaces (M-MHE-33; the split fold is BOSTAN's).
         """
         assert self.ndim == other.ndim == 2, "Ciphertensor: _matmul_v3_01 expects matrices"
         assert not self._transposed and not self._diagonal_contiguous, "Not implemented yet: col-wise x diagonal-wise matmul case is not added yet"
@@ -2864,10 +2911,12 @@ class Ciphertensor[ctype]:
         a_k = A[:, k], shape [m, n]) and B (m x q) row-wise (rows b_k): a Ciphertensor or a plaintext ndarray.
         Diagonal d of the result is
             R_d[c] = sum_k rot(a_k, d)[c] * b_k[c] = R[(c + d) % n][c % q],  c < W = max(n, q), d < D = min(n, q),
-        the diagonal storage of R, with a_k replicated with its own period n over W + D - 1 slots (the rotation
-        margin) and b_k with its period q over W slots. Domain: _tnt_supported (one ciphertext per replicated row,
-        faithful diagonal storage of R). The result is [D, W] diagonal-encoded (_skinny = q < n); a column (q == 1)
-        comes out as a transposed [1, n] row and a row (n == 1) as a [1, q] row.
+        the diagonal storage of R (cyclic_diag's) where q divides n or R is not tall (_slot_holds_column; another tall
+        R's storage holds column (c - n) % q at a wrapped slot, c + d >= n: M-MHE-33, a repair that is BOSTAN's), with
+        a_k replicated with its own period n over W + D - 1 slots (the rotation margin) and b_k with its period q over
+        W slots. Domain: _tnt_supported (one ciphertext per replicated row, and that storage). The result is [D, W]
+        diagonal-encoded (_skinny = q < n); a column (q == 1) comes out as a transposed [1, n] row and a row (n == 1)
+        as a [1, q] row.
         """
         assert self.ndim == 2 and self._transposed and not self._diagonal_contiguous, "Ciphertensor: _matmul_tnt expects a lazily transposed (column-wise), non-diagonal first operand"
         if isinstance(other, Ciphertensor):

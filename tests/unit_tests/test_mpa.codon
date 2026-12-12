@@ -1585,8 +1585,9 @@ def check_raised(mpc, label: str, raised: str, error: str, before: Tuple[List[in
 
 def test_mpa_setitem_raises(mpc):
     """M-MP-38: an MPA-valued setitem that raises leaves the target as it was, at every party: a row of the wrong length,
-    a layout Ciphertensor's setitem does not implement (a row-wise row into column-wise shares, a diagonal-encoded
-    value), an empty value into rows, an index out of range."""
+    a layout Ciphertensor's setitem does not implement (a row-wise row into column-wise shares), an empty value into
+    rows, an index out of range. A diagonal-encoded value, which raised at the compute parties only, is converted once
+    and written, or refused before the conversion where its converted layout is one of those (cluster 33)."""
     a = cohort_matrix(mpc, 3, 4)
     short = array([1.0, 2.0, 3.0])
     for state in range(len(MPA_STATES) - 1):
@@ -1609,14 +1610,20 @@ def test_mpa_setitem_raises(mpc):
     if mpc.pid:
         assert_eq_approx(f"CP{mpc.pid}:\tMPA: an empty slice into an empty selection writes nothing", revealed, a, error=1e-3)
 
-    # Layouts: a row-wise row into column-wise shares (neither side has a share in the clear), a diagonal-encoded value
+    # Layouts: a row-wise row into column-wise shares (neither side has a share in the clear)
     tall = cohort_matrix(mpc, 4, 2)
     t = column_wise(mpc, tall)
     v = mpa_vector_in_state(mpc, array([1.0, 2.0]), 2)
     before = setitem_snapshot(mpc, t, v)
     raised = raised_by_row(t, v)
     check_raised(mpc, "MPA: a row-wise encrypted row into column-wise shares", raised, "NotImplementedError", before, t, v, tall)
+    # A diagonal-encoded value raised at the compute parties only (M-MHE-34). Into row-wise shares it is converted out
+    # of diagonal storage once (row-wise: a 2 x 2) and written; each compute party's share is the whole 2 x 2, so the
+    # value is n_cp times it. Into a column-wise aggregate (a tall 3 x 2's) the converted value would be a row-wise
+    # block into column-wise storage, which setitems do not implement: that raises at every compute party before the
+    # conversion, leaving both sides as they were (cluster 33)
     square = cohort_matrix(mpc, 2, 2)
+    n_cp = mpc.comms.number_of_parties - 1
     for state in (2, 4):
         if mpc.pid:
             diagonal = MPA[Tuple[int, int], float](mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, square, encoding=ENC_DIAG))
@@ -1624,9 +1631,22 @@ def test_mpa_setitem_raises(mpc):
             diagonal = MPA[Tuple[int, int], float](mpc, square.zeros())
         m = cohort_matrix(mpc, 3, 2)
         t = mpa_in_state(mpc, m, state)
-        before = setitem_snapshot(mpc, t, diagonal)
+        label = f"MPA ({MPA_STATES[state]}): a diagonal-encoded value into two rows"
+        if state == 4:
+            before = setitem_snapshot(mpc, t, diagonal)
+            raised = raised_by_rows(t, diagonal)
+            check_raised(mpc, f"MPA ({MPA_STATES[state]}): a diagonal-encoded value", raised, "NotImplementedError", before, t, diagonal, m)
+            continue
         raised = raised_by_rows(t, diagonal)
-        check_raised(mpc, f"MPA ({MPA_STATES[state]}): a diagonal-encoded value", raised, "NotImplementedError", before, t, diagonal, m)
+        revealed = t.reveal()
+        assert_parties_in_step(mpc, label)
+        if mpc.pid:
+            want = m.copy()
+            for i in range(2):
+                for j in range(2):
+                    want[i, j] = square[i, j] * float(n_cp)
+            assert_eq(f"CP{mpc.pid}:\t{label}: written, the value out of diagonal storage", (raised, diagonal._encryption._diagonal_contiguous), ("", False))
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, want, error=1e-2)
 
     # An index out of range raises at every party, the trusted dealer included
     t = mpa_in_state(mpc, a, 2)
@@ -1637,6 +1657,313 @@ def test_mpa_setitem_raises(mpc):
         raised = "IndexError"
     assert_eq(f"CP{mpc.pid}:\tMPA: m[3] = a row of 3 rows raises IndexError at every party", raised, "IndexError")
     assert_parties_in_step(mpc, "MPA: m[3] = row")
+
+
+def _explicit_diagonal(mpc, share: ndarray, aggregate: bool) -> MPA[Tuple[int, int], float]:
+    # An MPA of each party's share encrypted with an explicit ENC_DIAG: its aggregate, or the encrypted shares (CP0 holds
+    # zeros in the clear, as a program gives it)
+    if mpc.pid == 0:
+        return MPA(mpc, zeros(share.shape))
+    encrypted = Ciphertensor[ckks.Ciphertext].enc(mpc, share, encoding=ENC_DIAG)
+    if aggregate:
+        return MPA(mpc, encrypted.aggregate(mpc), aggregate=True)
+    return MPA(mpc, encrypted)
+
+
+def _encrypted_with_aggregate(mpc, share: ndarray) -> MPA[Tuple[int, int], float]:
+    # An MPA of each party's share encrypted row-wise, with their aggregate and no share in the clear (CP0 holds zeros)
+    if mpc.pid == 0:
+        return MPA(mpc, zeros(share.shape))
+    m = MPA(mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, share, encoding=ENC_ROW))
+    m.aggregate()
+    return m
+
+
+def _diagonal_mpa(mpc, kind: str, share: ndarray) -> MPA[Tuple[int, int], float]:
+    # A diagonal-encoded MPA of probe c's sources that a test can build: the value is the sum of the shares
+    if kind == "aggregate":
+        return _explicit_diagonal(mpc, share, True)
+    if kind == "encrypted shares":
+        return _explicit_diagonal(mpc, share, False)
+    if kind == "shares beside a diagonal aggregate":
+        return _aggregated(mpc, share, ENC_DIAG)
+    if kind == "lazily transposed aggregate":
+        return _explicit_diagonal(mpc, share.T.copy(), True).T
+    with mpc.default_encoding(ENC_DIAG):
+        return MPA(mpc, share).via_mpc(lambda stensor: stensor)
+
+
+def _diagonal_held(m: MPA) -> bool:
+    # Whether a compute party holds diagonal storage in an MPA (its aggregate or its encrypted shares)
+    return (m.has_aggregate() and m._aggregate._diagonal_contiguous) or (m.has_encryption() and m._encryption._diagonal_contiguous)
+
+
+def _assert_out_of_diagonal(mpc, label: str, m: MPA, tall: bool):
+    # At the compute parties: no diagonal storage left, encrypted representations in the named layout (column-wise for a
+    # tall matrix, else row-wise), an aggregate the same at every compute party
+    assert_eq(f"CP{mpc.pid}:\t{label}: no diagonal storage afterwards", _diagonal_held(m), False)
+    if m.has_aggregate():
+        assert_eq(f"CP{mpc.pid}:\t{label}: the aggregate {'column' if tall else 'row'}-wise, the same at every compute party", (m._aggregate._transposed, same_at_every_party(mpc, m._aggregate._data)), (tall, True))
+    if m.has_encryption() and not m.has_plain():
+        assert_eq(f"CP{mpc.pid}:\t{label}: the encrypted shares {'column' if tall else 'row'}-wise", m._encryption._transposed, tall)
+
+
+def test_mpa_diagonal_conversion(mpc):
+    """M-MHE-34 (the hotfix half), the user's decision of 2026-12-10 ("a diagonal MPA converts once and keeps it"): an
+    operation that diagonal storage refuses raised at the compute parties only, where CP0, holding its stand-in in the
+    clear, had returned and went on alone (a caught refusal left the next dealt operation reading CP0's randomness for
+    the skipped one). Every such operation now converts the MPA once at the compute parties (an aggregate mirrored, the
+    same at every party; encrypted shares each party's own; shares in the clear beside a diagonal cache drop the cache)
+    and the MPA keeps it: slices, both setitems, sums along the rows (and the column sums of a tall matrix whose
+    columns do not divide its rows), dot, padding, a product by a plaintext outside M3 v11's shapes, two diagonal
+    factors outside M3's (the first converted, the second where the pair still has no kernel or the first came out
+    column-wise: review c33-r1-5, and D.T @ D of a wide D, c33-r1-4). For an aggregate, encrypted
+    shares, shares beside a diagonal aggregate, a lazily transposed aggregate and via_mpc's result under ENC_DIAG: the
+    values against NumPy, no diagonal storage left (named layouts, copies the same at every party), a second operation
+    switching nothing, every party in step. What works on diagonal storage keeps its route: products inside M3 and
+    element-wise operations stay diagonal. Under default_encoding(ENC_DIAG) a tall matrix whose columns do not divide
+    its rows is column-wise from every MPA source, and an MPA product with such a result keeps its route. A second dot
+    switches nothing, also of shares in the clear (review c33-r2-2), and a setitem into shares beside a diagonal
+    aggregate writes the aggregate where both sides hold one (c33-r2-1)."""
+    kinds = ["aggregate", "encrypted shares", "shares beside a diagonal aggregate", "lazily transposed aggregate", "via_mpc under ENC_DIAG"]
+    for rows, cols in ((8, 8), (6, 4), (4, 8)):
+        share = array(random_floats((rows, cols), scale=1.0))
+        raw = mpc.comms.collect(share).sum() if mpc.pid else zeros_like(share)
+        v_share = array(random_floats((2, cols), scale=1.0))
+        raw_v = mpc.comms.collect(v_share).sum() if mpc.pid else zeros_like(v_share)
+        with mpc.randomness.global_stream():  # public: the same at every party, CP0 included
+            w3 = array(random_floats((cols, 3), scale=1.0))
+        tall = rows > cols
+        for kind in kinds:
+            if (tall or rows != cols) and kind != "aggregate" and kind != "encrypted shares":
+                continue
+            label = f"MPA {kind} {rows} x {cols} diagonal-encoded"
+            d = _diagonal_mpa(mpc, kind, share)
+            if mpc.pid:
+                assert_eq(f"CP{mpc.pid}:\t{label}: diagonal storage to start with", _diagonal_held(d), True)
+            got = d[0:2].reveal()
+            assert_parties_in_step(mpc, f"{label}: D[0:2]")
+            if mpc.pid:
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: D[0:2]", got, raw[0:2], error=0.01)
+                _assert_out_of_diagonal(mpc, f"{label}: D[0:2]", d, tall)
+            switches = mpc.stats.secure_mhe_mpc_switch_count
+            row = d[1]
+            column = d[:, 1]
+            element = d[1, 1]
+            everything = d[:]
+            moved = mpc.stats.secure_mhe_mpc_switch_count - switches
+            got_row = row.reveal()
+            got_column = column.reveal()
+            got_element = element.reveal()
+            got_everything = everything.reveal()
+            assert_parties_in_step(mpc, f"{label}: the other slices")
+            if mpc.pid:
+                assert_eq(f"CP{mpc.pid}:\t{label}: later slices switch nothing", moved, 0)
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: D[1]", got_row, raw[1], error=0.01)
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: D[:, 1]", got_column, raw[:, 1:2], error=0.01)
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: D[1, 1]", got_element, raw[1, 1], error=0.01)
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: D[:]", got_everything, raw, error=0.01)
+
+            d = _diagonal_mpa(mpc, kind, share)
+            d[0:2] = MPA(mpc, v_share)
+            got = d.reveal()
+            assert_parties_in_step(mpc, f"{label}: D[0:2] = V")
+            if mpc.pid:
+                want = raw.copy()
+                for i in range(2):
+                    for j in range(cols):
+                        want[i, j] = raw_v[i, j]
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: D[0:2] = V", got, want, error=0.01)
+                assert_eq(f"CP{mpc.pid}:\t{label}: D[0:2] = V: no diagonal storage afterwards", _diagonal_held(d), False)
+
+            d = _diagonal_mpa(mpc, kind, share)
+            d[0] = 1.5
+            got = d.reveal()
+            assert_parties_in_step(mpc, f"{label}: D[0] = 1.5")
+            if mpc.pid:
+                want = raw.copy()
+                for j in range(cols):
+                    want[0, j] = 1.5
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: D[0] = 1.5", got, want, error=0.01)
+                assert_eq(f"CP{mpc.pid}:\t{label}: D[0] = 1.5: no diagonal storage afterwards", _diagonal_held(d), False)
+
+            # Column sums: diagonal storage sums its columns, except a tall one whose columns do not divide its rows; a
+            # lazily transposed one's are its storage's row sums, which it refuses
+            d = _diagonal_mpa(mpc, kind, share)
+            switches = mpc.stats.secure_mhe_mpc_switch_count
+            column_sums = d.sum(axis=0)
+            moved = mpc.stats.secure_mhe_mpc_switch_count - switches
+            got_sum0 = column_sums.reveal()
+            assert_parties_in_step(mpc, f"{label}: D.sum(axis=0)")
+            if mpc.pid:
+                in_clear = kind == "shares beside a diagonal aggregate"  # sums its shares in the clear, keeps the cache
+                converts = not in_clear and ((tall and rows % cols != 0) or kind == "lazily transposed aggregate")
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: D.sum(axis=0)", got_sum0, raw.sum(axis=0), error=0.01)
+                assert_eq(f"CP{mpc.pid}:\t{label}: D.sum(axis=0) {'converts' if converts else 'keeps the diagonal storage'}", (moved > 0, _diagonal_held(d)), (converts, not converts))
+
+            d = _diagonal_mpa(mpc, kind, share)
+            got_sum = d.sum(axis=1).reveal()
+            got_dot = d.dot(axis=1).reveal()
+            switches = mpc.stats.secure_mhe_mpc_switch_count
+            dot_again = d.dot(axis=1)
+            moved = mpc.stats.secure_mhe_mpc_switch_count - switches
+            got_dot_again = dot_again.reveal()
+            assert_parties_in_step(mpc, f"{label}: row sums")
+            if mpc.pid:
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: D.sum(axis=1)", got_sum, raw.sum(axis=1), error=0.01)
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: D.dot(axis=1)", got_dot, (raw * raw).sum(axis=1), error=0.05)
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: D.dot(axis=1) again", got_dot_again, (raw * raw).sum(axis=1), error=0.05)
+                # The square reads the encryption and the aggregate: in diagonal storage beside the shares they are built
+                # again in the named layout, not the square converted on every call (review c33-r2-2)
+                assert_eq(f"CP{mpc.pid}:\t{label}: a second D.dot(axis=1) switches nothing", moved, 0)
+                if kind == "lazily transposed aggregate":
+                    # Its row sums are its storage's column sums, which diagonal storage takes
+                    assert_eq(f"CP{mpc.pid}:\t{label}: row sums keep the diagonal storage", _diagonal_held(d), True)
+                elif not d.has_plain():
+                    _assert_out_of_diagonal(mpc, f"{label}: row sums", d, tall)
+                else:
+                    assert_eq(f"CP{mpc.pid}:\t{label}: D.dot(axis=1) keeps the shares in the clear, no diagonal storage afterwards", (d.has_plain(), _diagonal_held(d)), (True, False))
+
+            d = _diagonal_mpa(mpc, kind, share)
+            got = d.pad_with_value(1.0, 2, 1).reveal()
+            assert_parties_in_step(mpc, f"{label}: pad_with_value")
+            if mpc.pid:
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: pad_with_value(1.0, 2, 1)", got, raw.pad_with_value(1.0, 2, 1), error=0.01)
+                _assert_out_of_diagonal(mpc, f"{label}: pad_with_value", d, tall)
+
+            d = _diagonal_mpa(mpc, kind, share)
+            got = (d @ w3).reveal()
+            assert_parties_in_step(mpc, f"{label}: D @ W (cols x 3)")
+            if mpc.pid:
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: D @ W (cols x 3, outside M3 v11)", got, raw @ w3, error=0.05)
+                if not d.has_plain():
+                    _assert_out_of_diagonal(mpc, f"{label}: D @ W (cols x 3)", d, tall)
+
+        if rows == cols:
+            # Two diagonal-encoded factors outside M3's shapes (8 x 8 by 8 x 12): the first converted and kept, the
+            # second left diagonal (M3 v01 takes the pair then)
+            e_share = array(random_floats((cols, 12), scale=1.0))
+            raw_e = mpc.comms.collect(e_share).sum() if mpc.pid else zeros_like(e_share)
+            label = f"MPA aggregate {rows} x {cols} diagonal-encoded @ aggregate {cols} x 12 diagonal-encoded"
+            d = _diagonal_mpa(mpc, "aggregate", share)
+            e = _diagonal_mpa(mpc, "aggregate", e_share)
+            got = (d @ e).reveal()
+            assert_parties_in_step(mpc, label)
+            if mpc.pid:
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}", got, raw @ raw_e, error=0.05)
+                _assert_out_of_diagonal(mpc, f"{label}: the first factor", d, False)
+                assert_eq(f"CP{mpc.pid}:\t{label}: the second factor still diagonal", _diagonal_held(e), True)
+            # What works on diagonal storage keeps its route: a product inside M3 v11 and an element-wise sum stay
+            # diagonal, converting nothing
+            d = _diagonal_mpa(mpc, "aggregate", share)
+            with mpc.randomness.global_stream():
+                square = array(random_floats((cols, cols), scale=1.0))
+            switches = mpc.stats.secure_mhe_mpc_switch_count
+            product = d @ square
+            total = d + d
+            moved = mpc.stats.secure_mhe_mpc_switch_count - switches
+            got_product = product.reveal()
+            got_total = total.reveal()
+            assert_parties_in_step(mpc, f"MPA aggregate {rows} x {cols} diagonal-encoded: what works stays")
+            if mpc.pid:
+                assert_eq(f"CP{mpc.pid}:\tMPA aggregate {rows} x {cols} diagonal-encoded @ W (M3 v11), D + D: no switch, diagonal", (moved, _diagonal_held(d), _diagonal_held(product), _diagonal_held(total)), (0, True, True, True))
+                assert_eq_approx(f"CP{mpc.pid}:\tMPA aggregate {rows} x {cols} diagonal-encoded @ W (M3 v11)", got_product, raw @ square, error=0.05)
+                assert_eq_approx(f"CP{mpc.pid}:\tMPA aggregate {rows} x {cols} diagonal-encoded + itself", got_total, raw * 2.0, error=0.01)
+
+        if rows > cols:
+            # A tall diagonal first factor by a diagonal second outside M3's shapes (6 x 4 by 4 x 4): the first comes out
+            # column-wise, and a column-wise factor by a diagonal one has no kernel either, so the second is converted
+            # too and kept: a second product switches nothing (review c33-r1-5: it was switched again every product)
+            e_share = array(random_floats((cols, cols), scale=1.0))
+            raw_e = mpc.comms.collect(e_share).sum() if mpc.pid else zeros_like(e_share)
+            label = f"MPA aggregate {rows} x {cols} diagonal-encoded @ aggregate {cols} x {cols} diagonal-encoded"
+            d = _diagonal_mpa(mpc, "aggregate", share)
+            e = _diagonal_mpa(mpc, "aggregate", e_share)
+            got = (d @ e).reveal()
+            switches = mpc.stats.secure_mhe_mpc_switch_count
+            again = d @ e
+            moved = mpc.stats.secure_mhe_mpc_switch_count - switches
+            got_again = again.reveal()
+            assert_parties_in_step(mpc, label)
+            if mpc.pid:
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}", got, raw @ raw_e, error=0.05)
+                assert_eq_approx(f"CP{mpc.pid}:\t{label} again", got_again, raw @ raw_e, error=0.05)
+                _assert_out_of_diagonal(mpc, f"{label}: the first factor", d, True)
+                _assert_out_of_diagonal(mpc, f"{label}: the second factor", e, False)
+                assert_eq(f"CP{mpc.pid}:\t{label}: a second product switching nothing", moved, 0)
+
+        if rows < cols:
+            # D.T @ D of a wide diagonal D outside M3's shapes (4 x 6): the transposed copy is converted (column-wise),
+            # and D, the second factor, then too, and keeps it (review c33-r1-4: D was switched again every product)
+            t_share = array(random_floats((4, 6), scale=1.0))
+            raw_t = mpc.comms.collect(t_share).sum() if mpc.pid else zeros_like(t_share)
+            label = "MPA aggregate 4 x 6 diagonal-encoded: D.T @ D"
+            d = _diagonal_mpa(mpc, "aggregate", t_share)
+            got = (d.T @ d).reveal()
+            assert_parties_in_step(mpc, label)
+            if mpc.pid:
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}", got, raw_t.T @ raw_t, error=0.05)
+                _assert_out_of_diagonal(mpc, f"{label}: D", d, False)
+
+    # Under default_encoding(ENC_DIAG): a tall 6 x 4 is column-wise from every MPA source (the diagonal kernels do not
+    # take it), and the product of two encrypted factors with such a result keeps its route (TN) and its value
+    share = array(random_floats((6, 4), scale=1.0))
+    raw = mpc.comms.collect(share).sum() if mpc.pid else zeros_like(share)
+    with mpc.default_encoding(ENC_DIAG):
+        aggregated = _aggregated(mpc, share, ENC_DIAG)
+        encrypted = MPA(mpc, share)
+        encrypted.encrypt()
+        back = MPA(mpc, share).via_mpc(lambda stensor: stensor)
+    if mpc.pid:
+        layouts = [(m._transposed, m._diagonal_contiguous) for m in (aggregated._aggregate, encrypted._encryption, back._aggregate)]
+        assert_eq(f"CP{mpc.pid}:\tMPA 6 x 4 under ENC_DIAG: aggregate(), encrypt(), via_mpc column-wise", layouts, [(True, False), (True, False), (True, False)])
+    a_share = array(random_floats((6, 4), scale=1.0))
+    b_share = array(random_floats((4, 4), scale=1.0))
+    raw_a = mpc.comms.collect(a_share).sum() if mpc.pid else zeros_like(a_share)
+    raw_b = mpc.comms.collect(b_share).sum() if mpc.pid else zeros_like(b_share)
+    a = _aggregate_only(mpc, a_share, ENC_COL)
+    b = _aggregate_only(mpc, b_share, ENC_ROW)
+    got = (a @ b).reveal()
+    assert_parties_in_step(mpc, "MPA aggregate 6 x 4 column-wise @ aggregate 4 x 4 row-wise")
+    if mpc.pid:
+        assert_eq_approx(f"CP{mpc.pid}:\tMPA aggregate 6 x 4 column-wise @ aggregate 4 x 4 row-wise (a 6 x 4 result)", got, raw_a @ raw_b, error=0.05)
+
+    # D.dot(axis=1) of shares in the clear alone under default_encoding(ENC_DIAG): the encryption and aggregate the square
+    # reads are built row-wise at once, not diagonal-wise with the square converted on every call (review c33-r2-2)
+    share = array(random_floats((8, 8), scale=1.0))
+    raw = mpc.comms.collect(share).sum() if mpc.pid else zeros_like(share)
+    d = MPA(mpc, share)
+    with mpc.default_encoding(ENC_DIAG):
+        switches = mpc.stats.secure_mhe_mpc_switch_count
+        first_dot = d.dot(axis=1)
+        second_dot = d.dot(axis=1)
+        moved = mpc.stats.secure_mhe_mpc_switch_count - switches
+    got_dot = first_dot.reveal()
+    got_dot_again = second_dot.reveal()
+    assert_parties_in_step(mpc, "MPA 8 x 8 shares in the clear under ENC_DIAG: D.dot(axis=1)")
+    if mpc.pid:
+        label = "MPA 8 x 8 shares in the clear under ENC_DIAG: D.dot(axis=1)"
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}", got_dot, (raw * raw).sum(axis=1), error=0.05)
+        assert_eq_approx(f"CP{mpc.pid}:\t{label} again", got_dot_again, (raw * raw).sum(axis=1), error=0.05)
+        assert_eq(f"CP{mpc.pid}:\t{label}: no switch, the shares kept, the aggregate row-wise", (moved, d.has_plain(), _diagonal_held(d), d._aggregate._transposed), (0, True, False, False))
+
+    # T[0:2] = V, T holding shares in the clear beside a diagonal aggregate and V encrypted shares and their aggregate:
+    # W is the aggregate both hold, as the rule reads (review c33-r2-1: the cache dropped first, W was encrypted shares)
+    v_share = array(random_floats((2, 8), scale=1.0))
+    raw_v = mpc.comms.collect(v_share).sum() if mpc.pid else zeros_like(v_share)
+    t = _aggregated(mpc, share, ENC_DIAG)
+    v = _encrypted_with_aggregate(mpc, v_share)
+    t[0:2] = v
+    got = t.reveal()
+    assert_parties_in_step(mpc, "MPA 8 x 8 shares beside a diagonal aggregate: T[0:2] = V (encrypted shares and aggregate)")
+    if mpc.pid:
+        label = "MPA 8 x 8 shares beside a diagonal aggregate: T[0:2] = V (encrypted shares and aggregate)"
+        want = raw.copy()
+        for i in range(2):
+            for j in range(8):
+                want[i, j] = raw_v[i, j]
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}", got, want, error=0.01)
+        assert_eq(f"CP{mpc.pid}:\t{label}: T holds the aggregate alone, row-wise", (t.has_plain(), t.has_encryption(), t.has_aggregate(), _diagonal_held(t)), (False, False, True, False))
 
 
 def test_mpa[TP](mpc: MPCEnv[TP], modulus: TP):
@@ -1678,6 +2005,7 @@ def test_mpa[TP](mpc: MPCEnv[TP], modulus: TP):
     test_mpa_via_mpc_layouts(mpc)
     test_mpa_public_product_layouts(mpc)
     test_mpa_encrypted_products_layouts(mpc)
+    test_mpa_diagonal_conversion(mpc)
     test_mpa_reveal_sums_only(mpc)
     test_mpa_mixed_to_sharetensor(mpc)
     test_mpa_pad_with_value(mpc)

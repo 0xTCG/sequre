@@ -58,7 +58,7 @@ For a matrix $A \in \mathbb{R}^{m \times n}$, ciphertext $k$ ($k < \min(m, n)$) 
 
 $$d_k[t] = A[(t + k) \bmod m,\; t \bmod n], \quad t = 0, \ldots, \max(m, n) - 1,$$
 
-so the storage has shape $[\min(m, n), \max(m, n)]$, with `_skinny` set when $n < m$. A wide matrix ($m \le n$) is stored whole; a tall one only when $n$ divides $m$ (otherwise some elements are stored twice and others not at all), and `enc_diag_wise` refuses other tall matrices.
+so the storage has shape $[\min(m, n), \max(m, n)]$, with `_skinny` set when $n < m$. A tall matrix whose column count does not divide its row count holds $A[r][(r - k) \bmod n]$, with $r = (t + k) \bmod m$, at slot $t$ (the formula above otherwise), so every matrix is stored whole.
 
 This layout enables vector-matrix multiplication via rotate-and-sum (for a row vector $v$ of length $m \le n$, replicated with period $m$):
 

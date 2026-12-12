@@ -714,6 +714,254 @@ def _encryption_flags(mpc, x: MPU) -> List[int]:
     return [int(x._mpp._encryption_unified._transposed), int(x._mpp._encryption_unified._diagonal_contiguous)]
 
 
+def _diagonal_additive(mpc, value, kind: int) -> MPU:
+    # An additive MPU of value (CP1's share the value, the others' zeros) held diagonal-encoded: 0 the aggregate of the
+    # shares encrypted with ENC_DIAG, 1 those encrypted shares, 2 the shares in the clear beside a diagonal aggregate
+    # (aggregate() under default_encoding(ENC_DIAG)). CP0 holds its stand-in in the clear
+    share = value if mpc.pid <= 1 else value.zeros()
+    if mpc.pid == 0 or kind == 2:
+        m = MPU(mpc, share, "additive")
+        if kind == 2:
+            with mpc.default_encoding(ENC_DIAG):
+                m._mpa.aggregate()
+        return m
+    encrypted = Ciphertensor[Ciphertext].enc(mpc, share, encoding=ENC_DIAG)
+    if kind == 0:
+        return MPU(_mpp=MPP[Tuple[int, int], float](mpc), _mpa=MPA[Tuple[int, int], float](mpc, encrypted.aggregate(mpc), aggregate=True))
+    return MPU(_mpp=MPP[Tuple[int, int], float](mpc), _mpa=MPA[Tuple[int, int], float](mpc, encrypted))
+
+
+def _mpa_diagonal(m: MPU) -> bool:
+    # Whether a compute party holds diagonal storage in an MPU's MPA
+    mpa = m._mpa
+    return (mpa.has_aggregate() and mpa._aggregate._diagonal_contiguous) or (mpa.has_encryption() and mpa._encryption._diagonal_contiguous)
+
+
+def test_mpu_diagonal_mpa(mpc):
+    """M-MHE-34 (the hotfix half; the user's decision of 2026-12-10): the MPU operations that slice or align a diagonal
+    MPA's aggregate (Dm @ U, U.T @ Dm, Dm @ U.T, Dm + U, Dm - U, Dm[a:b], Dm.sum(1)) refused it at the compute parties
+    only, CP0 having returned (Dm @ U.T with U in the clear where M3 v11 did not take a party's shapes). Each now
+    converts the MPA once at its entry among the compute parties (MPA's conversion; Dm @ U.T with U in the clear also
+    where it ran on the diagonal aggregate, the user's answer of 2026-12-11) and the routes after it are those of a
+    row-wise aggregate; the MPA keeps the conversion. Shares in the clear beside a diagonal aggregate keep it in the
+    sums (Dm + U, Dm - U), which read the shares. An aggregate for equal and
+    unequal ratios and a party without rows, encrypted shares and shares beside a diagonal aggregate at equal ratios, U
+    in the clear and encrypted: values against plaintext, no diagonal storage left where the MPA held it encrypted
+    only, every party in step."""
+    n_cp = mpc.comms.number_of_parties - 1
+    for ratios in ([4 for _ in range(n_cp)], unequal_ratios(n_cp), ratios_with_empty(n_cp)):
+        k = ratios.sum()
+        a = cohort_matrix(mpc, k, k) * 0.25
+        u = cohort_matrix(mpc, k, 4) * 0.25
+        w = cohort_matrix(mpc, k, k) * 0.25
+        equal = all(r == ratios[0] for r in ratios)
+        for kind in (0, 1, 2):
+            if kind and not equal:
+                continue
+            source = ["an aggregate", "encrypted shares", "shares beside a diagonal aggregate"][kind]
+            for encrypted in (False, True):
+                if kind and encrypted:
+                    continue
+                label = f"MPU of {source} {k} x {k} diagonal-encoded, ratios {ratios}, U {'encrypted' if encrypted else 'in the clear'}"
+                cases = ["Dm @ U", "U.T @ Dm", "Dm @ U.T", "Dm + U", "Dm - U", "Dm[0:2]", "Dm.sum(1)"]
+                for case in cases:
+                    m = _diagonal_additive(mpc, a, kind)
+                    if case == "Dm @ U" or case == "U.T @ Dm":
+                        x = _partition_in(mpc, u, ratios, False) if encrypted else MPU(_mpp=MPP(mpc, u[own_rows(mpc, ratios)[0]:own_rows(mpc, ratios)[1]] if mpc.pid else u, ratios), _mpa=MPA[Tuple[int, int], float](mpc))
+                    else:
+                        x = _partition_in(mpc, w, ratios, False) if encrypted else MPU(_mpp=MPP(mpc, w[own_rows(mpc, ratios)[0]:own_rows(mpc, ratios)[1]] if mpc.pid else w, ratios), _mpa=MPA[Tuple[int, int], float](mpc))
+                    if case == "Dm @ U":
+                        got = (m @ x).reveal()
+                        want = a @ u
+                    elif case == "U.T @ Dm":
+                        got = (x.T @ m).reveal()
+                        want = u.T @ a
+                    elif case == "Dm @ U.T":
+                        got = (m @ x.T).reveal()
+                        want = a @ w.T
+                    elif case == "Dm + U":
+                        got = (m + x).reveal()
+                        want = a + w
+                    elif case == "Dm - U":
+                        got = (m - x).reveal()
+                        want = a - w
+                    elif case == "Dm[0:2]":
+                        got = m[0:2].reveal()
+                        want = a[0:2]
+                    else:
+                        got = with_columns(m.sum(1).reveal().reshape((k, 1)), 0, 0.0)
+                        want = with_columns(a.sum(axis=1).reshape((k, 1)), 0, 0.0)
+                    assert_parties_in_step(mpc, f"{label}: {case}")
+                    if mpc.pid:
+                        assert_eq_approx(f"CP{mpc.pid}:\t{label}: {case}", got, want, error=0.05)
+                        if kind < 2:
+                            assert_eq(f"CP{mpc.pid}:\t{label}: {case}: the MPA out of diagonal storage afterwards", _mpa_diagonal(m), False)
+
+
+def _clear_partitions(mpc, matrix, ratios: List[int]) -> MPU:
+    # Each compute party's rows of matrix as a partitioned MPU in the clear
+    start, stop = own_rows(mpc, ratios)
+    return MPU(_mpp=MPP(mpc, matrix[start:stop] if mpc.pid else matrix, ratios), _mpa=MPA[Tuple[int, int], float](mpc))
+
+
+def _even_ratios(total: int, n_cp: int) -> List[int]:
+    # total rows over n_cp compute parties as evenly as they go (the first ones take the remainder)
+    return [total // n_cp + int(q < total % n_cp) for q in range(n_cp)]
+
+
+def _partitions(mpc, matrix, ratios: List[int], encrypted: bool) -> MPU:
+    return _partition_in(mpc, matrix, ratios, False) if encrypted else _clear_partitions(mpc, matrix, ratios)
+
+
+def test_mpu_diagonal_mpa_shapes(mpc):
+    """Review c33-r1-2 to c33-r1-4 (cluster 33). U @ Dm (MPU._matmul_mpp_nt_mpa) with Dm a diagonal aggregate whose
+    stored matrix is tall with a column count that does not divide its row count (6 x 4, and the transpose of one,
+    4 x 6) raised at the compute parties only, CP0 having returned: no kernel takes it as a second factor, whatever U.
+    It is now converted once among the compute parties and kept; inside the kernels' shapes (8 x 4) the route and the
+    diagonal storage stay. U - Dm and U + Dm convert Dm itself, once (U - Dm converted a negated copy, every call).
+    Dm + U, Dm - U, U + Dm and U - Dm where the MPA holds shares in the clear beside a diagonal aggregate read the shares
+    and keep the cache, as at the parent (the user, 2026-12-11). Note 16's operations on a non-square Dm (6 x 4). U.T @ Dm
+    of shares in the clear under default_encoding(ENC_DIAG) aggregates them once (review c33-r2-3). U in the clear and
+    encrypted, an aggregate and encrypted shares: values against plaintext, every party in step."""
+    n_cp = mpc.comms.number_of_parties - 1
+    ratios = [4 for _ in range(n_cp)]
+    for rows, cols, transposed, converts in ((6, 4, False, True), (4, 6, True, True), (8, 4, False, False)):
+        a = cohort_matrix(mpc, rows, cols) * 0.25
+        u = cohort_matrix(mpc, ratios.sum(), rows) * 0.25
+        for kind in (0, 1):
+            if transposed and kind:
+                continue
+            for encrypted in (False, True):
+                source = "the transpose of a diagonal aggregate" if transposed else ["a diagonal aggregate", "diagonal encrypted shares"][kind]
+                label = f"MPU U @ Dm, Dm {rows} x {cols} {source}, U {'encrypted' if encrypted else 'in the clear'}"
+                m = _diagonal_additive(mpc, a.T.copy(), 0).T if transposed else _diagonal_additive(mpc, a, kind)
+                x = _partitions(mpc, u, ratios, encrypted)
+                got = (x @ m).reveal()
+                switches = mpc.stats.secure_mhe_mpc_switch_count
+                again = x @ m
+                moved = mpc.stats.secure_mhe_mpc_switch_count - switches
+                got_again = again.reveal()
+                assert_parties_in_step(mpc, label)
+                if mpc.pid:
+                    assert_eq_approx(f"CP{mpc.pid}:\t{label}", got, u @ a, error=0.05)
+                    assert_eq_approx(f"CP{mpc.pid}:\t{label}, again", got_again, u @ a, error=0.05)
+                    assert_eq(f"CP{mpc.pid}:\t{label}: {'converted and kept' if converts else 'the diagonal storage kept'}", _mpa_diagonal(m), not converts)
+                    if converts:
+                        assert_eq(f"CP{mpc.pid}:\t{label}: a second product switching nothing", moved, 0)
+
+    # U - Dm and U + Dm convert Dm itself, once
+    a = cohort_matrix(mpc, 6, 4) * 0.25
+    w = cohort_matrix(mpc, 6, 4) * 0.25
+    six = _even_ratios(6, n_cp)
+    for kind in (0, 1):
+        for case in ("U - Dm", "U + Dm"):
+            for encrypted in (False, True):
+                label = f"MPU {case}, Dm 6 x 4 {['a diagonal aggregate', 'diagonal encrypted shares'][kind]}, U {'encrypted' if encrypted else 'in the clear'}"
+                m = _diagonal_additive(mpc, a, kind)
+                x = _partitions(mpc, w, six, encrypted)
+                first = x - m if case == "U - Dm" else x + m
+                switches = mpc.stats.secure_mhe_mpc_switch_count
+                second = x - m if case == "U - Dm" else x + m
+                moved = mpc.stats.secure_mhe_mpc_switch_count - switches
+                got = first.reveal()
+                got_again = second.reveal()
+                want = w - a if case == "U - Dm" else w + a
+                assert_parties_in_step(mpc, label)
+                if mpc.pid:
+                    assert_eq_approx(f"CP{mpc.pid}:\t{label}", got, want, error=0.05)
+                    assert_eq_approx(f"CP{mpc.pid}:\t{label}, again", got_again, want, error=0.05)
+                    assert_eq(f"CP{mpc.pid}:\t{label}: Dm converted and kept, a second call switching nothing", (_mpa_diagonal(m), moved), (False, 0))
+
+    # Shares in the clear beside a diagonal aggregate (default_encoding(ENC_DIAG)): the sums read the shares, and the
+    # aggregate stays
+    a8 = cohort_matrix(mpc, 8, 4) * 0.25
+    w8 = cohort_matrix(mpc, 8, 4) * 0.25
+    eight = _even_ratios(8, n_cp)
+    for case in ("Dm + U", "Dm - U", "U + Dm", "U - Dm"):
+        for encrypted in (False, True):
+            label = f"MPU {case}, Dm 8 x 4 shares in the clear beside a diagonal aggregate, U {'encrypted' if encrypted else 'in the clear'}"
+            m = _diagonal_additive(mpc, a8, 2)
+            x = _partitions(mpc, w8, eight, encrypted)
+            if case == "Dm + U":
+                result = m + x
+                want = a8 + w8
+            elif case == "Dm - U":
+                result = m - x
+                want = a8 - w8
+            elif case == "U + Dm":
+                result = x + m
+                want = w8 + a8
+            else:
+                result = x - m
+                want = w8 - a8
+            got = result.reveal()
+            assert_parties_in_step(mpc, label)
+            if mpc.pid:
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}", got, want, error=0.05)
+                assert_eq(f"CP{mpc.pid}:\t{label}: the diagonal aggregate kept", m._mpa.has_aggregate() and m._mpa._aggregate._diagonal_contiguous, True)
+
+    # Note 16's operations on a non-square Dm (6 x 4, the new storage): converted at their entry and kept
+    for kind in (0, 1):
+        for encrypted in (False, True):
+            label = f"MPU of {['a diagonal aggregate', 'diagonal encrypted shares'][kind]} 6 x 4, U {'encrypted' if encrypted else 'in the clear'}"
+            for case in ("Dm @ U", "U.T @ Dm", "Dm @ U.T", "Dm + U", "Dm - U", "Dm[0:2]", "Dm.sum(1)"):
+                m = _diagonal_additive(mpc, a, kind)
+                if case == "Dm @ U":
+                    u = cohort_matrix(mpc, 4, 3) * 0.25
+                    got = (m @ _partitions(mpc, u, _even_ratios(4, n_cp), encrypted)).reveal()
+                    want = a @ u
+                elif case == "U.T @ Dm":
+                    u = cohort_matrix(mpc, 6, 3) * 0.25
+                    got = (_partitions(mpc, u, six, encrypted).T @ m).reveal()
+                    want = u.T @ a
+                elif case == "Dm @ U.T":
+                    u = cohort_matrix(mpc, ratios.sum(), 4) * 0.25
+                    got = (m @ _partitions(mpc, u, ratios, encrypted).T).reveal()
+                    want = a @ u.T
+                elif case == "Dm + U":
+                    got = (m + _partitions(mpc, w, six, encrypted)).reveal()
+                    want = a + w
+                elif case == "Dm - U":
+                    got = (m - _partitions(mpc, w, six, encrypted)).reveal()
+                    want = a - w
+                elif case == "Dm[0:2]":
+                    got = m[0:2].reveal()
+                    want = a[0:2]
+                else:
+                    got = with_columns(m.sum(1).reveal().reshape((6, 1)), 0, 0.0)
+                    want = with_columns(a.sum(axis=1).reshape((6, 1)), 0, 0.0)
+                assert_parties_in_step(mpc, f"{label}: {case}")
+                if mpc.pid:
+                    assert_eq_approx(f"CP{mpc.pid}:\t{label}: {case}", got, want, error=0.05)
+                    assert_eq(f"CP{mpc.pid}:\t{label}: {case}: the MPA out of diagonal storage afterwards", _mpa_diagonal(m), False)
+
+    # U.T @ Dm under default_encoding(ENC_DIAG), Dm shares in the clear alone: its aggregate is built row-wise at once,
+    # not diagonal-wise and then again (review c33-r2-3: one more round), so the product sends what it sends without
+    # the ambient encoding
+    k = ratios.sum()
+    a = cohort_matrix(mpc, k, k) * 0.25
+    u = cohort_matrix(mpc, k, 4) * 0.25
+    sends = List[int]()
+    for ambient in (False, True):
+        m = MPU(mpc, a if mpc.pid <= 1 else a.zeros(), "additive")
+        x = _partitions(mpc, u, ratios, True)
+        before = mpc.stats.send_requests
+        if ambient:
+            with mpc.default_encoding(ENC_DIAG):
+                product = x.T @ m
+        else:
+            product = x.T @ m
+        sends.append(mpc.stats.send_requests - before)
+        got = product.reveal()
+        label = f"MPU U.T @ Dm, Dm {k} x {k} shares in the clear{' under ENC_DIAG' if ambient else ''}, U encrypted"
+        assert_parties_in_step(mpc, label)
+        if mpc.pid:
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}", got, u.T @ a, error=0.05)
+            assert_eq(f"CP{mpc.pid}:\t{label}: the shares kept, the aggregate out of diagonal storage", (m._mpa.has_plain(), m._mpa.has_aggregate(), _mpa_diagonal(m)), (True, True, False))
+    if mpc.pid:
+        assert_eq(f"CP{mpc.pid}:\tMPU U.T @ Dm, Dm {k} x {k} shares in the clear: as many messages under ENC_DIAG as without", sends[1], sends[0])
+
+
 def test_mpu_row_t_routes(mpc):
     """M-MHE-30 (the user's decision, 2026-12-05): an aggregate's product by MPP.T (MPU._matmul_mpa_mpp_t, PCA's
     p @ data.T) and A.T @ B per party (MPU._matmul_mpp_t_mpp, with both factors' partitions column-wise) took V1 by the
@@ -1841,6 +2089,8 @@ def test_mpu[TP](mpc: MPCEnv[TP], modulus: TP):
     test_mpu_clear_products_refresh_once(mpc)
     test_mpu_transposed_views(mpc)
     test_mpu_row_t_routes(mpc)
+    test_mpu_diagonal_mpa(mpc)
+    test_mpu_diagonal_mpa_shapes(mpc)
     test_mpu_closed_form_linreg(mpc)
 
     print(f'CP{mpc.pid}:\tSequre MHE MPU tests on {alg_struct} passed.\n')
