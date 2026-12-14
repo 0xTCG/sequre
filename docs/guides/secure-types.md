@@ -66,7 +66,7 @@ mask = a > 0.5       # comparison with a public number
 row = a[i]           # indexing and slicing
 ```
 
-Four things are worth knowing:
+Four key behaviours to keep in mind:
 
 - **Comparisons and division take a public number.** `a > 0.5` and `a / 2.0` work; comparing or dividing two `MPU`s
   does not, and there is no `==`. To compare two tensors, compare their difference with zero: `(a - b) > 0`.
@@ -96,9 +96,7 @@ P = MPP(mpc, my_rows)
 A = MPA(mpc, my_share)
 ```
 
-Reach for them when you need what only they have, for example `MPP.join()` to gather all partitions into one
-encryption, or `MPA.aggregate()` to sum the shares under encryption. See the [MPP](../api/mpp.md) and
-[MPA](../api/mpa.md) references.
+Use `MPP` or `MPA` directly when you need type-specific methods that `MPU` does not expose—for example, `MPP.join()` to gather all partitions into one encryption, or `MPA.aggregate()` to sum shares under encryption. See the [MPP](../api/mpp.md) and [MPA](../api/mpa.md) references.
 
 ## `Ciphertensor`
 
@@ -139,4 +137,4 @@ u = cov.via_mpc(lambda shares: eigen_decomp(mpc, shares)[0])
 `via_mpc` exists on `MPU`, `MPP` and `MPA`, and on `Ciphertensor`, which also takes `mpc` and the shape type of the
 result: `ct.via_mpc(mpc, fn, S=Tuple[int, int])` for a matrix. It converts the value to a `Sharetensor`, calls your
 function and converts the result back.
-[MPC and MHE switching](switching.md) covers it, along with the switches Sequre makes on its own.
+[MPC and MHE switching](switching.md) covers explicit switching along with the automatic switches Sequre inserts.

@@ -3,7 +3,7 @@
 A secure computation is only as private as the way data enters it and the way results leave it. This page lists
 the ways in and the ways out, and what each one discloses.
 
-## Ways in
+## Loading inputs
 
 | What you have | Call | Who must hold the data |
 |---|---|---|
@@ -30,14 +30,14 @@ data only.
 values, such as initial weights or a random projection, draw inside `mpc.randomness.global_stream()`, which gives
 every party the same stream.
 
-## What stays where
+## Data locality
 
 - **A partition-mode `MPU`** keeps each party's rows in the clear on that party's machine. Rows leave it only as
   ciphertexts under the collective key, or as shares.
 - **A `Sharetensor`** gives every compute party one share of every value. No machine holds a value in the clear.
 - **The dealer** holds no data in either case.
 
-## Ways out
+## Revealing outputs
 
 Nothing leaves a secure type until the program reveals it.
 

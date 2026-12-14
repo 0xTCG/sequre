@@ -111,8 +111,7 @@ with mpc.randomness.global_stream():
     secure_model = Sequential(secure_layers).compile(mpc, loss="mse", optimizer="bgd")
 ```
 
-Then compare as in [tutorial 2](../tutorials/one-algorithm-many-types.md), and reach for
-[`@debug`](debugging.md) when the two disagree.
+Then compare as in [tutorial 2](../tutorials/one-algorithm-many-types.md), and use [`@debug`](debugging.md) if the two results differ.
 
 ## Full pipelines
 

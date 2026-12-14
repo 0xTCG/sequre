@@ -44,7 +44,7 @@ each operator call whose result is a `Sharetensor` or a `Ciphertensor` and repla
 
 Each `secure_*` method picks the MPC or the MHE implementation from the types of its operands.
 
-The pass leaves the rest alone:
+Operations outside that set are unchanged:
 
 - **Plaintext operations** stay as written.
 - **`MPU`, `MPP` and `MPA`** implement the operators themselves, as ordinary methods in the library. Only

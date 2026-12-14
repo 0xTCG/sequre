@@ -2,122 +2,116 @@
 
 _Defined in `stdlib/sequre/debugger.codon` and the compiler's debugger pass_
 
-The `@debug` attribute checks a secure function against its plaintext self, statement by statement. The guide
-[Debugging](../guides/debugging.md) introduces it; this page is the reference for its report, its limits and its
-switches.
+`@debug` checks a secure function statement by statement against a plaintext copy. See the [Debugging guide](../guides/debugging.md) for a walkthrough; this page is the reference for the report, checks, limitations, and switches.
 
-!!! danger
-    The checks reveal the function's secure values to all compute parties. Use `@debug` on test data only.
+!!! danger "Do not use `@debug` on real data"
+    `@debug` reveals every checked secure value to all compute parties. Use it on test data only.
 
 ## The report
 
-Each line is one statement: its file and line, its function, and what it leaves:
+Each report line shows the file, line number, function name, target label, and verdict.
 
-| Label | Statement |
+### Statement labels
+
+| Label | Source statement |
 |---|---|
-| `x` | `x = ...` (also `x += ...` on a type that has no update in place: it is the assignment `x = x + ...`) |
+| `x` | `x = ...` (or `x += ...` on a type without in-place updates) |
 | `p, q` | `p, q = f(...)` |
-| `x[...] =`, `x +=` | an update in place |
-| `x (after f())` | `f(mpc, x)`, a call made for what it does to `x` |
-| `xs.append()` | `xs.append(f(...))`: the value that is appended |
+| `x[...] =`, `x +=` | In-place update |
+| `x (after f())` | `f(mpc, x)` called for its side effect on `x` |
+| `xs.append()` | `xs.append(f(...))` (checks the appended value) |
 | `return` | `return <expression>` |
-| `x (argument)`, `x (loop variable)`, `G (global)`, `model.w`, `rand() (a value made in this statement)` | values that enter the function |
+| `x (argument)`, `x (loop variable)`, `G (global)`, `model.w`, `rand() (...)` | Secure values entering the function |
+
+### Verdicts
 
 | Verdict | Meaning |
 |---|---|
-| `ok` | The revealed secure value agrees with the plaintext one, within the tolerance. |
-| `MISMATCH` | It does not. The line gives the largest error, how many values are off, and the worst one (for a tuple, in which item). |
-| `unchecked (reason)` | The statement has no plaintext version, or its plaintext version raised an exception. Nothing was compared. The statements after it are checked from the secure value. |
-| `input` | A secure value that enters the function: an argument, an encryption, the result of a protocol call on raw shares, a secret random draw (`x.rand(...)`), a global or a field of an object, the variable of a loop over an iterator. There is nothing to compare it with. |
+| `ok` | Revealed secure value matches the plaintext copy within tolerance |
+| `MISMATCH` | Difference exceeds tolerance; prints max error, mismatch count, and worst element |
+| `unchecked (reason)` | No plaintext version exists or it raised an exception; later steps reset from the secure value |
+| `input` | Value enters from outside (argument, encryption, raw protocol, `rand`, global, object field, iterator); nothing to compare |
 
-A statement prints its first passing check and its first few mismatches; a loop does not fill the screen. The summary counts every visit. `SEQURE_DEBUG_VERBOSE=1` prints every check.
-
-In a local run one compute party (CP1) prints the report; in a distributed run every compute party does. The trusted dealer (CP0) holds no values and runs no check.
+A statement prints only its first `ok` and first few `MISMATCH` lines so loops stay readable, while the summary counts every visit (`SEQURE_DEBUG_VERBOSE=1` prints all checks). In local runs CP1 prints the report; in distributed runs every compute party prints it. CP0 holds no data and runs no checks.
 
 ## What is checked
 
-- **Assignments** to variables that hold a secure value (`Sharetensor`, `Ciphertensor`, `MPP`, `MPA`, `MPU`, and tuples and lists of them), anywhere in the function: in loops, in branches, in `try` blocks.
-- **Updates in place**: `x[i] = v`, `x += v`, `xs[i][j] = v`.
-- **Calls made for their effect**: after `normalize(mpc, x)`, each secure variable the call was given is compared (`x (after normalize())`).
-- **Returned expressions**: `return a @ b`.
+- **Assignments** to variables holding secure values (`Sharetensor`, `Ciphertensor`, `MPP`, `MPA`, `MPU`, and tuples or lists of them) across loops, branches, and `try` blocks.
+- **In-place updates:** `x[i] = v`, `x += v`, `xs[i][j] = v`.
+- **Side-effect calls:** `normalize(mpc, x)` compares `x` afterward (`x (after normalize())`).
+- **Return expressions:** `return a @ b`.
 
-A call into another function is one step: `q, r = qr_fact_square(mpc, a)` is compared as a whole, against the same function run on the plaintext copies. To look inside the callee, put `@debug` on it too. The plaintext run of a callee is never instrumented, so nothing is reported twice.
+Calls into other functions are checked as a single step unless you add `@debug` to the callee too (a callee's plaintext pass is never instrumented, preventing duplicate output). Pure aliasing/packing statements (`y = x`, `row = xs[i]`, `pair = (a, b)`, `xs.append(a)`) and `del x` compute nothing and are skipped.
 
-Statements that only name or pack values (`y = x`, `row = xs[i]`, `pair = (a, b)`, `xs.append(a)`) compute nothing and are not checked, and neither is `del x`.
-
-The function itself runs as written: no statement is moved and nothing in it is evaluated in another order, and with `SEQURE_DEBUG=off` it does what it does without `@debug`. With the checks on it computes what it computes without them, with one exception: a callee that changes public state it is not given (see [Callees that change what they are not given](#what-is-not-checked)).
+Your function executes in the exact original order, and with `SEQURE_DEBUG=off` behaves identically to an undecorated function. With checks enabled, the only possible side effect is a callee mutating global or hidden public state (see [Callees that mutate hidden state](#key-considerations)).
 
 ## What is not checked
 
-The plaintext version of a statement is the statement itself, type-checked again for plaintext values, which hold what a plaintext run of the function would hold: an array where the secure run has a tensor, a float where it has an encrypted tensor of one element. (A variable that more than one statement gives a value, in a branch or a loop, holds the type of a reveal instead: an array of floats, which holds a mask of booleans and numbers alike.) It exists when the code is written as [one algorithm for many secure types](../tutorials/one-algorithm-many-types.md). Where it does not, the report says so:
+For each statement, the compiler builds a plaintext version using plaintext copies (`ndarray`, or `float` for 1-element encrypted tensors; variables assigned across multiple branches/loops hold the `reveal` array type). This works whenever the code is written as [one algorithm for many secure types](../tutorials/one-algorithm-many-types.md). Where it cannot, the report marks the statement `unchecked` with a reason:
 
-| Reason in the report | What it means |
-|---|---|
-| `f() has no plaintext version here: ...` | `f` does not compile for plaintext arguments. The compiler's message follows. Typical: a protocol function (`mpc.arithmetic...`), a method that only secure types have (`x.via_mpc(...)`), a `compile_error` in a type-specific branch. |
-| `its plaintext version raised ...` | The plaintext version compiled and raised at run time. `PlaintextVersionCommunicates` is raised for it when it uses the network, a barrier (`mpc.comms.sync_parties()`) or a PRG stream it shares with another party: a plaintext computation sends nothing and shares no randomness, and the trusted dealer, which runs no check, would not answer. |
-| `it uses h, a value of a type the debugger keeps no plaintext copy of`, `its value is of a type the debugger keeps no plaintext copy of` | `h` is an object with secure fields (a model such as `LinReg`, a dictionary, an `Optional`). The debugger follows secure values, and tuples and lists of them; a statement such as `model.fit(mpc, X, y)` or `model = LinReg(w).fit(...)` is reported as unchecked. A secure value read from such an object (`w = model.w`) enters as an input. Put `@debug` on the functions that work on the tensors. |
-| `it changes model.w, which the debugger keeps no plaintext copy of`, `it changes G, a global`, `its secure arguments are not variables of this function` | A call made for what it does to a secure value that no variable of the function stands for: a field of an object (`model.w += g`, `halve(mpc, model)`), a global, or an expression. Nothing is compared; in step mode the variables that share storage with that value are read again from the secure run where they are next used. |
-| `it gives a callee the public object s, which the debugger cannot copy ...` | The callee may change `s`, so its plaintext version must get a copy of its own. Arrays, lists, tuples, dictionaries and sets are copied; a class needs a `__deepcopy__` method. |
-| `an expression with a loop or a branch inside (a comprehension)` | Write the comprehension as a loop to have its statements checked. |
-| `the statements of a loop that runs in parallel are not followed` | The checks reveal one value at a time, in program order: the statements of a `@par` loop are left as they are, and one line stands for the loop. |
-| `inside mpc.delayed_truncation() fixed-point values are not at their scale ...` | Inside `mpc.delayed_truncation()` the products of `Sharetensor`s stay at twice their scale, and nothing says which values are products: the statements on `Sharetensor`s are not compared there. The checks go on after the block, once its result is truncated (`x.itrunc(mpc)`, itself reported as having no plaintext version). |
-| `its plaintext version has another shape (...): a Ciphertensor that holds a vector ...` | A `Ciphertensor` does not say in its type whether it holds a vector or a matrix, so its plaintext copy is the 1 x n matrix that its reveal gives. A statement that indexes a vector reads that matrix differently and is not compared. An `MPU` keeps its rank. |
+### Why a statement may be `unchecked`
 
-An unchecked statement costs nothing but the check: the statements after it are checked from the secure values.
+- **`f() has no plaintext version here: ...`:** `f` does not compile for plaintext inputs (e.g., raw `mpc.arithmetic.*`, `x.via_mpc(...)`, or a type-specific `compile_error`).
+- **`its plaintext version raised ...`:** Compiled, then raised at runtime. `PlaintextVersionCommunicates` means the plaintext copy attempted network I/O, `sync_parties()`, or a shared PRG stream (which cannot run without CP0).
+- **`it uses h / its value is of a type the debugger keeps no plaintext copy of`:** Objects containing secure fields (e.g., `LinReg`, dictionaries, `Optional`). Statements like `model.fit(...)` are `unchecked`, while reading `w = model.w` enters as an `input`. Put `@debug` on tensor-level functions instead.
+- **`it changes model.w / G, a global / its secure arguments are not variables of this function`:** Side-effect calls mutating an object field, global, or non-variable expression. In `step` mode, aliased variables refresh from the secure run on next use.
+- **`it gives a callee the public object s, which the debugger cannot copy ...`:** Public arguments must be deep-copied before running the plaintext callee. Built-in collections (`ndarray`, `list`, `tuple`, `dict`, `set`) copy automatically; custom classes need `__deepcopy__`.
+- **`an expression with a loop or a branch inside (a comprehension)`:** Rewrite the comprehension as a `for` loop to check its statements.
+- **`the statements of a loop that runs in parallel are not followed`:** `@par` loops are left intact and represented by one summary line because checks reveal sequentially.
+- **`inside mpc.delayed_truncation() fixed-point values are not at their scale ...`:** `Sharetensor` products keep scale $2^{2F}$ inside `delayed_truncation()`, so `Sharetensor` statements are skipped there and checking resumes after `.itrunc(mpc)` (itself unchecked).
+- **`its plaintext version has another shape (...): a Ciphertensor that holds a vector ...`:** `Ciphertensor` reveals vectors as `1 × n` matrices, so vector indexing differs and is skipped (`MPU` preserves rank).
 
-Things to keep in mind:
+An `unchecked` statement does not affect the rest of the function; subsequent statements resume from the secure values.
 
-- **Approximations are differences.** A secure function that approximates (a nonlinear function evaluated by a polynomial, an iterative inverse) differs from its exact plaintext version by the approximation error. If that error is above the tolerance, the statement is reported; raise the tolerance to the error you accept.
-- **Shares are compared as the numbers they stand for.** A `Sharetensor` is compared as its fixed-point value, or as a signed integer: a zero is exactly zero and the `-1` of a sign is `-1`; a public tensor (`x.I`) is compared as each party holds it. Code that relies on arithmetic modulo the field or ring size (raw shares, bit decompositions) has no meaningful plaintext version.
-- **A plaintext version with another shape.** Where the plaintext version of a statement gives as many values in another shape (a column for a row), the statement is reported and the statements after it are checked from the secure values. Where it gives another *rank* (a sum over all elements in the clear, over the rows on shares), the statements that use the result are reported too: the plaintext copy keeps the plaintext rank.
-- **The plaintext version runs too.** It runs at the compute parties, after the statement, and only there: the trusted dealer runs none. A callee that prints, prints twice. It may not use the network, a barrier (`mpc.comms.sync_parties()`) or a PRG stream it shares with another party; where it tries, it is stopped and the statement is reported as unchecked (`PlaintextVersionCommunicates`). Public objects that the statement hands to a callee are copied for the callee's plaintext version, so the callee changes them once.
-- **Randomness.** Public draws from the global stream (inside `mpc.randomness.global_stream()`) are the same in the plaintext version: it draws from the global stream what the statement drew, so a random sketch is the same in both. The secure types' `rand` methods (`x.rand("normal", mpc)`) are secret draws: they enter as inputs, also inside a larger statement. A function of your own that draws from a private stream draws other values in its plaintext version, and the statement is reported as a mismatch: draw inside `mpc.randomness.global_stream()`.
-- **Callees that change what they are not given.** This is the one way `@debug` can change what a function computes. A callee that changes public state it is not given (a global, an object it reaches some other way) changes it again in its plaintext version, at the compute parties and not at the trusted dealer: the function's own result can change (a step counter counts twice), and the parties can fall out of step (a global that decides which protocol runs next). A callee that changes a secure value it is not given (through a global) changes it where the debugger does not look: the statements that read the value afterwards are compared with a copy that missed the change, and are reported as mismatches. Pass such state as an argument (arguments are copied for the plaintext version), or keep such callees out of `@debug` functions.
-- **Values too small for fixed point.** A value below the fixed-point precision (`x * 1e-6`, squared) is zero in the secure run and agrees with its plaintext version within the tolerance. In step mode the statements that use it start from the secure run's zero, so they agree too; drift mode shows the loss where the value is scaled back up. A plaintext function evaluated at the edge of its domain on a revealed value gives `nan`, and the statement is reported: the square root of a zero that the secure run holds as `-1e-10`.
-- **Arguments that a call changes.** `y = f(mpc, x)` is checked for `y`. If `f` also changes `x` in place, that change is not compared (in step mode `x` is read again from the secure run where it is next used). Write the call as a statement of its own, `f(mpc, x)`, to have `x` compared.
+### Key considerations
+
+- **Approximations:** Polynomial nonlinear approximations or iterative inverses differ from exact plaintext functions by their approximation error. Raise the tolerance if that difference is expected.
+- **Shares represent numbers, not modular integers:** `Sharetensor`s compare as fixed-point values or signed integers (with public tensors compared per party). Code inspecting raw modular shares or bit decompositions has no plaintext equivalent.
+- **Shape and rank mismatches:** If a plaintext version produces the same element count in another shape (e.g., row vs. column), that statement is reported and subsequent checks reset from the secure value. If it produces a different *rank*, downstream statements using it are also reported because the plaintext copy retains plaintext rank.
+- **Plaintext side effects and double printing:** The plaintext version executes at every compute party (not CP0) after each statement. A callee that prints will print twice; public arguments are deep-copied so mutations happen once.
+- **Randomness:** Draws inside `mpc.randomness.global_stream()` replay identically in the plaintext version. `x.rand(...)` methods enter as `input`s. Custom functions drawing from private streams will diverge and report a `MISMATCH` unless wrapped in `global_stream()`.
+- **Callees that mutate hidden state:** If a callee modifies a global or unpassed object, the plaintext version runs that mutation a second time at compute parties only (not CP0), which can skew step counters or desynchronize protocol choices. Similarly, mutating a hidden secure global leaves plaintext copies stale. Pass mutable state explicitly as arguments, or keep such callees outside `@debug`.
+- **Underflow near zero:** Values smaller than fixed-point resolution (e.g., `(x * 1e-6) ** 2`) become `0` in the secure run and pass `step` mode, while `drift` mode reveals accumulated loss if scaled back up. Plaintext calls at domain boundaries can also produce `nan` on noisy secure reveals (e.g., `sqrt(-1e-10)`).
+- **In-place mutation alongside a return value:** `y = f(mpc, x)` checks `y`, not `x`. Write `f(mpc, x)` as a standalone statement if you want `x` checked directly.
 
 ## Switches
 
-The switches are read from the environment at start, and are fields of `mpc.debugger` afterwards.
+Environment variables are read at startup and stored on `mpc.debugger`.
 
-| Environment variable | `mpc.debugger` | Default | |
+| Environment variable | `mpc.debugger` | Default | Meaning |
 |---|---|---|---|
-| `SEQURE_DEBUG` | `set_mode(...)`, `mode` | `step` | `step`, `drift` or `off` (`on`, `yes`, `true` and `1` stand for `step`; `no`, `false` and `0` for `off`). With `off` no check runs and nothing is revealed. |
-| `SEQURE_DEBUG_TOLERANCE` | `tolerance` | `2^-(F/2)` (`1.5e-5` at the default `F = 32`) | Tolerance for secret-shared values (`Sharetensor`). |
-| `SEQURE_DEBUG_HE_TOLERANCE` | `he_tolerance` | `1e-3` | Tolerance for encrypted values (`Ciphertensor`, `MPP`, `MPA`, `MPU`). |
-| `SEQURE_DEBUG_VERBOSE` | `verbose` | off | Print every check. |
-| `SEQURE_DEBUG_STRICT` | `strict` | off | Stop the run at the first mismatch, with an `AssertionError`. |
+| `SEQURE_DEBUG` | `set_mode(...)`, `mode` | `step` | `step` (`on`/`yes`/`true`/`1`), `drift`, or `off` (`no`/`false`/`0`) |
+| `SEQURE_DEBUG_TOLERANCE` | `tolerance` | $2^{-F/2}$ (`1.5e-5` at $F=32$) | Tolerance for `Sharetensor` |
+| `SEQURE_DEBUG_HE_TOLERANCE` | `he_tolerance` | `1e-3` | Tolerance for `Ciphertensor`, `MPP`, `MPA`, `MPU` |
+| `SEQURE_DEBUG_VERBOSE` | `verbose` | `False` | Print every check instead of summarizing |
+| `SEQURE_DEBUG_STRICT` | `strict` | `False` | Raise `AssertionError` on the first mismatch |
 
-A value agrees when `|secure - plaintext| <= tolerance * (1 + |plaintext|)`. A tolerance is a finite number that is not negative; any other value of the variables stops the run at start. A public number beside a secure value (the `loss` of `return w, loss`) is compared with the larger of the two tolerances; public integers and booleans must be equal.
+- **Agreement formula:** A value agrees when $\lvert \text{secure} - \text{plaintext} \rvert \le \text{tolerance} \times (1 + \lvert \text{plaintext} \rvert)$. Tolerances must be finite and non-negative (invalid values stop the run at startup). Public floats alongside secure values (e.g., `return w, loss`) use the larger of the two tolerances; public ints and bools must match exactly.
+- **Consistency across parties:** Every party compares its debug mode at startup and stops if any differ. Only update `mpc.debugger` where all parties execute the same branch. Mode changes take effect on the next call to a `@debug` function.
+- **Strict mode errors:** `SEQURE_DEBUG_STRICT` raises at compute parties only (not CP0) and is intended to abort the run; catching it leaves CP0 out of sync.
 
-Every party must run the checks in the same mode, or none: the compute parties reveal the checked values together, and step mode reveals values that drift mode does not. The parties compare the mode at start, with their other settings, and a run where they differ stops there. Change `mpc.debugger` in the program only where every party runs the same code.
-
-A function reads the mode when it is called: turning the checks on or off inside a `@debug` function takes effect at its next call.
-
-The error of strict mode is raised at the compute parties, where the checks run, and not at the trusted dealer. It is meant to end the run; a program that catches it and carries on leaves the dealer out of step.
-
-What the checks found is available to the program:
+### Inspecting results in code
 
 ```python
 result = my_function(mpc, x)
 assert mpc.debugger.mismatches == 0
 
-for site in mpc.debugger.find("my_function"):      # the statements whose label contains the text
+for site in mpc.debugger.find("my_function"):      # filter statements by label substring
     print(site.label, site.visits, site.ok, site.mismatches, site.unchecked, site.max_error)
-    print(site.note)      # its first mismatch
-    print(site.reason)    # why it was not checked
+    print(site.note)      # first mismatch details
+    print(site.reason)    # unchecked reason
 
-mpc.debugger.report()   # the summary, now
-mpc.debugger.reset()    # forget the records
+mpc.debugger.report()   # print summary immediately
+mpc.debugger.reset()    # clear recorded sites
 ```
 
 ## Notes
 
-- `@debug` goes with `@sequre` and needs the function to take `mpc` as an argument: the checks reveal through it. Import it from the package (`from sequre import debug`).
-- A function called with plaintext arguments only is left as it is.
-- A `@debug` function called from a loop that runs in parallel (`@par`) runs without its checks there (the report says so once): the checks reveal one value at a time, in program order.
-- `@debug` on a generator (a function that `yields`) is a compile error.
-- The statistics (`mpc.stats`) count the function, not its checks.
-- The checks cost time: every check is a reveal, and in step mode the plaintext copies are read again from the secure run after a statement that may have changed secure values in place (an update in place, a call that is given a secure value). A list of secure values is read again as a whole.
-- Compilation takes a few seconds longer, for the plaintext versions. The checks work in debug and `-release` builds alike; a loop over `enumerate(...)` reports its loop variable in a debug build only.
-- A program without a `@debug` function ignores the switches: nothing is added to it.
+- `@debug` pairs with `@sequre` and requires `mpc` as the first argument (`from sequre import debug`).
+- Calling a `@debug` function with only plaintext arguments skips instrumentation.
+- Calls inside `@par` loops run without checks (noted once in the report).
+- Decorating a generator (`yield`) is a compile-time error.
+- `mpc.stats` excludes overhead from `@debug` checks.
+- Each check performs a `reveal`, and in `step` mode refreshes modified variables (or whole lists of secure values) after in-place updates or calls.
+- Compilation takes a few extra seconds to generate plaintext versions. Checks work in both debug and `-release` builds (loops over `enumerate(...)` report their loop variable in debug builds only).
+- Programs with no `@debug` functions ignore all debug environment variables.

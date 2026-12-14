@@ -1,6 +1,6 @@
 # Debugging
 
-A secure function that returns the wrong result gives little to go on: every intermediate value is secret-shared or encrypted. The `@debug` attribute makes those values comparable. For every statement of the function that computes a secure value, the compiler adds the same statement on plaintext copies of the secure variables, and a check that reveals the secure result and compares the two. The report names the statement where the secure run and the plaintext run part ways.
+Debugging a wrong result in a secure function is difficult because every intermediate value is secret-shared or encrypted. The `@debug` attribute checks those values automatically: for every statement in the function that computes a secure value, the compiler emits the same statement on plaintext copies and checks that the revealed secure result matches within tolerance. The report identifies the exact statement where the secure and plaintext runs diverge.
 
 !!! danger "The checks reveal the function's values"
     The secure values of a function under `@debug` are revealed to all compute parties: its arguments, every value a check compares, and the values the checks read again from the secure run. Use `@debug` on test data only, and remove it (or run with `SEQURE_DEBUG=off`) before the function sees data that must stay private. Every party prints a warning the first time such a function runs with the checks on.
@@ -43,8 +43,8 @@ CP1:  [debug]   debugging.codon:44 l2: distance            2      2      0  2.55
 
 The two modes differ in what the plaintext side of a comparison is computed from.
 
-- **`step`** (the default): every statement is checked on its own. Its plaintext version starts from what the secure run holds when the statement runs, so one wrong statement gives one mismatch, at that statement. The exception is a plaintext version of another rank or type than the secure value: the statements that use it keep reporting (see [What is not checked](../api/debugger.md#what-is-not-checked)).
-- **`drift`**: the plaintext copies are never corrected. They follow a plaintext run of the whole function from its arguments, and each check shows how far the secure run is from it by that statement. A bug shows at its statement and at every statement that depends on it.
+- **`step`** *(default)*: Checks every statement on its own. Its plaintext version starts from the secure run's current values at that statement, so a single wrong statement causes a single mismatch there. *(Exception: if the plaintext version has a different rank or type than the secure value, downstream statements that use it keep reporting; see [What is not checked](../api/debugger.md#what-is-not-checked).)*
+- **`drift`**: Plaintext copies are never reset from the secure run. They follow a full plaintext execution from the function's arguments, showing how far the secure run has drifted by each statement. A bug appears at its statement and every statement that depends on it.
 
 The example in drift mode:
 
@@ -60,10 +60,11 @@ CP1:  [debug] debugging.codon:44 l2: distance          MISMATCH  max error 0.823
 
 Use step mode to find a wrong statement. Use drift mode when no single statement is wrong but the result still is:
 
-- **Errors that add up.** Fixed-point truncation and CKKS noise over many statements show as a `max error` that grows from line to line, and the summary shows where it crosses the tolerance.
-- **What a statement does to other variables.** Step mode checks a statement's result. A secure type and its plaintext type may differ in what an update does to *other* variables that share its storage (after `row = x[0]`, does `row += y` change `x`?). Such a difference is not in the result of any single statement; in drift mode it shows at the first statement that reads the other variable.
+- **Errors that add up:** Fixed-point truncation and CKKS noise over many statements appear as a `max error` that grows line by line, showing exactly where it crosses tolerance.
+- **Hidden aliasing differences:** Step mode checks each statement's result, whereas a secure type and its plaintext counterpart may differ in whether an update mutates aliased variables (e.g., after `row = x[0]`, does `row += y` modify `x`?). In drift mode, that difference surfaces at the first statement reading `x`.
 
-Drift is measured from the function's arguments: a `@debug` function called by another starts its own count. Where the debugger cannot follow a statement (see [What is not checked](../api/debugger.md#what-is-not-checked)), the values that statement produces or may have changed start again from the secure run, in drift mode too. Each copy starts again on its own: copies that shared storage (`row = a[0]`) no longer do, so a later update through one name is not seen through the other, and drift mode reports the difference.
+Drift starts at each `@debug` function's arguments (a nested `@debug` callee tracks its own drift). When a statement is `unchecked` (see [What is not checked](../api/debugger.md#what-is-not-checked)), the values it produces or mutates re-sync from the secure run individually, so any previously shared storage (`row = a[0]`) is no longer aliased and drift mode reports subsequent differences.
+
 ## What gets checked
 
 - Assignments to variables that hold a secure value, wherever they are: in loops, branches and `try` blocks.

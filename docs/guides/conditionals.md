@@ -59,7 +59,7 @@ These are ready to import from `sequre.stdlib.builtin`: `sign`, `abs`, `maximum`
 The neural-network activations `relu`, `leaky_relu`, `hardtanh` and `relu6` are built the same way.
 See the [standard library reference](../api/stdlib.md).
 
-## Things to keep in mind
+## Key considerations
 
 **Masks are integers.** A comparison on shares returns integer shares of 1 and 0. Multiplying a fixed-point value by
 a mask works as it is. Adding a mask to a fixed-point value does not: convert the mask first.

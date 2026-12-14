@@ -42,8 +42,7 @@ ten seconds at the start.
 sequre -release examples/one_algorithm_many_types.codon --local
 ```
 
-The three tables agree. Here is the start of their first rows from one run (the data is random, so your numbers
-differ):
+The three outputs match up to the precision of each arithmetic model (fixed point on shares at $\approx 10^{-10}$, approximate CKKS encryption on `MPU` at $\approx 10^{-5}$). Here is the start of their first rows from one run (values are random, so your numbers will differ):
 
 ```
 [ndarray]       0.0000e+00    1.0514e+00    9.0278e-01
@@ -65,17 +64,16 @@ $10^{-10}$ here) and approximate encryption in the `MPU` (about $10^{-5}$).
 For an `MPU` the route is chosen for you, from how the operands are held and laid out.
 [MPC and MHE switching](../guides/switching.md) explains when a switch happens and how to ask for one.
 
-## A way of working
+## Development workflow
 
-This property gives you a routine for building any secure computation:
+Because the same function runs on all three types, you can build and verify secure algorithms incrementally:
 
-1. **Get the math right on plaintext.** Fast to run, easy to inspect.
+1. **Validate the math on plaintext.** Fast to run and easy to inspect.
 2. **Switch the input to `Sharetensor`.** Check the result against step 1.
-3. **Switch to `MPU`** when the data is spread across the parties or large.
-4. **Settle the tolerance.** Encrypted results are approximate; decide how close is close enough.
+3. **Switch to `MPU`** when data is distributed across parties or matrices are large.
+4. **Set an accuracy tolerance.** Encrypted results are approximate; verify that CKKS noise stays within acceptable bounds.
 
-When step 2 or 3 does not match step 1, put [`@debug`](../guides/debugging.md) on the function. It runs the plaintext
-version beside the secure one and names the first statement where they part ways.
+If step 2 or 3 diverges from step 1, add [`@debug`](../guides/debugging.md) to the function. It executes a plaintext copy alongside the secure computation and identifies the first statement where they diverge.
 
 ## Generic classes
 

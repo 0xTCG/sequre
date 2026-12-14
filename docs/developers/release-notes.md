@@ -1,85 +1,52 @@
 # Release notes
 
-What changed in each release, newest first. Small fixes are not listed.
+Major changes in each release, newest first.
 
-## 0.1.7
+## Unreleased
 
-Released 2026-11-30.
+Changes since `0.1.6` (available on `develop`; until the next release, [build from source](build-from-source.md) to use them).
 
 ### New
 
-- **The ring is the default modulus.** MPC runs on the ring $\mathbb{Z}_{2^k}$ unless every party passes
-  `--use-field`. On the ring, comparisons are about 35 times faster, and with them division, square root, clipping
-  and the activations built on comparisons.
-- **Decor.** [`sequre.stdlib.nonlinear`](../guides/nonlinear-functions.md) evaluates exp, sigmoid, tanh, the
-  trigonometric and hyperbolic functions, division and softmax without a polynomial approximation, in a constant
-  number of rounds, with Chebyshev, Fourier and Taylor methods as alternatives. The machine-learning library uses
-  it.
-- **`@debug`.** [Checks a secure function](../guides/debugging.md) against its plaintext self, statement by
-  statement.
-- **Party names in TLS.** Every connection now checks that the peer's certificate names the party expected there,
-  so a party cannot take another's place.
-- **Narrower reveals.** Decrypting a `Ciphertensor` gives each compute party the plaintext of its own ciphertexts
-  only, and revealing an `MPA` in the clear discloses the sum and nothing else about the shares.
-- **Exact switching.** The switch between ciphertexts and shares encodes exactly, and its masks hide values
-  statistically, to $2^{-128}$ in the direction of shares.
-- **No GMP.** Sequre no longer uses or loads GMP.
-- **Codon 0.20.8.** Sequre now builds on Codon 0.20.8 and uses Codon's own NumPy.
-- **Releases for Linux aarch64**, beside Linux x86_64 and macOS arm64. The continuous integration builds and
-  smoke-tests all three.
-- **Binaries run without the launcher.** `sequre build` links the x86-64 alignment shim into the binary. The binary
-  still needs Sequre installed at the same path.
-- **Single-key CKKS bootstrapping** in Lattiseq (`bootstrapping.codon`).
-- **New examples:** `first_program`, `fixed_point`, `nonlinear_functions`, `debugging`.
-- **Restructured documentation**, with a guided path from a first program to a distributed run.
-
-### Security fixes
-
-- **Shares and masks cover the whole modulus.** They were drawn from a range one bit short of it.
-- **Private random streams stay private.** After a protocol ran inside the shared stream, a party's private stream
-  could become a copy of it, which made the dealer's later masks computable by the compute parties.
-- **Collective decryption adds noise to every share**, so that a share no longer gives away its party's key share
-  (`SEQURE_SIGMA_SMUDGE`).
-- **A failed TLS handshake or send stops the run** instead of counting as success.
-- **Lattiseq no longer produces a public key for an all-zero secret.**
+- **Ring modulus by default:** MPC now runs on the ring $\mathbb{Z}_{2^k}$ unless every party passes `--use-field`. Comparisons—and with them division, square root, clipping, and comparison-based activations—are ~35× faster on the ring.
+- **Decor nonlinear library:** [`sequre.stdlib.nonlinear`](../guides/nonlinear-functions.md) evaluates `exp`, `sigmoid`, `tanh`, trigonometric/hyperbolic functions, division, and `softmax` to fixed-point precision in constant rounds without polynomial approximation (with Chebyshev, Fourier, and Taylor methods available as options). Used throughout the ML library.
+- **`@debug` attribute:** [Checks a secure function](../guides/debugging.md) statement by statement against plaintext copies.
+- **Party identity checks in TLS:** Every TLS handshake now verifies that the peer's certificate names the expected party, preventing party impersonation.
+- **Narrower reveals:** Decrypting a `Ciphertensor` reveals only each compute party's own ciphertexts, and revealing a plaintext `MPA` discloses only the sum of shares.
+- **Exact MHE ↔ MPC switching:** Conversions between ciphertexts and shares now use `ExactEncoder` with statistical hiding masks (within $2^{-128}$ in the HE → MPC direction).
+- **Removed GMP dependency:** Sequre no longer uses or loads GMP.
+- **Codon `0.20.8`:** Updated compiler baseline and migrated to Codon's built-in NumPy.
+- **Linux `aarch64` releases:** CI now builds and smoke-tests Linux `x86_64`, Linux `aarch64`, and macOS `arm64`.
+- **Standalone built binaries:** `sequre build` links the x86-64 alignment shim directly into the executable (the target machine still needs Sequre installed at the same path).
+- **Single-key CKKS bootstrapping:** Added `bootstrapping.codon` in Lattiseq.
+- **New examples:** `first_program`, `fixed_point`, `nonlinear_functions`, and `debugging`.
+- **Reorganized documentation:** Added a guided path from first program to multi-machine deployment.
 
 ### Upgrading from 0.1.6
 
-- **Results differ slightly.** Sequre's default modulus is now the ring; earlier versions ran on the field. The
-truncation, the comparisons and the division use other protocols on the ring (the sign test, the normalizer, Decor's
-division), so most results agree with the field's within the fixed-point errors, not bit for bit. Some defaults also
-choose their method by modulus, and their results then differ by that method's own error: sigmoid's and tanh's
-`"auto"` (Decor on the ring, a Chebyshev interpolant on the field), and with them binary `LogReg`'s default and the GWAS
-logistic application, which run Decor on the ring and a degree-20 Chebyshev interpolant on the field (it errs by up to
-about 1.8e-3 on (-10, 10) and 6e-2 on `LogReg`'s (-50, 10)): their trained coefficients can move by a few percent. Pass
-`method=` to keep one method on both moduli. `--use-field` at every party runs the earlier modulus and methods; no run
-repeats another bit for bit, since every run draws fresh randomness.
-- **`--use-ring` is retired.** The ring is the default, so programs ignore the flag like any flag they do not know.
-  The test runner refuses it.
-- **All parties need the same version.** The parties now compare their settings when they connect. A party on an
-  older version stops the run at start.
-- **Certificates must name their party**: `cp<pid>` by default, as a subjectAltName DNS entry or, in a certificate
-  without one, as the CN. Certificates made by the earlier `scripts/generate_certs.sh` carry the name in the CN and
-  keep working.
-- **`@local` and `@online` are deprecated.** They still work, but the documentation covers `@main` only: it runs
-  locally with `--local` and as one party of a distributed run with a party ID.
-- **Share files must match the modulus.** Share files that the bundled applications wrote under the field are
-  refused on the ring. Share the data again, or run with `--use-field`.
-- **The seq plugin is no longer bundled.** It does not load on Codon 0.20.
-- **`SEQURE_GMP_PATH` has no effect.**
+- **Numerical results differ slightly:**
+    - Switching the default modulus from field to ring changes the underlying comparison, truncation, and division protocols, so results match `0.1.6` within fixed-point tolerance rather than bit-for-bit (and fresh randomness always varies per run).
+    - `sigmoid`/`tanh` (`"auto"`), binary `LogReg`, and GWAS logistic regression now run Decor on the ring and Chebyshev on the field (`0.1.6` used degree-20 Chebyshev, which errs up to `1.8e-3` on `(-10, 10)` and `6e-2` on `LogReg`'s `(-50, 10)`), so trained weights can shift by a few percent. Pass `method=` to pin one method, or pass `--use-field` at every party to match the older modulus.
+- **`--use-ring` retired:** The ring is now the default. Programs ignore `--use-ring` like any unknown flag; `invoke.codon` rejects it.
+- **Matching versions required:** Parties exchange and validate settings at startup; connecting to an older version aborts immediately.
+- **Party names in certificates:** Certificates must carry `cp<pid>` (or `SEQURE_PARTY_CERT_NAME`) as a `subjectAltName` DNS entry or CN. Certificates generated by earlier `scripts/generate_certs.sh` include the CN and continue to work.
+- **`@local` and `@online` deprecated:** Still supported for compatibility, though docs now standardize on `@main` (switched via `--local` vs. party ID).
+- **Share files record their modulus:** Share files generated by bundled applications under the field are rejected on the ring. Re-share the data or run with `--use-field`.
+- **Removed `seq` plugin:** No longer bundled (incompatible with Codon `0.20`).
+- **Removed `SEQURE_GMP_PATH`:** Has no effect.
 
 ## 0.1.6
 
 Released 2026-07-04.
 
-- A baby-step giant-step kernel for the product of an encrypted matrix with a plaintext one.
+- Added a baby-step giant-step (BSGS) matrix multiplication kernel for encrypted × plaintext matrices.
 
 ## 0.1.5
 
 Released 2026-07-02.
 
-- A fix to the product of a plaintext matrix with an encrypted one.
+- Fixed matrix multiplication of a plaintext matrix by an encrypted matrix.
 
 ## Earlier releases
 
-See the [releases on GitHub](https://github.com/0xTCG/sequre/releases).
+See [GitHub Releases](https://github.com/0xTCG/sequre/releases).

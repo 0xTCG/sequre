@@ -4,7 +4,7 @@ Two hospitals each hold records of their own patients. In this tutorial they tra
 records, and neither sees the other's rows. The type that makes this possible is Shechi's `MPU`, the *multiparty
 union*.
 
-## Data that stays where it is
+## Partitioned data locality
 
 A `Sharetensor` cuts every value into shares, and all computing happens on shares. An `MPU` starts from where the
 data already is: each compute party keeps its own rows.
@@ -21,8 +21,7 @@ under a key that no single party holds.
 
 ## Build the tensors
 
-`examples/linear_regression.codon` first makes stand-in data. Every party draws the same random matrix from a
-shared stream, as a substitute for real records:
+`examples/linear_regression.codon` first generates synthetic data. Every party draws the same random matrix from a shared stream to simulate local records:
 
 ```python
 --8<-- "examples/linear_regression.codon:synthetic"
@@ -54,7 +53,7 @@ Run it, again without `--skip-mhe-setup`, because an `MPU` needs the encryption 
 sequre -release examples/linear_regression.codon --local
 ```
 
-The secure model matches the plaintext one (the data is random, so your numbers differ):
+The secure model matches the plaintext model (data is random, so your numbers will differ):
 
 ```
 CP1:    Plaintext coefficients:
@@ -65,14 +64,9 @@ CP1:    Secure coefficients:
 
 ## What Shechi did for you
 
-**At start, the parties made keys together.** Each compute party generated a share of a secret key. From the shares
-they derived one public key for encrypting, plus the keys that multiplying and rotating ciphertexts need. Decrypting
-takes all compute parties; no single one can. This setup takes about ten seconds on one machine.
+**At startup, the compute parties generated collective keys.** Each compute party generated a share of a secret key, and together they derived a shared public key for encryption plus evaluation keys for multiplication and rotation. Decryption requires all compute parties; no single party can decrypt alone. Key setup takes roughly ten seconds on one machine.
 
-**During training, each step ran where it was cheapest.** Take $X^\top X$, the first thing gradient descent needs.
-Each hospital multiplies its own rows by themselves, locally. The sum of the two results is $X^\top X$, and Shechi
-keeps it as an additive `MPU`: no row left its owner. Other steps run on ciphertexts, and steps that encryption
-cannot do, such as comparisons, switch to MPC and back without your asking.
+**During training, each step ran in the cheapest domain.** For example, when computing $X^\top X$ in gradient descent, each hospital multiplies its own local rows directly. The sum of those two local products is $X^\top X$, stored as an additive `MPU` without either party's rows leaving its machine. Cross-party steps run on ciphertexts, and operations that CKKS cannot evaluate directly (such as comparisons) switch to MPC and back automatically.
 
 **At the end, `reveal` decrypted the coefficients** with every compute party's help.
 

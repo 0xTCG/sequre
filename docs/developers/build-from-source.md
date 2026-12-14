@@ -102,17 +102,22 @@ scripts/apply_avx512_workaround.sh <codon-path>/install
 
 ### Running `codon` directly
 
-The launcher adds what a bare `codon` command lacks: `--plugin=sequre`, `--disable-opt=core-pythonic-list-addition-opt` (Sequre's list `+` is element-wise; Codon would otherwise rewrite `l1 + l2 + l3` as a concatenation), `-numerics=c` (C semantics for signed division and remainder, Codon's default before v0.20), the alignment shim, the Accelerate framework on macOS and `CODON_PYTHON`. To run `codon` directly, pass the three flags yourself, and on Linux x86_64 preload the shim:
+The `sequre` launcher sets flags and environment defaults that bare `codon` lacks:
+
+- `--plugin=sequre` — loads Sequre's compiler plugin.
+- `--disable-opt=core-pythonic-list-addition-opt` — preserves element-wise list `+` (otherwise Codon rewrites `l1 + l2 + l3` as concatenation).
+- `-numerics=c` — selects C semantics for signed division and remainder (Codon's pre-0.20 default).
+- The x86-64 alignment shim (Linux), the `Accelerate` framework (macOS), and `CODON_PYTHON`.
+
+To invoke `codon` directly, pass the three compiler flags yourself (and preload the alignment shim on Linux x86-64):
 
 ```bash
-# Linux x86_64 (elsewhere, leave out the LD_PRELOAD)
+# Linux x86_64 (omit LD_PRELOAD on other platforms)
 LD_PRELOAD=<codon-path>/install/lib/sequre_align64.so \
   <codon-path>/install/bin/codon run -numerics=c --disable-opt=core-pythonic-list-addition-opt --plugin=sequre examples/addmul.codon --local
 ```
 
-To build a binary on macOS, also link the Accelerate framework. Codon's NumPy calls Accelerate's BLAS and LAPACK, and
-Codon 0.20.8 does not link the framework into a binary, so a program that reaches NumPy's linear algebra fails to
-link with undefined symbols such as `_cblas_dgemm$NEWLAPACK$ILP64`:
+When building a binary on macOS, also link the `Accelerate` framework (Codon `0.20.8` does not link it automatically, causing undefined `_cblas_dgemm$NEWLAPACK$ILP64` errors when using NumPy linear algebra):
 
 ```bash
 # macOS
@@ -124,24 +129,17 @@ link with undefined symbols such as `_cblas_dgemm$NEWLAPACK$ILP64`:
 
 ## x86-64 alignment workaround (Linux x86_64)
 
-Codon emits aligned vector moves for heap-resident SIMD vectors (tuples of
-vectors, struct fields, generator frames), which the garbage collector only
-16-byte-aligns, so on x86-64 CPUs with AVX2 or AVX-512 Sequre's MHE/CKKS layer
-would crash with a `SIGSEGV`. After building, apply the same workaround the
-installers use:
+On Linux x86-64 CPUs with AVX2 or AVX-512, Codon emits aligned vector moves for heap-resident SIMD vectors (tuples of vectors, struct fields, generator frames) while its GC only 16-byte-aligns allocations—causing `SIGSEGV` in Sequre's MHE/CKKS layer. Apply the alignment workaround after building (a no-op on other architectures):
 
 ```bash
-# from the sequre repo root, against your Codon install prefix
+# Run from the sequre repo root against your Codon install prefix
 scripts/apply_avx512_workaround.sh <codon-path>/install
 ```
 
-It builds the over-align shim at `<codon-path>/install/lib/sequre_align64.so`
-(rebuilt when `sequre_align64.c` is newer than it) and the launcher. The
-`sequre` launcher preloads the shim for `sequre run` and links it into the
-binaries of `sequre build`; if you invoke `codon` directly, set `LD_PRELOAD` to
-the shim for `codon run`, and pass `-l :sequre_align64.so` to `codon build`. It
-is a no-op on non-x86_64. (Codon v0.20's own SIMD code makes loads and stores
-through `Ptr[Vec]` unaligned, and the shim covers the other moves.)
+This builds `<codon-path>/install/lib/sequre_align64.so` and the `sequre` launcher:
+
+- `sequre run` preloads the shim automatically; `sequre build` links it into the binary.
+- If invoking `codon` directly, set `LD_PRELOAD` to the shim for `codon run` and pass `-l :sequre_align64.so` to `codon build`.
 
 ---
 

@@ -33,9 +33,7 @@ run(7, 13)      # mpc is passed for you
 
 ## `@sequre`
 
-Marks a function that computes on secure values. The compiler rewrites the operators inside it whose result is a
-`Sharetensor` or a `Ciphertensor` (`+`, `*`, `@`, `/`, `>` and the rest) into calls of the protocol that fits the
-operands.
+Marks a function that computes on secure values. The compiler rewrites operators inside it whose result is a `Sharetensor` or a `Ciphertensor` (`+`, `-`, `*`, `@`, `/`, `**`, `>`, `<`, `==`, `!=`, and `Ciphertensor` indexing) into protocol calls matching the operands.
 
 ```python
 @sequre

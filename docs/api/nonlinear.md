@@ -2,260 +2,213 @@
 
 _Defined in `stdlib/sequre/stdlib/nonlinear.codon`_
 
-`sequre.stdlib.nonlinear` evaluates nonlinear functions on plaintext values and on every secure type through one
-API. This page is the reference: signatures, methods, intervals, precision and cost. The guide
-[Nonlinear functions](../guides/nonlinear-functions.md) introduces them.
+`sequre.stdlib.nonlinear` evaluates nonlinear functions on plaintext values and on every secure type through a single API. This page is the reference for signatures, methods, intervals, precision, and communication cost; see the [Nonlinear functions guide](../guides/nonlinear-functions.md) for an introduction.
 
 ## How Decor works
 
-Beaver triples let parties multiply because a dealer precomputes randomness that fits an identity:
-$xy = (x - a)(y - b) + (x - a)b + (y - b)a + ab$. Decor (*Delegated Computation on Randomness*) generalizes this.
-Whenever a function decomposes as $f(u + v) = G(g(u), h(v))$ with $G$ cheap in MPC, the dealer secret-shares $h(r)$ for
-a fresh random mask $r$. The parties open $x - r$, evaluate $g(x - r)$ in the clear, and combine. The nonlinear work
-happens on plaintext, so the result carries only the errors of the fixed-point encodings, in a constant number of
-rounds.
+Beaver triples multiply secret values using precomputed dealer randomness that satisfies $xy = (x - a)(y - b) + (x - a)b + (y - b)a + ab$. **Decor** (*Delegated Computation on Randomness*, Smajlović et al., IEEE S&P 2026) generalizes this to any function with an addition rule $f(u + v) = G(g(u), h(v))$ where $G$ is cheap in MPC:
 
-- $e^{u + v} = e^u e^v$ gives exp; sinh and cosh use their own addition theorems.
-- $P(u + v) = \sum_j P^{(j)}(u)\, v^j / j!$ gives polynomials (and the Taylor method).
-- $\sin(u + v) = \sin u \cos v + \cos u \sin v$ gives sin and cos for any $x$ (no interval); tan and cot add a division.
-- sigmoid and tanh are ratios of exponential terms, followed by one division.
+1. The dealer secret-shares $h(r)$ for a fresh random mask $r$.
+2. The parties open $x - r$ and evaluate $g(x - r)$ in plaintext.
+3. The parties combine $g(x - r)$ with the shares of $h(r)$.
 
-Decor is described in Smajlović et al., IEEE S&P 2026.
+Because the nonlinear evaluation runs on plaintext, Decor achieves fixed-point precision in a constant number of rounds:
+
+- **Exponentials and hyperbolics:** $e^{u + v} = e^u e^v$ gives `exp`; `sinh` and `cosh` use their addition theorems.
+- **Polynomials:** $P(u + v) = \sum_j P^{(j)}(u)\, v^j / j!$ handles `polynomial` and `"taylor"`.
+- **Trigonometry:** $\sin(u + v) = \sin u \cos v + \cos u \sin v$ gives `sin` and `cos` for any input (no interval); `tan` and `cot` add a division.
+- **Sigmoids:** `sigmoid` and `tanh` are evaluated as ratios of exponential terms followed by one division.
 
 ## Functions
 
 | Function | Signature | Default method |
 |---|---|---|
-| `exp`, `sinh`, `cosh` | `f(mpc, x, method="decor", interval=(0, 0), degree=0, clip=False, tolerance=DECOR_TOLERANCE)` | Decor on its default interval |
-| `sigmoid`, `tanh` | the same, `method="auto"` | on Decor's default interval: Decor on ring shares, a Chebyshev interpolant within Decor's error bound (at least $2^{-44}$) on field shares |
-| `sin`, `cos`, `tan`, `cot` | the same | Decor, any input (radians) |
-| `inv` | the same | Decor's division (any sign; $2^{-(F-12)} \le \lvert x \rvert \le 2^{K-F-2}$) |
-| `log`, `erf` | the same, `method="chebyshev"` | Chebyshev, degree 20 |
-| `softmax` | `softmax(mpc, x, method="decor", shift="max", width=16.0, offset=0.0, degree=0)` | each row; Decor's exp |
-| `polynomial` | `polynomial(mpc, x, coeffs, interval, method="decor", clip=False, tolerance=DECOR_TOLERANCE)` | Decor's polynomial decomposition |
-| `approx` | `approx(mpc, x, op, interval, method="chebyshev", degree=0, clip=False)` | Chebyshev (or `"fourier"`) for any plaintext `op` |
-| `default_interval` | `default_interval(func, method="decor")` | the interval used for `interval=(0, 0)` (Taylor has none) |
-| `auto_degree` | `auto_degree(func, interval=(0, 0), tolerance=DECOR_TOLERANCE)` | the Chebyshev degree `"auto"` uses on field shares: the smallest whose truncation (coefficients within double-precision noise count as zero) stays within half of max(Decor's bound, `NONLINEAR_AUTO_FLOOR` $= 2^{-44}$); 35 for sigmoid and 39 for tanh on their default intervals at F = 32, 99 and 107 at F = 64 |
+| `exp`, `sinh`, `cosh` | `f(mpc, x, method="decor", interval=(0, 0), degree=0, clip=False, tolerance=DECOR_TOLERANCE)` | `"decor"` on default interval |
+| `sigmoid`, `tanh` | `f(mpc, x, method="auto", interval=(0, 0), degree=0, clip=False, tolerance=DECOR_TOLERANCE)` | `"auto"` on default interval |
+| `sin`, `cos`, `tan`, `cot` | `f(mpc, x, method="decor", interval=(0, 0), degree=0, clip=False, tolerance=DECOR_TOLERANCE)` | `"decor"`, any radian input |
+| `inv` | `f(mpc, x, method="decor", interval=(0, 0), degree=0, clip=False, tolerance=DECOR_TOLERANCE)` | `"decor"` division ($2^{-(F-12)} \le \lvert x \rvert \le 2^{K-F-2}$) |
+| `log`, `erf` | `f(mpc, x, method="chebyshev", interval=(0, 0), degree=0, clip=False, tolerance=DECOR_TOLERANCE)` | `"chebyshev"`, degree 20 |
+| `softmax` | `softmax(mpc, x, method="decor", shift="max", width=16.0, offset=0.0, degree=0)` | `"decor"` exp, row-wise |
+| `polynomial` | `polynomial(mpc, x, coeffs, interval, method="decor", clip=False, tolerance=DECOR_TOLERANCE)` | `"decor"` polynomial decomposition |
+| `approx` | `approx(mpc, x, op, interval, method="chebyshev", degree=0, clip=False)` | `"chebyshev"` (or `"fourier"`) for any plaintext `op` |
+| `default_interval` | `default_interval(func, method="decor")` | Returns the default interval (Taylor has none) |
+| `auto_degree` | `auto_degree(func, interval=(0, 0), tolerance=DECOR_TOLERANCE)` | Returns the Chebyshev degree `"auto"` selects on field shares |
 
-`method` is one of `"decor"`, `"auto"` (sigmoid and tanh), `"chebyshev"`, `"fourier"` and `"taylor"` (a compile-time
-string). Each function checks its parameters at every party before any communication and raises `ValueError` when they
-are not admissible. The checks bound the encodings, not the distance from f: Taylor is accurate only near the
-interval's centre (it takes no default interval) and Fourier rings at the ends of a non-periodic target, so give them
-an interval that suits the target (see [Methods](#methods)).
+**Notes on the helper functions:**
+
+- **`approx(mpc, x, op, interval, ...)`:** Approximates any one-argument plaintext float function `op` using Chebyshev interpolation or a Fourier series.
+- **`polynomial(mpc, x, coeffs, interval)`:** Evaluates $\sum_k c_k x^k$ via Decor's polynomial decomposition in constant rounds.
+- **`softmax(mpc, x, ...)`:** Computes row-wise softmax (or over the whole 1-D vector). Inputs are shifted by the row maximum (`shift="max"`) or a public offset (`shift="fixed"`, avoiding comparisons) and evaluated on $(-\text{width}, 0]$.
+- **`auto_degree(func, interval, tolerance)`:** Picks the smallest Chebyshev degree whose truncation (ignoring coefficients within double-precision noise) stays within half of $\max(\text{Decor's bound},\; 2^{-44})$ (`NONLINEAR_AUTO_FLOOR`). On default intervals, this selects degrees `35` (`sigmoid`) and `39` (`tanh`) at $F = 32$, and `99` and `107` at $F = 64$.
+- An unsupported `(func, method)` pair (such as Decor for `log`) is a compile-time error.
 
 ## Methods
 
-Every function has the signature `f(mpc, x, method="...", interval=(0, 0), degree=0, clip=False, tolerance=...)`.
-`method` is a compile-time string; `interval=(0, 0)` and `degree=0` mean the method's defaults.
+Every named function accepts `method` as a compile-time string (`"decor"`, `"auto"`, `"chebyshev"`, `"fourier"`, or `"taylor"`). Passing `interval=(0, 0)` or `degree=0` selects the method's defaults.
 
-| Method | Computes | Functions | Default for |
+| Method | How it computes | Supported functions | Default for |
 |---|---|---|---|
-| `"decor"` | the function itself, up to the errors of its fixed-point encodings | sin, cos, tan, cot, exp, sinh, cosh, sigmoid, tanh, inv, softmax, polynomial | all of these but sigmoid and tanh |
-| `"auto"` | the function within Decor's error bound: Decor on ring shares; on field shares the Chebyshev interpolant of the smallest degree whose truncation (coefficients within double-precision noise count as zero) stays within half of Decor's error bound on the interval (`auto_degree`: 35 for sigmoid on (−10, 10) and 39 for tanh on (−5, 5) at F = 32, 99 and 107 on (−15, 15) and (−8, 8) at F = 64), plus Clenshaw's rounding; at F = 64 on narrow intervals, where Decor's bound falls below what double-precision coefficients reach, within $2^{-44}$ instead | sigmoid, tanh | sigmoid, tanh |
-| `"chebyshev"` | the degree-`degree` Chebyshev interpolant on the interval (Clenshaw's recurrence) | the twelve named functions, softmax (its exp) and `approx` | log, erf |
-| `"fourier"` | the degree-`degree` Fourier series on the interval (through Decor's trigonometric decomposition); a non-periodic target rings at the interval's ends (Gibbs: about 9% of the jump) | the twelve named functions and `approx` | |
-| `"taylor"` | the degree-`degree` Taylor polynomial around the interval's centre (through Decor's polynomial decomposition); accurate only well inside the series' radius around the centre, so it takes no default interval | the twelve named functions | |
+| `"decor"` | Exact function up to fixed-point encoding error | `sin`, `cos`, `tan`, `cot`, `exp`, `sinh`, `cosh`, `sigmoid`, `tanh`, `inv`, `softmax`, `polynomial` | All listed except `sigmoid`, `tanh` |
+| `"auto"` | Decor on ring shares; error-matched Chebyshev on field shares | `sigmoid`, `tanh` | `sigmoid`, `tanh` |
+| `"chebyshev"` | Degree-`degree` Chebyshev interpolant via Clenshaw's recurrence | The 12 named functions, `softmax` (its exp), `approx` | `log`, `erf` |
+| `"fourier"` | Degree-`degree` Fourier series via Decor's trig decomposition | The 12 named functions, `approx` | — |
+| `"taylor"` | Degree-`degree` Taylor polynomial around the interval center via Decor | The 12 named functions | — |
 
-The twelve named functions: exp, sigmoid, tanh, sin, cos, tan, cot, sinh, cosh, log, inv, erf. Chebyshev and Fourier
-share the default intervals below, which suit Chebyshev; for Fourier pass an interval that suits the target (its
-series of inv on (0.5, 8) gives 0.97 at 0.5: 1/x is not periodic there). Taylor takes no default interval and raises
-`ValueError` without one: a Taylor polynomial is accurate only near its centre (the degree-8 one of sigmoid on
-(−10, 10) gives −1918 at 10; sigmoid's series converges only within π of the centre, tanh's within π/2). The
-admissibility checks bound the encodings, not the distance from f.
+*(The 12 named functions are `exp`, `sigmoid`, `tanh`, `sin`, `cos`, `tan`, `cot`, `sinh`, `cosh`, `log`, `inv`, and `erf`.)*
 
-Also in the module:
+**Choosing an interval for `"chebyshev"`, `"fourier"`, and `"taylor"`:**
 
-- `approx(mpc, x, op, interval, method="chebyshev", degree=0, clip=False)`: any plaintext function `op` of one float,
-  by its Chebyshev interpolant or Fourier series.
-- `polynomial(mpc, x, coeffs, interval)`: $\sum_k c_k x^k$ by Decor's polynomial decomposition, in constant rounds.
-- `softmax(mpc, x, method="decor", shift="max", width=16.0, offset=0.0, degree=0)`: the softmax of each row (the whole
-  vector for 1-D input). The exponent is shifted by the row maximum (`shift="max"`) or by a public offset
-  (`shift="fixed"`, no comparisons), and evaluated on $(-\text{width}, 0]$.
-- `default_interval(func, method)`: the interval used when you pass none (Decor's for `"auto"`; Taylor has none).
-- `auto_degree(func, interval=(0, 0))`: the degree of the Chebyshev interpolant `"auto"` evaluates on field shares.
-
-An unsupported (function, method) pair, such as Decor's log, is a compile error.
+- **`"auto"`:** On ring shares, runs Decor. On field shares, runs the Chebyshev interpolant chosen by `auto_degree` (at $F = 64$ on narrow intervals where Decor's bound is below double-precision noise, targets $2^{-44}$ plus Clenshaw rounding).
+- **`"chebyshev"` and `"fourier"`:** Share the default intervals listed below. Those defaults suit Chebyshev; for Fourier, choose a periodic-friendly interval, because non-periodic targets exhibit Gibbs ringing ($\approx 9\%$ of the jump at endpoints, e.g., `inv` on `(0.5, 8)` yields `0.97` at `0.5`).
+- **`"taylor"`:** Takes **no default interval** and raises `ValueError` if omitted. Taylor polynomials are accurate only well inside their radius of convergence around the interval center (`sigmoid`'s converges within $\pi$ and `tanh`'s within $\pi/2$; degree-8 Taylor for `sigmoid` on `(-10, 10)` gives `-1918` at `10`).
 
 ## Intervals, clipping and admissibility
 
-**Intervals.** Decor's sin, cos, tan and cot take any input (tan and cot away from the poles), and Decor's inv any
-admissible divisor ($2^{-(F-12)} \le \lvert x \rvert \le 2^{K-F-2}$). The other functions are evaluated on an interval
-$[a, b]$:
+### Default intervals
 
-| Function | Decor and auto default, F = 32 | Decor and auto default, F = 64 | Chebyshev and Fourier default |
+Decor's `sin`, `cos`, `tan`, and `cot` accept any input (away from poles for `tan`/`cot`), and Decor's `inv` accepts any admissible divisor ($2^{-(F-12)} \le \lvert x \rvert \le 2^{K-F-2}$). Other functions operate on $[a, b]$:
+
+| Function | Decor / `"auto"` ($F = 32$) | Decor / `"auto"` ($F = 64$) | Chebyshev / Fourier |
 |---|---|---|---|
-| exp | (−8, 8) | (−20, 20) | (−8, 8) |
-| sigmoid | (−10, 10) | (−15, 15) | (−10, 10) |
-| tanh | (−5, 5) | (−8, 8) | (−5, 5) |
-| sinh, cosh | (−5, 5) | (−8, 8) | (−5, 5) |
-| sin, cos | any input | any input | (−π, π) |
-| tan | any input (away from the poles) | the same | (−1.2, 1.2) |
-| cot | any input (away from the poles) | the same | (0.4, 2.7) |
-| inv | any admissible divisor | the same | (0.5, 8) |
-| log | — | — | (0.5, 8) |
-| erf | — | — | (−4, 4) |
+| `exp` | `(-8, 8)` | `(-20, 20)` | `(-8, 8)` |
+| `sigmoid` | `(-10, 10)` | `(-15, 15)` | `(-10, 10)` |
+| `tanh` | `(-5, 5)` | `(-8, 8)` | `(-5, 5)` |
+| `sinh`, `cosh` | `(-5, 5)` | `(-8, 8)` | `(-5, 5)` |
+| `sin`, `cos` | Any input | Any input | $(-\pi, \pi)$ |
+| `tan` | Any input (off poles) | Any input (off poles) | `(-1.2, 1.2)` |
+| `cot` | Any input (off poles) | Any input (off poles) | `(0.4, 2.7)` |
+| `inv` | Any admissible divisor | Any admissible divisor | `(0.5, 8)` |
+| `log` | — | — | `(0.5, 8)` |
+| `erf` | — | — | `(-4, 4)` |
 
-**Inputs outside the interval** give different results by method:
+### Inputs outside the interval
 
-- Decor's bounded functions and the Taylor method give $f(x - kp)$ on the secure types, for the decomposition's period
-  $p \approx b - a$ (for example, sigmoid(10.5) on (−10, 10) gives $7.5 \times 10^{-5}$). Plaintext types and MPP
-  partitions in the clear give $f(x)$.
-- Chebyshev extrapolates its polynomial: its interpolant of erf on (−4, 4) gives −43 at 5.
-- Fourier repeats with period $b - a$.
-- `"auto"` behaves as the method it runs: as Decor on ring shares, as Chebyshev on field shares.
+When `clip=False`, out-of-range inputs behave differently by method:
 
-`clip=True` clips the input to the interval first, on every type, and makes the results agree. It costs one comparison
-and one product: 9 rounds on the ring and 12 on the field.
+- **Decor & Taylor:** Secure types wrap modulo the decomposition period $p \approx b - a$, returning $f(x - kp)$ (e.g., `sigmoid(10.5)` on `(-10, 10)` yields $7.5 \times 10^{-5}$). Plaintext types and plaintext `MPP` partitions return $f(x)$.
+- **Chebyshev:** Extrapolates the polynomial outside $[a, b]$ (e.g., `erf` on `(-4, 4)` yields `-43` at `5`).
+- **Fourier:** Repeats periodically with period $b - a$.
+- **`"auto"`:** Behaves like Decor on ring shares and like Chebyshev on field shares.
 
-**Admissibility.** Before any communication, every party runs the same public checks on the function, interval,
-degree and tolerance. A failed check raises `ValueError`. The checks:
+Pass `clip=True` to clamp inputs to $[a, b]$ before evaluation so all types agree. Clipping costs one comparison and one multiplication (9 rounds on the ring, 12 on the field).
 
-- Decor (and `"auto"`, on both moduli): every value the protocol encodes must fit the fixed-point range; sigmoid's and tanh's denominators must stay
-  above the division's smallest divisor; and the worst-case error bound `decor_error_bound(func, interval)` must stay
-  within `tolerance` times $\max(1, \max \lvert f \rvert)$ on the interval. The default tolerance is
-  `DECOR_TOLERANCE` $= 2^{-(F/2 - 4)}$ ($2^{-12}$ at F = 32).
-- Chebyshev: Clenshaw's intermediates, $2 \sum_k (k + 1)|c_k|$, must stay below the fixed-point range.
-- Fourier: the sum of the coefficients must stay in range.
+### Admissibility checks
 
-The widest admitted symmetric intervals at F = 32 are about $b < 14.3$ for exp, $b < 11.1$ for sinh and cosh,
-$b \lesssim 12.3$ for sigmoid and $b \lesssim 6.5$ for tanh. See [Troubleshooting](../deployment/troubleshooting.md#a-nonlinear-function-refuses-an-interval-or-a-degree) for the
-messages.
+Before any communication, every party validates the public parameters (`func`, `interval`, `degree`, `tolerance`) and raises `ValueError` on invalid settings. Note that these checks verify fixed-point range bounds, not distance from $f$ (so Taylor or Fourier on a poorly chosen interval will not be rejected):
+
+- **Decor and `"auto"` (both moduli):** Every encoded intermediate value must fit in the fixed-point range; `sigmoid` and `tanh` denominators must stay above the minimum divisor; and `decor_error_bound(func, interval)` must not exceed `tolerance * max(1, max |f|)` (default `DECOR_TOLERANCE` $= 2^{-(F/2 - 4)}$, or $2^{-12}$ at $F = 32$).
+- **Chebyshev:** Clenshaw intermediates $2 \sum_k (k + 1)\lvert c_k \rvert$ must fit in the fixed-point range.
+- **Fourier:** The sum of coefficients must fit in range.
+
+At $F = 32$, the widest symmetric intervals admitted by Decor are roughly $b < 14.3$ (`exp`), $b < 11.1$ (`sinh`, `cosh`), $b \lesssim 12.3$ (`sigmoid`), and $b \lesssim 6.5$ (`tanh`). See [Troubleshooting](../deployment/troubleshooting.md#a-nonlinear-function-refuses-an-interval-or-a-degree) for error messages.
 
 ## Precision
 
-Decor's error comes from the fixed-point encodings (units of $2^{-F}$) and from the plaintext evaluations of its
-terms in double precision ($2^{-52}$ of their size). It depends on the build's fractional bits F and on the interval's
-width, not on a degree. At F = 32 the encodings dominate; at F = 64 the double-precision evaluations do, so the
-256-bit build gains about 4 to 6 decimal digits, not 9.
+Decor's error comes from fixed-point encoding ($2^{-F}$) and double-precision term evaluation ($2^{-52}$ of term magnitude). It depends on $F$ and the interval width, not on a polynomial degree. At $F = 32$, encoding error dominates; at $F = 64$, double precision dominates, so the 256-bit build gains 4–6 decimal digits rather than 9.
 
-| Build (`MPC_INT_SIZE`) | F | Field / ring bits |
+| Build (`MPC_INT_SIZE`) | Fractional bits ($F$) | Field / ring bits ($L$) |
 |---|---|---|
-| 128 | 32 | 127 |
-| 192 (default) | 32 | 174 |
-| 256 | 64 | 251 |
+| `128` | `32` | `127` |
+| `192` *(default)* | `32` | `174` |
+| `256` | `64` | `251` |
 
-Errors at F = 32 (default intervals; measured: the largest absolute error against double precision over 400 to 1,000
-random points, on the ring and on the field) and the worst-case bounds the admissibility check uses at both precisions
-(`decor_error_bound`, `trig_error_bound`; F = 64 on its own default intervals):
+**Absolute error on default intervals** (at $F = 32$: max measured error vs. double precision over 400–1,000 random points alongside worst-case admissibility bounds `decor_error_bound` / `trig_error_bound`; at $F = 64$: worst-case bounds on the $F = 64$ default intervals):
 
-| Function | F = 32: interval | measured | bound | F = 64: interval | bound |
+| Function | $F = 32$ interval | $F = 32$ measured | $F = 32$ bound | $F = 64$ interval | $F = 64$ bound |
 |---|---|---|---|---|---|
-| sin, cos | any $\lvert x \rvert \le 100$ | $2 \times 10^{-9}$ to $1.2 \times 10^{-8}$ | $3.9 \times 10^{-8}$ | any $\lvert x \rvert \le 100$ | $2.5 \times 10^{-14}$ |
-| exp | (−8, 8) | $3.5 \times 10^{-5}$ | $4.9 \times 10^{-5}$ | (−20, 20) | $1.7 \times 10^{-5}$ |
-| sigmoid | (−10, 10) | $5.3 \times 10^{-6}$ | $2.6 \times 10^{-5}$ | (−15, 15) | $1.5 \times 10^{-9}$ |
-| tanh | (−5, 5) | $4.3 \times 10^{-6}$ | $1.3 \times 10^{-5}$ | (−8, 8) | $2.0 \times 10^{-9}$ |
-| sinh, cosh | (−5, 5) | $1.6 \times 10^{-6}$ | $5.3 \times 10^{-6}$ | (−8, 8) | $2.9 \times 10^{-6}$ |
+| `sin`, `cos` | $\lvert x \rvert \le 100$ | $2 \times 10^{-9}$ – $1.2 \times 10^{-8}$ | $3.9 \times 10^{-8}$ | $\lvert x \rvert \le 100$ | $2.5 \times 10^{-14}$ |
+| `exp` | `(-8, 8)` | $3.5 \times 10^{-5}$ | $4.9 \times 10^{-5}$ | `(-20, 20)` | $1.7 \times 10^{-5}$ |
+| `sigmoid` | `(-10, 10)` | $5.3 \times 10^{-6}$ | $2.6 \times 10^{-5}$ | `(-15, 15)` | $1.5 \times 10^{-9}$ |
+| `tanh` | `(-5, 5)` | $4.3 \times 10^{-6}$ | $1.3 \times 10^{-5}$ | `(-8, 8)` | $2.0 \times 10^{-9}$ |
+| `sinh`, `cosh` | `(-5, 5)` | $1.6 \times 10^{-6}$ | $5.3 \times 10^{-6}$ | `(-8, 8)` | $2.9 \times 10^{-6}$ |
 
-The errors are absolute and about the same over the whole interval: the dealer's terms reach the size of the
-function's largest values whatever $x$ is. exp's error is therefore relative to $e^b$, the interval's maximum, not to
-$e^x$: $e^{-7.9}$ on (−8, 8) carries the same $3.4 \times 10^{-5}$ as $e^{7.9}$, 9% of its value. Choose the
-narrowest interval that holds the inputs. sinh and cosh lose more on wide intervals, because the addition theorem's two
-terms grow to about $\cosh(2b)\cosh(b)$ before they cancel. At F = 64 the default intervals are wider; on the F = 32
-intervals the 256-bit bounds are $4 \times 10^{-11}$ (exp), $10^{-11}$ (sigmoid), $5 \times 10^{-12}$ (tanh) and
-$4 \times 10^{-10}$ (sinh, cosh). The F = 64 figures are bounds, not measurements.
-
-A Chebyshev interpolant adds its interpolation error: degree 20 gives about $2 \times 10^{-4}$ for erf on (−4, 4), and
-it cannot follow a function that oscillates many times on the interval. Taylor and Fourier add theirs, which depends
-on the interval as described above.
+- **Keep intervals tight:** Errors are absolute across the whole interval because dealer terms scale with the function's maximum on $[a, b]$. For `exp`, error scales with $e^b$, not $e^x$: on `(-8, 8)`, $e^{-7.9}$ carries the same $3.4 \times 10^{-5}$ absolute error as $e^{7.9}$ (9% relative error).
+- **`sinh` and `cosh`:** Lose extra precision on wide intervals because addition-theorem terms grow as $\cosh(2b)\cosh(b)$ before canceling.
+- **256-bit bounds on $F = 32$ intervals:** Evaluating on the narrower $F = 32$ intervals at $F = 64$ gives bounds of $4 \times 10^{-11}$ (`exp`), $10^{-11}$ (`sigmoid`), $5 \times 10^{-12}$ (`tanh`), and $4 \times 10^{-10}$ (`sinh`, `cosh`).
+- **Approximation methods:** Chebyshev adds interpolation error (e.g., $\approx 2 \times 10^{-4}$ for degree-20 `erf` on `(-4, 4)`) and cannot track functions with many oscillations on the interval.
 
 ## Cost
 
-Rounds and time per call on 1,000 elements, 3 parties on one machine (release build, default 192-bit build), as
-the [benchmark suite](../developers/testing.md#benchmarks) measures them:
+Measured per call on 1,000 elements with 3 parties on one machine (release build, 192-bit shares; see [Benchmarks](../developers/testing.md#benchmarks)):
 
-| Function | Rounds, ring | Rounds, field | Time, ring | Time, field |
+| Function / Method | Rounds (ring) | Rounds (field) | Time (ring) | Time (field) |
 |---|---|---|---|---|
-| sin, cos | 3 | 3 | 1.0–1.1 ms | 1.2–1.3 ms |
-| exp (−8, 8) | 10 | 10 | 2.1 ms | 2.3 ms |
-| sinh, cosh (−5, 5) | 10 | 10 | 2.6–2.9 ms | 2.6–2.9 ms |
-| polynomial, degree 3 | 10 | 10 | 2.7 ms | 3.1 ms |
-| sigmoid, tanh (Decor) | 51 | 121 | 12 ms | 427 ms |
-| sigmoid, tanh (`"auto"`, the default: Decor on the ring, degrees 35 and 39 on the field) | 51 | 72, 80 | 12 ms | 14.5 ms, 16.3 ms |
-| tan, cot | 54 | 113 | 13–19 ms | 418–421 ms |
+| `sin`, `cos` | 3 | 3 | 1.0–1.1 ms | 1.2–1.3 ms |
+| `exp` on `(-8, 8)` | 10 | 10 | 2.1 ms | 2.3 ms |
+| `sinh`, `cosh` on `(-5, 5)` | 10 | 10 | 2.6–2.9 ms | 2.6–2.9 ms |
+| `polynomial`, degree 3 | 10 | 10 | 2.7 ms | 3.1 ms |
+| `sigmoid`, `tanh` (`"decor"`) | 51 | 121 | 12 ms | 427 ms |
+| `sigmoid`, `tanh` (`"auto"` default) | 51 | 72 / 80 | 12 ms | 14.5 ms / 16.3 ms |
+| `tan`, `cot` | 54 | 113 | 13–19 ms | 418–421 ms |
 | Chebyshev, degree $d$ (Clenshaw) | $2d + 2$ | $2d + 2$ | 3.9 ms ($d = 10$) | 4.7 ms ($d = 10$) |
-| Chebyshev sigmoid matching Decor's measured error (degree 40 on (−10, 10)) | 82 | 82 | 13.7 ms | 16.7 ms |
-| Chebyshev tanh matching Decor's measured error (degree 44 on (−5, 5)) | 90 | 90 | 15.2 ms | 18.1 ms |
+| Chebyshev `sigmoid`, degree 40 on `(-10, 10)` | 82 | 82 | 13.7 ms | 16.7 ms |
+| Chebyshev `tanh`, degree 44 on `(-5, 5)` | 90 | 90 | 15.2 ms | 18.1 ms |
 
-On one machine, round counts barely show; across a network with latency, they dominate. Accuracy differs as well:
-Decor's sigmoid on (−10, 10) is within $5.3 \times 10^{-6}$ of the function, the default degree-20 interpolant within
-$1.8 \times 10^{-3}$, the degree-10 one on (−8, 8) within $1.7 \times 10^{-2}$. At equal accuracy (degree 40, $3.9 \times
-10^{-6}$; tanh degree 44) Chebyshev costs about 4% of Decor's time on the field, and Decor 78–86% of Chebyshev's on the
-ring. `"auto"`'s field interpolants match Decor's error bound rather than its measured error (degrees 35 and 39; measured
-$8.8 \times 10^{-6}$ and $5.1 \times 10^{-6}$, within the bounds $2.6 \times 10^{-5}$ and $1.3 \times 10^{-5}$), at about 3.5% of
-Decor's field time.
+On one machine, round counts barely show; over a network with latency, rounds dominate runtime.
+
+**Accuracy vs. speed trade-offs:**
+
+- On `(-10, 10)`, Decor's `sigmoid` achieves $5.3 \times 10^{-6}$ measured error, compared to $1.8 \times 10^{-3}$ for degree-20 Chebyshev and $1.7 \times 10^{-2}$ for degree-10 on `(-8, 8)`.
+- To match Decor's accuracy, Chebyshev needs degree 40 (`sigmoid`, $3.9 \times 10^{-6}$) or 44 (`tanh`). At equal accuracy, Chebyshev takes ~4% of Decor's time on the field, while Decor takes 78–86% of Chebyshev's time on the ring.
+- `"auto"` matches Decor's *error bound* on the field (degrees 35 and 39, measured errors $8.8 \times 10^{-6}$ and $5.1 \times 10^{-6}$) in ~3.5% of Decor's field time.
 
 ## Ring or field
 
-Sequre runs MPC on the ring $\mathbb{Z}_{2^L}$ by default, or on a prime field with `--use-field`. Every nonlinear
-function works on both and gives the same results within the errors above.
+Every nonlinear function works on both the default ring $\mathbb{Z}_{2^L}$ and the prime field (`--use-field`) within the error bounds above:
 
-- exp, sinh, cosh, sin, cos and polynomials cost the same on both.
-- The dividing functions (sigmoid, tanh, tan, cot, inv, softmax) use Decor's division on the ring and Sequre's field
-  division on the field, which takes about 35 times longer. sigmoid's and tanh's default, `"auto"`, therefore runs a
-  Chebyshev interpolant within Decor's error bound on field shares (72 rounds for sigmoid and 80 for tanh at F = 32,
-  against Decor's 121).
-- Comparisons (and so `clip=True`, the softmax maximum, and the comparison-based activations) are about 35 times faster
-  on the ring.
+- **`exp`, `sinh`, `cosh`, `sin`, `cos`, `polynomial`:** Same cost on both moduli.
+- **Dividing functions (`sigmoid`, `tanh`, `tan`, `cot`, `inv`, `softmax`):** Use Decor's division on the ring and field division on the field (~35× slower). That is why `"auto"` switches `sigmoid` and `tanh` to Chebyshev on the field (72 and 80 rounds vs. Decor's 121).
+- **Comparisons (`clip=True`, `softmax` max, comparison-based activations):** Roughly 35× faster on the ring.
 
 ## Secure types
 
-| Type | How it is evaluated |
+| Type | Evaluation behaviour |
 |---|---|
-| `float`, lists, `ndarray` | in the clear, in double precision |
-| `Sharetensor` | the method's protocol |
-| public `Sharetensor` (after `publish`) | in the clear at every compute party, like an `ndarray`; the result stays public |
-| `MPP` | locally, when every compute party holds its partition in the clear (one round to check); otherwise through MPC (`via_mpc`) |
-| `MPA` | through MPC (additive shares: no local shortcut) |
-| `MPU` | as its MPP or MPA |
-| `Ciphertensor` | through MPC, once per compute party's ciphertexts |
+| `float`, `list`, `ndarray` | Plaintext double precision |
+| `Sharetensor` | Runs the chosen method's MPC protocol |
+| Public `Sharetensor` (after `publish`) | Runs in plaintext at each compute party; result stays public |
+| `MPP` | Locally in the clear if all compute parties hold plaintext (1 agreement round); otherwise via MPC (`via_mpc`) |
+| `MPA` | Always via MPC (no local shortcut on additive shares) |
+| `MPU` | Delegates to its underlying `MPP` or `MPA` |
+| `Ciphertensor` | Via MPC, once per compute party's ciphertexts |
 
-Chebyshev without `clip` runs Clenshaw's recurrence on the input's own arithmetic for every type but plain lists and
-public Sharetensors (for example, homomorphically on encrypted MPP partitions). `"auto"` evaluates MPP, MPA, MPU and
-Ciphertensor through MPC (MPP partitions in the clear locally) on the default MPC modulus: Decor on the ring (the
-default), the interpolant with `--use-field`.
+*(Without `clip=True`, `"chebyshev"` evaluates Clenshaw's recurrence directly in the input's arithmetic, such as homomorphically on encrypted `MPP` partitions. `"auto"` evaluates `MPP`, `MPA`, `MPU`, and `Ciphertensor` via MPC, except plaintext `MPP`s, using Decor on the ring and Chebyshev on `--use-field`.)*
 
 ## In the machine-learning library
 
-The neural-network activations, `Dense` layers and `LogReg` take a `method` (`"decor"` or `"chebyshev"`) and pass it
-to this API. The activations and `Dense` default to Chebyshev (pass `method="decor"` for
-activations that are exact up to the fixed-point encodings: sin and cos for any input). Binary `LogReg` picks by the
-shares' modulus at each call (`LogReg.method_for`): Decor on ring Sharetensors (where Decor admits the interval),
-Chebyshev on field Sharetensors, in the clear and on the multiparty types; the GWAS application does the same. Multinomial `LogReg` defaults to Decor,
-which is faster for the softmax on both moduli. The cross-entropy losses take no method: their log
-is a Chebyshev start refined through Decor's exp, and their derivatives divide with Decor's division on the ring and
-the field's division on the field. See [Machine learning](learn.md).
+Neural-network activations, `Dense` layers, and `LogReg` accept `method` (`"decor"` or `"chebyshev"`):
 
-The choice matters most on the field, where Decor's sigmoid and tanh divide with the field's division. Training time
-on Sharetensors, 3 parties on one machine:
+- **Activations and `Dense`:** Default to `"chebyshev"`. Pass `method="decor"` for fixed-point-exact activations (`sin` and `cos` accept any input).
+- **Binary `LogReg` (and GWAS):** Selects per call via `LogReg.method_for`: `"decor"` on ring `Sharetensor`s (when Decor admits the interval), and `"chebyshev"` on field `Sharetensor`s, plaintext, and multiparty types.
+- **Multinomial `LogReg`:** Defaults to `"decor"`, which is faster for `softmax` on both moduli.
+- **Cross-entropy losses:** Do not take `method`; their `log` refines a Chebyshev start via Decor's `exp`, and derivatives use the modulus's native division.
 
-| Model | Decor, field | Chebyshev, field | Decor, ring | Chebyshev, ring |
+See [Machine learning](learn.md) for details. Benchmark training times on `Sharetensor`s (3 parties, local):
+
+| Model | Decor (field) | Chebyshev (field) | Decor (ring) | Chebyshev (ring) |
 |---|---|---|---|---|
-| Neural network, 64 x 8 (tanh 16 + sigmoid, binary cross-entropy, 2 epochs) | 1.27 s | 0.38 s | 0.053 s | 0.048 s |
-| GWAS logistic association, 64 individuals x 3 SNPs (a binary logistic regression per SNP, 10 epochs) | 1.82 s | 0.53 s | 0.14 s | 0.16 s |
-| Multinomial logistic regression, 256 x 8, 3 classes (5 epochs) | 1.12 s | 1.16 s | 0.065 s | 0.135 s |
-
-On the field Chebyshev is the cheaper method for the networks and the binary regression, by about 3.2 to 3.4 times. On
-the ring the cheaper method depends on the model: Decor takes about 10% more for the network (323 rounds against 287),
-11% less for the binary regression and 52% less for the softmax regression, and it is the exact one. Hence the defaults:
-Chebyshev for the network on both moduli, Decor for the softmax regression on both, and each modulus's cheaper method
-for the binary regression and the GWAS application.
+| Neural net, 64 × 8 (`tanh` 16 + `sigmoid`, BCE, 2 epochs) | 1.27 s | 0.38 s | 0.053 s | 0.048 s |
+| GWAS logistic, 64 × 3 SNPs (binary `LogReg`/SNP, 10 epochs) | 1.82 s | 0.53 s | 0.14 s | 0.16 s |
+| Multinomial `LogReg`, 256 × 8, 3 classes (5 epochs) | 1.12 s | 1.16 s | 0.065 s | 0.135 s |
 
 ## The Decor package
 
 _Defined in `stdlib/sequre/decor/`_
 
-The protocols behind the `"decor"` method, for direct use on fixed-point `Sharetensor`s:
+Low-level Decor protocols for direct use on fixed-point `Sharetensor`s (all refuse to run inside `mpc.delayed_truncation()`):
 
 | Function | Description |
 |---|---|
-| `via_decor(mpc, x, func, interval=(0, 0), coeffs=[], clip=False, tolerance=DECOR_TOLERANCE)` | exp, sinh, cosh, sigmoid, tanh or a polynomial (`coeffs`, constant first) on an interval; sin, cos, tan, cot for any input |
-| `via_decor_trig(mpc, x, func)` | sin, cos, tan or cot (radians, any input) |
-| `via_decor_sincos(mpc, x, scale=1.0)`, `via_decor_sinhcosh(mpc, x, interval, tolerance=DECOR_TOLERANCE)` | both functions from one opening (`scale` multiplies the argument inside the protocol) |
-| `decor_div(mpc, x, y, niter=DECOR_DIV_DEFAULT_NITER, sign_check=True)`, `decor_mul_inv(mpc, b, niter=DECOR_DIV_DEFAULT_NITER, sign_check=True)` | Decor's division on the ring (the sign test, the ring normalizer, Goldschmidt iterations, 4 at F = 32 and 5 at F = 64; `sign_check=False` for divisors known to be positive); the field's division on the field. Admissible divisors: $2^{-(F-12)} \le \lvert b \rvert \le 2^{K-F-2}$ |
-| `decor_gt(mpc, x, y)`, `ring_gt(mpc, x, y, bits)` | $[x > y]$ from the sign of $x - y$ over the ring's low `bits` bits: valid while $\lvert x - y \rvert < 2^{\text{bits} - 1}$ raw units (`bits` = K + 1 covers any two fixed-point values). `decor_gt` uses F + 1 bits: only for $\lvert x - y \rvert < 1$ (Decor's internal select); beyond, it is wrong. On the field both are the field comparison (`bits` ignored) |
-| `via_fourier(mpc, x, op, interval, degree, node_count=1000)` | the degree-`degree` Fourier series of a plaintext `op` through Decor's trigonometric decomposition |
-| `via_taylor(mpc, x, func, interval, degree, evaluation="decor", tolerance=DECOR_TOLERANCE)` | the Taylor polynomial around the interval's centre, by Decor's polynomial decomposition (`"naive"`: secure powers, refused before any round when the powers leave the fixed-point range or the estimated error exceeds `tolerance`; it grows like $2^{-F} r^{\text{degree}}$ for half-widths $r > 1$) |
-| `decor_error_bound(func, interval=(0, 0), coeffs=[])`, `trig_error_bound(x)` | the worst-case error the admissibility check uses |
-| `modulo_float(mpc, x, period)` | `x` reduced modulo a public period share by share, up to a multiple of the period below $n_{cp}$ periods: for periodic functions of that period only (ring shares) |
-
-The protocols refuse to run inside `mpc.delayed_truncation()`.
+| `via_decor(mpc, x, func, interval=(0, 0), coeffs=[], clip=False, tolerance=DECOR_TOLERANCE)` | Evaluate `exp`, `sinh`, `cosh`, `sigmoid`, `tanh`, or a polynomial (`coeffs`, constant term first) on an interval; or `sin`, `cos`, `tan`, `cot` on any input |
+| `via_decor_trig(mpc, x, func)` | Evaluate `sin`, `cos`, `tan`, or `cot` on any radian input |
+| `via_decor_sincos(mpc, x, scale=1.0)` | Compute both `sin` and `cos` from one opening (`scale` multiplies `x` inside the protocol) |
+| `via_decor_sinhcosh(mpc, x, interval, tolerance=DECOR_TOLERANCE)` | Compute both `sinh` and `cosh` from one opening |
+| `decor_div(mpc, x, y, niter=DECOR_DIV_DEFAULT_NITER, sign_check=True)` | Decor division on the ring (Goldschmidt, 4 iters at $F=32$, 5 at $F=64$; `sign_check=False` if positive) or field division on the field. Divisors: $2^{-(F-12)} \le \lvert y \rvert \le 2^{K-F-2}$ |
+| `decor_mul_inv(mpc, b, niter=DECOR_DIV_DEFAULT_NITER, sign_check=True)` | Decor multiplicative inverse ($1 / b$) under the same rules as `decor_div` |
+| `decor_gt(mpc, x, y)` | Fast $[x > y]$ using $F + 1$ bits on the ring (only valid when $\lvert x - y \rvert < 1$, for Decor's internal select; full field comparison on the field) |
+| `ring_gt(mpc, x, y, bits)` | $[x > y]$ over the ring's low `bits` bits (valid while $\lvert x - y \rvert < 2^{\text{bits}-1}$ raw units; `bits = K + 1` covers any two fixed-point values). Ignores `bits` on the field |
+| `via_fourier(mpc, x, op, interval, degree, node_count=1000)` | Degree-`degree` Fourier series of plaintext `op` via Decor's trig decomposition |
+| `via_taylor(mpc, x, func, interval, degree, evaluation="decor", tolerance=DECOR_TOLERANCE)` | Taylor polynomial around the interval center via Decor (`"naive"` uses secure powers, rejecting out-of-range powers or error above `tolerance`) |
+| `decor_error_bound(func, interval=(0, 0), coeffs=[])` | Worst-case error bound used by admissibility checks |
+| `trig_error_bound(x)` | Worst-case trigonometric error bound used by admissibility checks |
+| `modulo_float(mpc, x, period)` | Reduce ring share `x` modulo public `period` share-by-share (valid up to $< n_{cp}$ periods, for periodic functions only) |

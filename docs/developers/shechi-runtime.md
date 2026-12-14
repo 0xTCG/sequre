@@ -1,6 +1,6 @@
 # Shechi runtime
 
-The `MPCMHE` class in `stdlib/sequre/mpc/mhe.codon` is the runtime engine for **Multiparty Homomorphic Encryption** in Shechi. It orchestrates collective key generation, encryption, decryption, bootstrapping, and protocol switching between HE and MPC worlds.
+`MPCMHE` in `stdlib/sequre/mpc/mhe.codon` is Shechi's runtime engine for **Multiparty Homomorphic Encryption (MHE)**. It orchestrates collective key generation, encryption, decryption, collective bootstrapping, and HE ↔ MPC switching.
 
 ## Architecture
 
@@ -18,31 +18,31 @@ MPCMHE[TP]
 └── randomness: MPCRandomness
 ```
 
-## CryptoParams
+## `CryptoParams`
 
-`CryptoParams` bundles all CKKS scheme objects for one party:
+`CryptoParams` holds one party's CKKS objects:
 
 | Field | Type | Description |
 |---|---|---|
-| `sk_shard` | `SecretKey` | This party's secret-key share (party 0 holds a zero polynomial) |
+| `sk_shard` | `SecretKey` | Party's secret-key share (CP0 holds a zero polynomial) |
 | `pk` | `PublicKey` | Collectively generated public key |
 | `rlk` | `RelinearizationKey` | Collectively generated relinearization key |
 | `rotks` | `RotationKeySet` | Collectively generated rotation keys |
 | `params` | `Parameters` | CKKS parameter set (ring degree, moduli, scale) |
 | `encoder` | `EncoderComplex128` | CKKS complex encoder |
 | `encryptor` | `PkEncryptor` | Public-key encryptor |
-| `decryptor` | `Decryptor` | Partial decryptor (using `sk_shard`) |
+| `decryptor` | `Decryptor` | Partial decryptor using `sk_shard` |
 | `evaluator` | `Evaluator` | HE evaluator (add, mul, rotate, rescale) |
 
-## Collective Key Generation
+## Collective key generation
 
 `collective_init(params, prec)` runs the distributed setup:
 
-1. **Secret key**: Each CP generates an independent `sk_shard`. CP0 holds a zero polynomial.
-2. **Public key**: `_collective_pub_key_gen` — each party produces a CKG share from its `sk_shard` + common reference polynomial (CRP). Shares are aggregated to form a single `pk`.
-3. **Relinearization key**: `_collective_relin_key_gen` — similar round with RKG shares.
-4. **Rotation keys**: `_collective_rot_key_gen` — one RTG round per rotation index. Results are cached in debug mode (`_internal_mhe_rtks_*`).
-5. **Refresh protocol**: Initialized for later collective bootstrapping.
+1. **Secret key:** Each compute party generates an independent `sk_shard`; CP0 sets a zero polynomial.
+2. **Public key (`_collective_pub_key_gen`):** Each party computes a CKG share from `sk_shard` and the common reference polynomial (CRP); shares sum to `pk`.
+3. **Relinearization key (`_collective_relin_key_gen`):** Combines RKG shares across two rounds.
+4. **Rotation keys (`_collective_rot_key_gen`):** Runs one RTG round per rotation index (cached in debug mode under `_internal_mhe_rtks_*`).
+5. **Refresh protocol:** Initializes collective bootstrapping.
 
 ```python
 def collective_init(self, params, prec):
@@ -56,108 +56,97 @@ def collective_init(self, params, prec):
     self.crypto_params.initialize(sk_shard, pk, rlk, rtks, prec)
 ```
 
-## Encryption & Decryption
+## Encryption and decryption
 
 ### `enc_vector[T](values, level=-1, scale=0.0) -> list[T]`
 
-Encodes and encrypts a flat list of values into a list of CKKS ciphertexts (or plaintexts). Values are chunked by `slots` (number of CKKS slots per ciphertext), at the top level and the default scale, or at `level` and `scale` where given: `Ciphertensor` encodes a public operand of an addition at its receiving ciphertext's level and scale.
+Chunks a flat list by `slots` and encodes/encrypts it into `list[Ciphertext]` (`T = Ciphertext`) or encodes only into `list[Plaintext]` (`T = Plaintext`). By default it uses the top level and default scale; passing `level` and `scale` targets a specific ciphertext's level and scale (used by `Ciphertensor` when adding public operands without extra rescales).
 
-- `T = Ciphertext` → encrypt via public key
-- `T = Plaintext` → encode only (no encryption)
+### `decrypt(x, source_pid=-2) -> list[Plaintext]`
 
-### `decrypt(x, source_pid) -> list[Plaintext]`
+Runs collective decryption across the compute parties (CP0 holds a zero key share and never participates; `source_pid = 0` raises an error):
 
-Collective decryption. Behaviour depends on `source_pid`:
-
-| `source_pid` | Meaning |
+| `source_pid` | Behaviour |
 |---|---|
-| `-2` (default) | Every compute party gets the plaintexts of its own ciphertexts, and no other party learns them. Each compute party sends the others the `c1` polynomial of each of its ciphertexts (never `c0`); each answers with its PCKS decryption share $s_i \cdot c_1 + e_i$ (smudged, `SEQURE_SIGMA_SMUDGE`), sent to that holder only; the holder adds its own $s \cdot c_1$ and $c_0$. Every compute party takes both rounds, whatever it holds (an empty list included) |
-| `>= 1` | Decrypt the ciphertexts held by that compute party for every compute party (its list is broadcast once, so the others' lists do not matter) |
-| `-1` | Ciphertexts already the same at every compute party (an aggregate), decrypted for every compute party |
+| `-2` *(default)* | **Per-party private decryption:** Each compute party sends only the `c1` polynomials of its ciphertexts (never `c0`) and receives smudged PCKS shares $s_i \cdot c_1 + e_i$ (`SEQURE_SIGMA_SMUDGE`) back. Every compute party must take both rounds, passing `[]` if it holds nothing. |
+| `>= 1` | **Targeted broadcast:** Broadcasts compute party `source_pid`'s ciphertexts and decrypts them for all compute parties (others' `x` are ignored). |
+| `-1` | **Broadcast / aggregate:** Decrypts ciphertexts already identical at every compute party for all compute parties. |
 
-CP0 holds a zero key share and takes no part; `source_pid = 0` is an error.
+### `reveal[dtype](x, source_pid=-2) -> list[dtype]`
 
-### `reveal[dtype](x, source_pid) -> list[dtype]`
+Convenience wrapper combining `decrypt` and `decode`.
 
-Convenience: decrypt + decode in one call.
+## HE operations
 
-## HE Operations
-
-All operations come in **in-place** (`i*`) and **copying** variants:
+Every operation provides **in-place** (`i*`) and **copying** variants:
 
 | Method | Operation |
 |---|---|
-| `iadd` / `add` | CT + CT element-wise add |
-| `isub` / `sub` | CT − CT element-wise subtract |
-| `imul` / `mul` | CT × CT/PT multiply (with automatic relinearization & refresh) |
-| `iadd_const` / `add_const` | CT + scalar |
-| `imul_const` / `mul_const` | CT × scalar |
-| `irotate` / `rotate` | Galois rotation by `k` positions |
-| `shift` | Slot-level shift with masking (handles cross-ciphertext boundaries) |
-| `reduce_add` | Sum across slots within each ciphertext |
+| `iadd` / `add` | Ciphertext + ciphertext element-wise addition |
+| `isub` / `sub` | Ciphertext − ciphertext element-wise subtraction |
+| `imul` / `mul` | Ciphertext × ciphertext/plaintext multiplication (auto-relinearizes and refreshes) |
+| `iadd_const` / `add_const` | Ciphertext + scalar |
+| `imul_const` / `mul_const` | Ciphertext × scalar |
+| `irotate` / `rotate` | Galois slot rotation by `k` positions |
+| `shift` | Cross-ciphertext slot shift with masking |
+| `reduce_add` | Sum slots within each ciphertext |
 | `ineg` / `neg` | Negate |
 
 ### Rotation strategy
 
-`irotate` uses direct rotation keys when `k <= LATTISEQ_ROTATION_KEYS_COUNT`. For larger `k`, it falls back to `irotate_butterfly` — a logarithmic decomposition using power-of-2 rotations:
+`irotate` uses direct rotation keys when `k <= LATTISEQ_ROTATION_KEYS_COUNT`. For larger shifts, `irotate_butterfly` decomposes `k` into powers of two:
 
 ```
-k = 13 → binary 1101 → rotations by 1, 4, 8
+k = 13  →  binary 1101  →  rotations by 1, 4, 8
 ```
 
-## Refresh & Bootstrap
+## Refresh and bootstrap
 
-`refresh(x)` manages the CKKS noise budget:
+`refresh(x)` restores a ciphertext's multiplicative depth:
 
-1. **Rescale** — bring ciphertexts to default scale
-2. **Bootstrap** — if any ciphertext's level is at or below `bootstrap_min_level`, run collective bootstrapping
+1. **Rescale** ciphertexts to the default scale.
+2. **Bootstrap** collectively via dCKKS `RefreshProtocol` if any ciphertext's level is $\le$ `bootstrap_min_level`:
+    - Each party computes a masked `RefreshShare` using its `sk_shard`.
+    - The hub aggregates shares to produce a refreshed ciphertext at `max_level`.
 
-The collective bootstrap uses the dCKKS `RefreshProtocol`:
-
-- Each party generates a `RefreshShare` from its `sk_shard`
-- Shares are aggregated at the hub party
-- The hub produces a refreshed ciphertext at `max_level`
-
-The `bootstrap_min_level` and `bootstrap_log_bound` parameters control the security/correctness trade-off.
+`bootstrap_min_level` and `bootstrap_log_bound` govern the security/correctness trade-off.
 
 ## Switching between encryption and shares
 
-These methods convert between the HE and MPC representations:
-
-Both directions use statistically hiding masks and the exact encoder (`exact_encoder`), whose error does not grow with the masks. [Parameters and guarantees](../security/parameters.md#noise-and-masks-in-the-mhe-protocols) gives the mask sizes and guarantees.
+Both conversion directions use statistically hiding masks and the `ExactEncoder`, whose error does not grow with mask size. See [Noise and masks in the MHE protocols](../security/parameters.md#noise-and-masks-in-the-mhe-protocols) for bounds.
 
 ### `additive_share_vector_to_ciphervector` (MPC → MHE)
 
-1. Each compute party subtracts a random mask of `_mpc_to_mhe_mask_bits` bits (171 with 192-bit shares) from its share. The hub alone opens the result, `x - R`.
-2. The parties now hold integer shares of `x`: `x - R + R_hub` at the hub, `R_i` at the others. Each party exactly encodes its share, as fixed point or, for integer shares, as integers.
-3. Shares to encryption: for a common random polynomial `a` per ciphertext (from `crp_gen`), each party computes `encode(share_i) - sk_shard × a + e_i`.
-4. The sum at the hub (or `target_pid`), paired with `a`, is a fresh ciphertext of `x`. The hub sends it to all parties unless there is a target.
+1. Each compute party subtracts a random mask of `_mpc_to_mhe_mask_bits` bits (`171` for 192-bit shares) from its share and opens `x - R` to the hub alone.
+2. The parties now hold integer shares of `x` (`x - R + R_hub` at the hub; `R_i` at the others) and encode them exactly as fixed point (or integers for integer shares).
+3. Using a common random polynomial `a` from `crp_gen`, each party computes `encode(share_i) - sk_shard * a + e_i`.
+4. Summing at the hub (or `target_pid`) paired with `a` yields a fresh ciphertext of `x`, which the hub broadcasts unless a single `target_pid` was requested.
 
 ### `ciphervector_to_additive_share_vector` (MHE → MPC)
 
-1. Rescale, and find the lowest level whose modulus holds the masks (`_mhe_to_mpc_level`: level 5 for `PN14QP438`). A single holder (`source_pid`) drops its ciphertexts above that level to it before it broadcasts them.
-2. Bootstrap the ciphertexts below that level, and drop the others to it.
-3. Each party except the hub computes `sk_shard × c1 + M_i + e_i`, with `M_i` a uniformly random polynomial of `_mhe_to_mpc_mask_bits` bits (208 for N = 2^14), and keeps `-M_i`. The hub computes `sk_shard × c1`.
-4. Aggregate at the hub, which yields `c0 + sum(sk_i × c1) + sum(M_i) + sum(e_i)`: the plaintext's coefficients under the others' masks, reconstructed exactly from their residues.
-5. Every party decodes its coefficient share exactly into fixed-point slot values, its additive share modulo the MPC modulus.
+1. Rescale ciphertexts, and identify the lowest level whose modulus fits the masks (`_mhe_to_mpc_level`: level 5 on `PN14QP438`). A single holder (`source_pid`) drops higher-level ciphertexts to that level before broadcasting.
+2. Collectively bootstrap any ciphertexts below `_mhe_to_mpc_level` and drop others down to it.
+3. Non-hub compute parties compute `sk_shard * c1 + M_i + e_i` using a uniform `_mhe_to_mpc_mask_bits`-bit polynomial `M_i` (`208` bits for $N = 2^{14}$), keeping `-M_i` as their share; the hub computes `sk_shard * c1`.
+4. Summing at the hub yields `c0 + sum(sk_i * c1) + sum(M_i) + sum(e_i)` (the plaintext coefficients under the others' masks, reconstructed exactly from RNS residues).
+5. Every compute party decodes its coefficient share into fixed-point slot values modulo the MPC modulus.
 
 ### Conversions of the secure types
 
-The secure types reach these two methods through conversions in `stdlib/sequre/types/internal.codon`:
+The high-level types call these routines from `stdlib/sequre/types/internal.codon`:
 
 | Method | Direction | Description |
 |---|---|---|
 | `Ciphertensor.to_sharetensor(mpc, ...)` | MHE → MPC | Decrypt via E2S into additive shares |
-| `Sharetensor.to_ciphertensor(mpc)` | MPC → MHE | Re-encrypt via S2E into a collective ciphertext |
-| `MPP.to_sharetensor(mpc)` | MHE → MPC | Convert partitioned encryption to shares |
+| `Sharetensor.to_ciphertensor(mpc)` | MPC → MHE | Re-encrypt via S2E into a collective `Ciphertensor` |
+| `MPP.to_sharetensor(mpc)` | MHE → MPC | Convert partitioned data to `Sharetensor` |
 | `Sharetensor.to_mpp(mpc, ratios)` | MPC → MHE | Convert shares to partitioned encryption |
-| `MPA.to_sharetensor(mpc)` | MHE → MPC | Convert to shares: shares every compute party holds in the clear directly (each party shares its own); otherwise the aggregate, which every party first forms (a share held in the clear encrypted for it), so an MPA held in the clear at some parties and encrypted at others converts too |
-| `Sharetensor.to_mpa(mpc)` | MPC → MHE | Convert shares to aggregated encryption |
+| `MPA.to_sharetensor(mpc)` | MHE → MPC | Share plaintext shares directly if all parties hold them in the clear; otherwise form and switch the aggregate |
+| `Sharetensor.to_mpa(mpc)` | MPC → MHE | Convert shares to an `MPA` |
 
-The shares that `MPP.to_sharetensor` and `MPA.to_sharetensor` return are fixed point whatever the dtype: partitions switched from MHE come out fixed point, and integer partitions held in the clear are scaled to match, so that every party (the trusted dealer included) takes the same fixed-point steps. Integer values must therefore fit the fixed-point range, $|x| < 2^{k-f-1}$ (2^31 by default).
+`MPP.to_sharetensor` and `MPA.to_sharetensor` always return fixed-point shares (even when plaintext partitions hold integers) so all parties, including CP0, take identical fixed-point steps. Integer inputs must therefore fit the fixed-point range ($\lvert x \rvert < 2^{K - F - 1}$, i.e., $2^{31}$ by default).
 
 ## Next steps
 
 - **[Ciphertensor internals](ciphertensor-internals.md)** — How `Ciphertensor` wraps these MHE ops.
 - **[Lattiseq](lattiseq.md)** — The CKKS engine underneath.
-- **[MHE reference](../api/mpc/mhe.md)** — Full method reference.
+- **[MHE reference](../api/mpc/mhe.md)** — Complete method reference.

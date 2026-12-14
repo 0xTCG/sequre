@@ -117,10 +117,7 @@ party's ID. This program uses Shechi, so it runs the key setup:
 ./collective_load 1     # likewise 0 and 2 on their machines
 ```
 
-The example writes its own stand-in files into `examples/data/` before it loads them. After the run, CP1's
-directory holds only the `cp1` files and CP2's only the `cp2` files: each party's rows were read on its own
-machine and never left it in the clear. In your own program the path is yours to choose, and every party can use
-the same one.
+The example writes sample input files into `examples/data/` before loading them. After the run, CP1's directory holds only `cp1` files and CP2's only `cp2` files: each party's rows were read on its own machine and never left it in plaintext. In a real application, you choose the path, and every party can use the same one.
 
 ## When it does not connect
 

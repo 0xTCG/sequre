@@ -20,8 +20,7 @@ import numpy as np
 np.asarray(my_rows, dtype=np.float64).tofile("patients_X.bin")
 ```
 
-So does Sequre itself, with `write_ndarray` from `sequre.utils.io`. The example program uses it to create stand-in
-files, one per compute party:
+So does Sequre itself, with `write_ndarray` from `sequre.utils.io`. The example program uses it to create sample input files, one per compute party:
 
 ```python
 --8<-- "examples/collective_load.codon:write"
@@ -45,8 +44,7 @@ Every party makes the same call. Each compute party reads its own file, and the 
 - **`collective_type`** is `"partition"` when each party brings its own records, or `"additive"` when each file holds
   one share of a matrix and the value is the sum of the files.
 
-The parties tell one another only their row counts, so that all know the layout of the whole matrix. The rows
-themselves stay with their owner. The dealer makes the call too, reads nothing, and holds zeros.
+The parties exchange only their row counts so every party knows the global shape. The rows themselves remain on their owner's machine. CP0 calls the loader too, reads nothing, and holds zeros.
 
 ## Load into shares
 

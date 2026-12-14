@@ -2,127 +2,142 @@
 
 _Defined in `stdlib/sequre/types/multiparty_aggregate.codon`_
 
-`MPA[S, dtype]` represents data where each party holds an **additive share** of the global value, optionally encrypted.
-
----
+`MPA[S, dtype]` represents a tensor where each compute party holds an **additive share** of the global value, either in plaintext, encrypted, or summed into a collective encrypted aggregate.
 
 ## Construction
 
 ```python
 from sequre.types.multiparty_aggregate import MPA
 
-# From plaintext: every party's argument is its own share, and the MPA's value is their sum (CP0's is ignored)
+# From plaintext shares (each party passes its own share; CP0's is ignored)
 mpa = MPA(mpc, my_plaintext_share)
 
-# From encrypted data
+# From an encrypted Ciphertensor share
 mpa = MPA(mpc, my_ciphertensor)
 ```
+
+The logical value of the `MPA` is the sum of the compute parties' shares.
 
 ## Factory methods
 
 | Method | Description |
 |---|---|
-| `MPA.enc(mpc, data)` | MPA whose value is `data`: CP1's share is `data`, the others' zeros, all in the clear (`.encrypt()` encrypts them) |
-| `MPA.rand(shape, distribution, mpc, plain=False)` | Random MPA, plaintext or encrypted |
+| `MPA.enc(mpc, data)` | Create a plaintext `MPA` whose value is `data` (CP1 holds `data`, others hold zeros; call `.encrypt()` to encrypt) |
+| `MPA.rand(shape, distribution, mpc, plain=False)` | Create a random `MPA` (plaintext or encrypted) |
 
 ## Properties and state queries
 
 | Property / Method | Type | Description |
 |---|---|---|
 | `.shape` | `S` | Current tensor shape |
-| `.partition_shape` | `list[int]` | Raw partition shape |
+| `.partition_shape` | `list[int]` | Raw local share shape |
 | `.ndim` | `int` | Number of dimensions |
 | `.T` | `MPA` | Transpose |
 | `.I` | `MPA` | Identity matrix |
 | `.modulus` | `mpc_uint` | MPC modulus |
-| `.has_plain()` | `bool` | Plaintext component present? |
-| `.has_encryption()` | `bool` | Encrypted component present? |
-| `.has_distributed()` | `bool` | Plaintext or encrypted present? |
-| `.has_aggregate()` | `bool` | Aggregated component present? |
-| `.is_plain()` | `bool` | Only plaintext? |
-| `.is_distributed()` | `bool` | Plaintext/encrypted without aggregate? |
-| `.is_aggregate()` | `bool` | Only aggregated? |
-| `.is_empty()` | `bool` | No components? |
+| `.has_plain()` | `bool` | Whether a plaintext share is present |
+| `.has_encryption()` | `bool` | Whether an encrypted share is present |
+| `.has_distributed()` | `bool` | Whether a plaintext or encrypted share is present |
+| `.has_aggregate()` | `bool` | Whether the summed encrypted aggregate is present |
+| `.is_plain()` | `bool` | Plaintext share only |
+| `.is_distributed()` | `bool` | Plaintext/encrypted share without an aggregate |
+| `.is_aggregate()` | `bool` | Aggregate only |
+| `.is_empty()` | `bool` | No components present |
 
 ## Operators
 
 | Operator | Description |
 |---|---|
-| `a + b` | Addition with smart component selection |
-| `a - b` | Subtraction |
-| `a * b` | Multiplication with lazy aggregation |
+| `a + b`, `a - b` | Addition / subtraction with automatic component selection |
+| `a * b` | Element-wise multiplication with lazy aggregation |
 | `a @ b` | Matrix multiplication |
-| `a / b` | Division by scalar |
-| `a ** n` | The value (the sum of the shares) to the power `n`. See [Powers](#powers) |
+| `a / b` | Division by a scalar |
+| `a ** n` | Integer exponentiation of the summed value (see [Powers](#powers)) |
 | `-a` | Negation |
-| `a > b` | Secure greater-than (uses [MPC switching](../guides/switching.md) internally) |
-| `a < b` | Secure less-than (uses [MPC switching](../guides/switching.md) internally) |
-| `a[i]`, `a[i] = v` | Indexing and slicing, at every party with the same index. See [Indexing and assignment](#indexing-and-assignment) |
-| `bool(a)` | Boolean conversion |
+| `a > b`, `a < b` | Comparison against a scalar via [MPC switching](../guides/switching.md) |
+| `a[i]`, `a[i] = v` | Indexing and slicing (see [Indexing and assignment](#indexing-and-assignment)) |
+| `bool(a)` | Non-empty check |
 | `len(a)` | Length of first dimension |
 
 ### Powers
 
-- The value (the sum of the shares) to the power `n`, as `n - 1` products `a * a` give it: an MPA that is only an aggregate gives the aggregate's power (every party alike); one that holds shares gives each compute party's encrypted share times the aggregate's power `n - 1` (encrypted shares; `a` keeps the encryption and aggregate it built, as `a * a` does).
-- `a ** 0` is ones (as `.ones()`), `a ** 1` a copy, a negative `n` raises `ValueError` at every party
+`a ** n` raises the logical value (the sum of shares) to the integer power `n` via `n - 1` multiplications:
+
+- **Aggregate-only `MPA`:** Computes the power on the aggregate directly across all parties.
+- **`MPA` holding shares:** Multiplies each compute party's encrypted share by the aggregate raised to `n - 1`, returning encrypted shares. Like `a * a`, `a` retains any encryption and aggregate it built.
+- **Special cases:** `a ** 0` returns ones (as `.ones()`), `a ** 1` returns a copy, and a negative `n` raises `ValueError` at every party.
 
 ### Indexing and assignment
 
-- Indexing and slicing, at every party with the same index; negative ints count from the end (an int out of range raises `IndexError`).
-- An MPA `v` (also `a[i] += w`, which sets `a[i] + w`) is written into one representation of the value: shares in the clear if both hold them; else the aggregate if both hold it; else encrypted shares, if each side holds them or a share in the clear to encrypt; else (one side holds only the aggregate) the aggregate, after aggregating the other side (one round among the compute parties; `a[i] + v` may instead add the aggregate into the hub's encrypted share).
-- A share in the clear is encrypted in the layout of the other side's ciphertexts, a vector's as a vector.
-- `a` then holds that representation only: after an element set from an encrypted value, `a` holds its share encrypted, and later operations on it run on ciphertexts.
-- `v` is left as it was (it may keep the encryption or aggregate it built, as in `a[i] + v`), and a later write into `a` does not reach it.
-- The value's shape must be the selection's, or the selection's without its leading ones (`m[1:2] = <a vector>`; shares in the clear broadcast as NumPy does); another shape raises `ValueError` (a value of more dimensions than the selection does not compile), and a layout that ciphertext setitems do not implement (diagonal storage; a row-wise encrypted row into column-wise shares or the reverse; two or more elements of a row of column-wise shares into a vector stored otherwise) `NotImplementedError`, at every compute party before any HE work, leaving `a` as it was.
-- A float `v` sets the selected entries of the value: the hub's share takes `v` and the other compute parties' shares 0, in the clear or encrypted (trivial ciphertexts of the public value, in the share's layout), and an aggregate takes `v` in every copy alike; an encryption or aggregate kept beside shares in the clear is dropped (`encrypt()`, `aggregate()` rebuild it).
-- What a setitem writes, of an MPA or a float, is copied first, so an MPA sharing storage with this one (a view's parent, the operand of `m + c`) is left as it was: a setitem on a view does not write through.
-- The compute parties are expected to hold the MPAs alike (all in the clear or all encrypted)
+Call `a[i]` and `a[i] = v` at every party with the same index. Negative indices count from the end; out-of-range indices raise `IndexError`. Compute parties are expected to hold their `MPA`s in the same state (all in the clear or all encrypted).
+
+**Assigning an `MPA` `v` (including `a[i] += w`):**
+
+1. **Representation choice:** The write updates whichever single representation covers both sides, in priority order:
+    - Plaintext shares if both hold them.
+    - The aggregate if both hold it.
+    - Encrypted shares if each side holds encrypted or plaintext shares (plaintext shares are encrypted in the other side's ciphertext layout, or vector layout for vectors).
+    - Otherwise (one side is aggregate-only), the other side is aggregated in one round among compute parties and the aggregate is updated (`a[i] + v` may instead add the aggregate into the hub's encrypted share).
+2. **State updates:** `a` keeps only the updated representation; assigning an encrypted value makes `a` encrypted for future operations. `v` is unchanged (aside from caching any encryption or aggregate built while evaluating `a[i] + v`) and does not alias `a`.
+3. **Shape checks:** `v`'s shape must match the target selection, or match it with leading size-1 axes omitted (e.g., `m[1:2] = vec`; plaintext shares broadcast like NumPy). Mismatched shapes raise `ValueError` at every compute party before any HE work, leaving `a` untouched (more dimensions than the selection fails to compile).
+4. **Unsupported layouts:** Diagonal storage, assigning a row-wise row into column-wise shares (or vice versa), and writing 2+ elements of a column-wise row into an incompatible vector raise `NotImplementedError` at every compute party before HE work.
+
+**Assigning a `float` `v`:**
+
+- Sets the hub's share to `v` and the other compute parties' shares to `0` (either in plaintext or as trivial ciphertexts in the share's layout), or sets `v` across every party's copy of an aggregate.
+- Any backup encryption or aggregate held alongside plaintext shares is cleared (call `encrypt()` or `aggregate()` to rebuild).
+- Values written into `a` (whether `MPA` or `float`) are copied first, so writing into a view never mutates its parent or an earlier operand like `m` in `m + c`.
 
 ## Reveal and encryption
 
 | Method | Description |
 |---|---|
-| `.encrypt()` | Convert plaintext to encrypted component |
-| `.aggregate()` | Aggregate plaintext/encrypted into aggregated component |
-| `.reveal()` | The sum of the shares, to every compute party, and nothing else about them. Shares every compute party holds in the clear are sent under pairwise masks that cancel in the sum (fixed point with twice the MPC fraction bits for floats, 64 by default; ints exact); encrypted ones go through the aggregate |
-| `.reveal_local()` | This compute party's own share: in the clear as it is, or an encrypted share decrypted to it alone (call it at every compute party). An MPA that holds only its aggregate, the same ciphertexts at every party, has no share of its own: revealing it reveals the sum, to every compute party |
+| `.encrypt()` | Encrypt plaintext share to `Ciphertensor` |
+| `.aggregate()` | Sum plaintext or encrypted shares into the collective aggregate |
+| `.reveal()` | Reveal the sum of shares to all compute parties |
+| `.reveal_local()` | Reveal only this party's share (call at every compute party) |
 | `.level()` | Minimum encryption level |
+
+- **`.reveal()`:** Discloses the sum of the shares to every compute party and nothing else. Plaintext shares are exchanged under pairwise masks that cancel in the sum (fixed-point with twice the MPC fraction bits for floats, 64 by default, and exact for integers); encrypted shares are summed via the aggregate.
+- **`.reveal_local()`:** Returns this compute party's own share (either its plaintext share directly or its encrypted share decrypted to it alone). If an `MPA` holds *only* its aggregate (identical ciphertexts at every party), it has no per-party share and `reveal_local()` reveals the global sum to every compute party.
 
 ## Distributed operations
 
 | Method | Description |
 |---|---|
-| `.sum(axis)` | Sum along axis of each share as held (in the clear, encrypted, or the aggregate) |
-| `.dot(axis)` | `(x * x).sum(axis)` |
+| `.sum(axis)` | Sum along `axis` of each share as held (plaintext, encrypted, or aggregate) |
+| `.dot(axis)` | Compute `(x * x).sum(axis)` |
 
 ## Shape manipulation
 
 | Method | Description |
 |---|---|
-| `.expand_dims(axis=0)` | Insert dimension (1-D only) |
-| `.pad_with_value(val, size, axis, ...)` | Append `size` columns (axis 1) whose entries add up to `val`: the hub's share and its encryption hold `val` and the other parties' 0; an aggregate takes `val` and stays one |
-| `.erase_element(index)` | Remove element by index |
+| `.expand_dims(axis=0)` | Insert a dimension of size `1` (1-D only) |
+| `.pad_with_value(val, size, axis, ...)` | Append `size` columns (`axis=1`) summing to `val` |
+| `.erase_element(index)` | Remove element at `index` |
 | `.filter(mask)` | Boolean mask filtering |
 | `.hstack(other)` | Horizontal concatenation |
+
+*(For `.pad_with_value`, the hub's share and encryption hold `val` while other compute parties hold `0`; an aggregate takes `val` directly and stays an aggregate.)*
 
 ## Protocol switching
 
 | Method | Description |
 |---|---|
-| `.via_mpc(fn, *args)` | Execute function through the [MPC layer](../guides/switching.md) (converts to Sharetensor, runs fn, converts back) |
+| `.via_mpc(fn, *args)` | Convert to `Sharetensor`, run `fn`, and convert back |
 | `.sign(*args)` | Secure sign function |
 
-!!! info
-    Comparisons (`>`, `<`) automatically use `via_mpc` under the hood. See the [MPC and MHE switching](../guides/switching.md) page.
+!!! info "Automatic MPC switching"
+    Comparisons (`>`, `<`) switch via MPC automatically. See [MPC and MHE switching](../guides/switching.md).
 
 ## Conversion and creation
 
 | Method | Description |
 |---|---|
-| `.astype(T)` | Cast to different dtype |
-| `.to_fp()` | Convert to floating point |
+| `.astype(T)` | Cast to another `dtype` |
+| `.to_fp()` | Convert to fixed-point representation |
 | `.copy()` | Deep copy all components |
 | `.zeros(shape)` / `.zeros()` | Zero tensor |
-| `.ones(...)` | An MPA whose value is ones, in the clear: the hub's share ones, the other compute parties' zeros |
-| `.rand(distribution, ...)` | Random values |
-| `.get_matmul_cost(other)` | Estimate matmul cost |
+| `.ones(...)` | Plaintext `MPA` of ones (hub holds ones, other compute parties hold zeros) |
+| `.rand(distribution, ...)` | Random tensor |
+| `.get_matmul_cost(other)` | Estimate matrix multiplication cost |

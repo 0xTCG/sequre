@@ -3,7 +3,7 @@
 In this tutorial you write functions that compute on secret-shared numbers: products, comparisons and a division, on
 values that no party sees. It builds on [your first program](../getting-started/first-program.md).
 
-## Shares in one minute
+## How additive shares work
 
 A secret value $x$ is split into one share per compute party, so that the shares add up to it:
 
@@ -12,7 +12,7 @@ $$x = x_1 + x_2 + \cdots + x_n \pmod{m}$$
 Each party holds one share. The shares are drawn at random, so fewer than all of them say nothing about $x$. The
 modulus $m$ is $2^{174}$ by default.
 
-Two facts shape everything that follows:
+Two properties govern MPC performance:
 
 - **Adding is free.** Each party adds its own shares of $x$ and $y$ and holds a share of $x + y$. Nobody talks.
 - **Multiplying needs the others.** The parties open masked versions of their inputs and correct the result with a

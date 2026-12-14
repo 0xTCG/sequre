@@ -1,53 +1,33 @@
 # CKKS Operations
 
-This page covers the CKKS (Cheon-Kim-Kim-Song) scheme as implemented in `stdlib/sequre/lattiseq/ckks.codon`. CKKS enables approximate arithmetic on encrypted complex (or real) vectors.
+This page covers the CKKS (Cheon–Kim–Kim–Song) scheme implemented in `stdlib/sequre/lattiseq/ckks.codon` for approximate homomorphic arithmetic on complex or real vectors.
 
-## CKKS in a nutshell
+## CKKS overview
 
 CKKS encodes a vector of up to $N/2$ complex numbers into a polynomial in $R_Q = \mathbb{Z}_Q[X]/(X^N+1)$, then encrypts it under RLWE:
 
 $$\text{ct} = (c_0, c_1) = (a \cdot s + m + e, \;-a)$$
 
-where $s$ is the secret key, $a$ is uniform random, $m$ is the encoded message, and $e$ is Gaussian noise.
+where $s$ is the secret key, $a$ is uniform random, $m$ is the encoded message, and $e$ is Gaussian noise. Decryption computes $c_0 + c_1 \cdot s = m + e$, recovering the message plus a small noise term.
 
-Decryption recovers $c_0 + c_1 \cdot s = m + e$ — the message plus a small noise term.
+## Encode and decode
 
-## Encode / Decode
+`EncoderComplex128` maps between `list[complex]` and `Plaintext`:
 
-`EncoderComplex128` maps between `list[complex]` and `Plaintext`.
+- **Encoding (`encoder.encode(values, plaintext, log_slots)`):** Applies the inverse canonical embedding (IDFT on roots of unity), scales by $\Delta$ (`default_scale`), and rounds to polynomial coefficients.
+- **Decoding (`encoder.decode(plaintext, log_slots)`):** Reads polynomial coefficients, divides by the current scale, and applies the canonical embedding (DFT).
 
-### Encoding
-
-```python
-encoder.encode(values: list[complex], plaintext: Plaintext, log_slots: int)
-```
-
-1. Apply the inverse canonical embedding (IDFT on roots of unity)
-2. Scale by $\Delta$ (the `default_scale`) to preserve precision
-3. Round to integers and place into the polynomial coefficients
-
-### Decoding
-
-```python
-values = encoder.decode(plaintext: Plaintext, log_slots: int) -> list[complex]
-```
-
-1. Read polynomial coefficients
-2. Divide by the current scale
-3. Apply the canonical embedding (DFT on roots of unity)
-
-The encoding computes in double precision (`complex`, two 64-bit floats), so its error grows with the magnitude of the values: a slot of magnitude $|v|$ comes back off by about $|v| \cdot 2^{-52}$.
+Because `EncoderComplex128` works in double precision (`complex`, two 64-bit floats), its error grows with input magnitude, at roughly $\lvert v \rvert \cdot 2^{-52}$ per slot.
 
 ### Exact encoding
 
-`ExactEncoder` (`exact_encoder.codon`) removes that growth. Protocols that hide a value under a large random mask, encrypt the masked value and remove the mask under encryption need it: with masks of $2^{150}$, the float encoder's error is about $2^{98}$.
+`ExactEncoder` (`exact_encoder.codon`) eliminates magnitude-dependent error. Protocols that mask secrets under huge random polynomials (e.g., $2^{150}$) require it, because double-precision encoding would introduce $\sim 2^{98}$ error.
 
-Its values are fixed-point integers: a slot holds $z = Z / 2^{f}$, with the real and imaginary parts of $Z$ given as `lattiseq_exact_int` (`Int[LATTISEQ_EXACT_INT_SIZE]`).
+Slots represent fixed-point integers $z = Z / 2^f$, where the real and imaginary parts of $Z$ are `lattiseq_exact_int` (`Int[LATTISEQ_EXACT_INT_SIZE]`):
 
-- **Encoding** computes the coefficients $\text{round}(\Delta \cdot \text{IFFT}(z))$ with an FFT on fixed-point integers (products in twice the width, roots of unity computed once in multi-precision floats). The FFT keeps enough fractional bits that the value it rounds is within $2^{-16}$ of the true one, whatever the magnitude.
-- **Decoding** reconstructs the centered coefficients exactly from their residues (CRT) and returns $\text{round}(2^{f} \cdot \text{FFT}(c) / \Delta)$ the same way.
-
-What remains is the error of CKKS itself: each coefficient is rounded to an integer, which costs at most $N / (2\Delta)$ per slot (about $6 \cdot 10^{-9}$ for $N = 2^{14}$ and $\Delta = 2^{34}$, for any magnitude).
+- **Encoding:** Computes $\text{round}(\Delta \cdot \text{IFFT}(z))$ via fixed-point integer FFT (double-width products, precomputed multi-precision roots of unity), accurate within $2^{-16}$ before rounding regardless of magnitude.
+- **Decoding:** Reconstructs centered coefficients exactly via CRT and computes $\text{round}(2^f \cdot \text{FFT}(c) / \Delta)$ the same way.
+- **Precision:** Only CKKS coefficient rounding remains: at most $N / (2\Delta)$ per slot ($\approx 6 \times 10^{-9}$ for $N = 2^{14}, \Delta = 2^{34}$ at any magnitude).
 
 ```python
 from sequre.lattiseq.exact_encoder import new_exact_encoder
@@ -57,39 +37,21 @@ exact.encode_fixed_point(real, imag, frac_bits, plaintext, log_slots)  # lists o
 real, imag = exact.decode_fixed_point(plaintext, log_slots, frac_bits)
 ```
 
-`encode_coeffs` / `decode_coeffs` do the same on integer coefficient vectors, and `coeffs_to_poly` / `poly_to_coeffs` convert exactly between those and residue form, for protocols that hold shares of a plaintext's coefficients.
+`encode_coeffs` / `decode_coeffs` operate directly on integer coefficient vectors, and `coeffs_to_poly` / `poly_to_coeffs` convert between integer coefficients and RNS polynomial form.
 
-Limits:
+**Limits and performance:**
 
-- **Integer width.** `LATTISEQ_EXACT_INT_SIZE` is 256 bits (512 with 256-bit MPC integers), and about 25 bits of it are working room. Encoding takes $\log_2(\max|z| \cdot \Delta)$ plus those bits. Decoding takes $\log_2 \max|c| + \log_2(\text{slots}) + f - \log_2 \Delta$ plus those bits. Larger values raise `ValueError` instead of losing precision.
-- **Wrapping modulo Q.** Encoded coefficients are reduced modulo the plaintext's moduli without a range check. Reduction is a ring homomorphism, so a sum of encodings of large masked values still decodes to the sum of the values, as long as the sum is itself small.
-- **Ring.** Only the standard ring is supported.
+- **Integer width:** `LATTISEQ_EXACT_INT_SIZE` is 256 bits (512 bits with 256-bit MPC integers), reserving ~25 bits of working room. Encoding needs $\log_2(\max\lvert z \rvert \cdot \Delta) + 25$ bits; decoding needs $\log_2\max\lvert c \rvert + \log_2(\text{slots}) + f - \log_2\Delta + 25$ bits. Overflow raises `ValueError`.
+- **Wrapping modulo $Q$:** Coefficients reduce modulo the plaintext moduli without a range check, so homomorphic sums of large masked encodings still decode to the true sum whenever the sum itself is small.
+- **Ring:** Standard ring only (not conjugate-invariant).
+- **Speed (4 threads, $2^{13}$ slots, top level of `PN14QP438`):** 5.5 ms encode / 4.8 ms decode (vs. 1.3 ms / 10 ms for `EncoderComplex128`).
 
-Measured with 4 threads ($2^{13}$ slots, top level of `PN14QP438`): encoding takes 5.5 ms and decoding 4.8 ms, against 1.3 ms and 10 ms for the float encoder.
+## Encrypt and decrypt
 
-## Encrypt / Decrypt
-
-### Public-key encryption (`PkEncryptor`)
-
-```python
-ciphertext = encryptor.encrypt_new(plaintext) -> Ciphertext
-```
-
-Generates a fresh RLWE sample using the public key and adds the plaintext.
-
-### Secret-key decryption (`Decryptor`)
-
-```python
-plaintext = decryptor.decrypt_new(ciphertext) -> Plaintext
-```
-
-Computes $c_0 + c_1 \cdot s$ to recover the noisy plaintext.
-
-In the multiparty setting, each party computes a **partial decryption** using its `sk_shard`, and the hub aggregates them.
+- **Public-key encryption (`encryptor.encrypt_new(plaintext)`):** Samples a fresh RLWE encryption of zero using `pk` and adds the plaintext.
+- **Secret-key decryption (`decryptor.decrypt_new(ciphertext)`):** Computes $c_0 + c_1 \cdot s$ to recover the noisy plaintext. In multiparty mode, each compute party produces a partial decryption with `sk_shard` and the hub sums them.
 
 ## Evaluator operations
-
-The `Evaluator` holds the `EvaluationKey` (relinearization + rotation keys) and performs:
 
 ### Addition
 
@@ -97,33 +59,16 @@ The `Evaluator` holds the `EvaluationKey` (relinearization + rotation keys) and 
 evaluator.add(ct_a, ct_b, ct_out)
 ```
 
-Coefficient-wise addition of the two ciphertexts. **Noise grows additively.** This is essentially free when both are on
-one scale (within $10^{-9}$ relative, the last bits of scales built from the same moduli).
+Adds two ciphertexts coefficient-wise with additive noise growth, which is free when both operands share the same scale (within $10^{-9}$ relative).
 
-A rescale divides by a prime close to, not equal to, the default scale, so a product's scale and a fresh ciphertext's
-differ by about $10^{-5}$. Adding them as if their scales were equal would misread one operand by that much, on every
-slot with the same sign. The evaluator brings the operands onto one scale first:
+Because rescaling divides by a prime *close* to $\Delta$, a rescaled product's scale differs slightly ($\sim 10^{-5}$) from a fresh ciphertext's scale. Adding them directly would bias every slot systematically, so the evaluator aligns scales first:
 
-1. At level 0, a product whose rescale is still pending (a scale ratio of $2^{20}$ or more) is rescaled first, with its
-   own levels (and moved onto the other operand's scale when it keeps a level to spare): at level 0 the product's scale
-   would not fit the modulus. Above level 0 the integer of the next step matches it exactly, and the sum keeps the
-   product's scale for its own rescale, as in Lattigo. (Rescaling the product inside the addition would keep a level of
-   the sum, but in a recurrence such as Clenshaw's a term kept one level low drags the next sums down, and the
-   multiparty layer then refreshes more often. That layer rescales a product added to a ciphertext at its bootstrap
-   level itself, so that the sum can be refreshed.)
-2. An integer ratio multiplies the smaller-scale operand by that integer: exact, and no level (above $2^{62}$, two
-   integer factors).
-3. Any other ratio moves an operand that has a level to spare onto the other's scale: a product by the integer
-   $\mathrm{round}(q \cdot s_{target} / s)$ and one rescale, exact to about $2^{-30}$. Only that operand's level is spent,
-   as the sum is at the lower level anyway. A move costs that rescale's time, so `Ciphertensor` encodes a public operand
-   of an addition (a number, a list or an array) at each receiving ciphertext's level and scale, where it needs none.
-4. Otherwise (two operands at the sum's level, or a ratio no move reaches exactly) the addition proceeds as in Lattigo,
-   without a level: a ratio of 2 or more multiplies the smaller-scale operand by the nearest integer, and a smaller
-   ratio counts as equal, a residual of the ratio's distance to 1 (a rescale's $10^{-6}$ to $10^{-4}$). Exactness there
-   would spend a level of the sum at the same scale, which near the bootstrap level leaves a sum that can no longer be
-   refreshed, and near level 0 one whose values no longer fit the modulus.
+1. **Level-0 pending rescale:** If an operand at level `0` has an unrescaled product scale (ratio $\ge 2^{20}$), it is rescaled first using its own levels (otherwise its scale would overflow the modulus) and aligned if a spare level remains. Above level `0`, step 2 matches scales exactly and preserves the product scale for its own rescale (matching Lattigo: rescaling inside `add` would lower levels prematurely in recurrences like Clenshaw, though the multiparty layer explicitly rescales products added to ciphertexts at `bootstrap_min_level` so sums stay refreshable).
+2. **Integer scale ratio:** Multiplies the smaller-scale operand by the integer ratio, which is exact and costs no levels (splitting ratios above $2^{62}$ into two integer factors).
+3. **Spare-level scale adjustment:** For any non-integer ratio where one operand has a level to spare, scales that operand by $\text{round}(q \cdot s_{\text{target}} / s)$ and rescales once (accurate to $\sim 2^{-30}$). Only that operand spends a level. *(Because this rescale has a cost, `Ciphertensor` encodes public addends directly at each ciphertext's level and scale to avoid it.)*
+4. **Fallback (same level or unaligned ratio):** Matches Lattigo without spending a level: ratios $\ge 2$ multiply the smaller operand by the nearest integer, while smaller ratios are treated as equal (leaving a $\sim 10^{-6}\text{–}10^{-4}$ residual rather than burning a level near the bootstrap floor or level 0).
 
-Lattigo takes ratios below 2 as equal and multiplies by $\lfloor \text{ratio} \rfloor$ above, whatever the levels.
+*(By comparison, Lattigo treats all ratios $< 2$ as equal and scales by $\lfloor\text{ratio}\rfloor$ above 2 regardless of levels.)*
 
 ### Scalar operations
 
@@ -132,9 +77,8 @@ evaluator.add_const(ct, constant, ct_out)   # ct + Δ·constant
 evaluator.mul_const(ct, constant, ct_out)   # ct × constant
 ```
 
-`add_const` encodes the constant at the ciphertext's scale and adds. With `ct_out` another ciphertext, `ct_out` first
-receives every component of `ct` and its scale, so `ct` is left as it was; `add_const_new` and `sub_const_new` return a new
-ciphertext. `mul_const` multiplies coefficients directly — the scale doubles.
+- `add_const` encodes `constant` at `ct`'s scale and adds it. When `ct_out` is a separate ciphertext, `ct` is copied into `ct_out` first so `ct` stays unchanged (`add_const_new` and `sub_const_new` allocate a fresh ciphertext).
+- `mul_const` multiplies coefficients directly, doubling the scale.
 
 ### Multiplication
 
@@ -142,9 +86,9 @@ ciphertext. `mul_const` multiplies coefficients directly — the scale doubles.
 evaluator.mul_relin(ct_a, ct_b, do_relin, ct_out)
 ```
 
-1. **Tensor product**: $(c_0^A, c_1^A) \otimes (c_0^B, c_1^B)$ yields a degree-2 ciphertext $(d_0, d_1, d_2)$
-2. **Relinearization** (if `do_relin=True`): uses the `RelinearizationKey` to reduce back to degree 1
-3. Scale becomes $\Delta^2$ — must rescale afterward
+1. **Tensor product:** $(c_0^A, c_1^A) \otimes (c_0^B, c_1^B)$ produces a degree-2 ciphertext $(d_0, d_1, d_2)$.
+2. **Relinearization (`do_relin=True`):** Applies `RelinearizationKey` to reduce back to degree 1.
+3. **Scale:** Output scale becomes $\Delta^2$ and must be rescaled afterward.
 
 ### Rescale
 
@@ -152,9 +96,7 @@ evaluator.mul_relin(ct_a, ct_b, do_relin, ct_out)
 evaluator.rescale(ct, target_scale, ct_out)
 ```
 
-Divides the ciphertext modulus by the last prime $q_L$, reducing the scale from $\Delta^2$ back to $\approx\Delta$. **Consumes one level.**
-
-The noise budget is finite: after $L$ multiplications (where $L$ is the number of moduli), the ciphertext must be **bootstrapped** or computation must end.
+Divides the ciphertext modulus by the top prime $q_L$, reducing scale from $\Delta^2$ back to $\approx \Delta$ and **consuming one level**. After $L$ rescales, the ciphertext must be bootstrapped.
 
 ### Rotation
 
@@ -162,7 +104,7 @@ The noise budget is finite: after $L$ multiplications (where $L$ is the number o
 evaluator.rotate(ct, k, ct_out)
 ```
 
-Applies a Galois automorphism $\sigma_{5^k}$ to cyclically rotate the plaintext slots by $k$ positions. Requires the corresponding Galois key from the `RotationKeySet`.
+Applies Galois automorphism $\sigma_{5^k}$ using keys from `RotationKeySet` to cyclically shift plaintext slots by $k$.
 
 ### Reduce-add
 
@@ -170,40 +112,34 @@ Applies a Galois automorphism $\sigma_{5^k}$ to cyclically rotate the plaintext 
 evaluator.reduce_add(ct, size)
 ```
 
-Sums the first `size` slots into slot 0 using a log-depth rotation tree. Used for inner products and reductions.
+Sums the first `size` slots into slot `0` in a $\log$-depth tree of rotations and additions.
 
 ## Level and scale tracking
 
-Each `Ciphertext` tracks:
-
 | Property | Meaning |
 |---|---|
-| `level()` | Current number of remaining moduli (decreases after rescale) |
-| `scale` | Current encoding scale (doubles after multiply, halves after rescale) |
+| `level()` | Remaining RNS moduli (decreases by 1 per rescale) |
+| `scale` | Current encoding scale (squares on multiply, divides by $q_L$ on rescale) |
 
-The MPCMHE layer calls `refresh()` when `level() <= bootstrap_min_level`, triggering the collective bootstrap protocol.
+`MPCMHE` triggers collective bootstrapping automatically in `refresh()` whenever `level() <= bootstrap_min_level`.
 
 ## Distributed protocols (`dckks.codon`)
 
-These extend single-party CKKS to the multiparty setting:
-
-| Protocol | Function | Purpose |
+| Protocol | Constructor | Purpose |
 |---|---|---|
 | `CKGProtocol` | `new_ckg_protocol` | Collective public key generation |
 | `RKGProtocol` | `new_rkg_protocol` | Collective relinearization key generation |
 | `RTGProtocol` | `new_rot_kg_protocol` | Collective rotation key generation |
-| `PCKSProtocol` | `new_pcks_protocol` | Public collective key-switching |
+| `PCKSProtocol` | `new_pcks_protocol` | Public collective key switching |
 | `RefreshProtocol` | `new_refresh_protocol` | Collective bootstrapping |
 | `E2SProtocol` | `new_e2s_protocol` | Encryption-to-Shares (HE → MPC) |
 | `S2EProtocol` | `new_s2e_protocol` | Shares-to-Encryption (MPC → HE) |
 
-Each protocol follows the same pattern:
+Each protocol follows three steps:
 
-1. Each party generates a **share** from its `sk_shard` + CRP
-2. Shares are sent to the **hub** party
-3. The hub **aggregates** shares to produce the result
-
-The CRP (Common Reference Polynomial) is generated from a shared PRNG seed, so no party needs to send it.
+1. Each party computes a **share** from `sk_shard` and a shared CRP (generated deterministically from a shared PRG seed, never transmitted).
+2. Parties send shares to the **hub** party.
+3. The hub **aggregates** the shares into the final result.
 
 ## Next steps
 

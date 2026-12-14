@@ -6,10 +6,7 @@ where it is strongest.
 
 ## Why switch
 
-Under encryption, additions and products are local work at each party, and one ciphertext carries thousands of
-numbers. But encryption cannot compare two values, and deep or delicate numerics, such as a matrix inverse or an
-eigendecomposition, are impractical in it. Secret shares do all of that. A switch converts the value, runs the step
-on shares and converts the result back.
+Under encryption, additions and products run locally at each party, and one ciphertext packs thousands of numbers. However, encryption cannot compare two values, and deep or numerically sensitive routines such as matrix inversion or eigendecomposition are impractical in CKKS. Secret shares handle those operations well. A switch converts encrypted values to shares, runs the step in MPC, and converts the result back.
 
 ```mermaid
 flowchart LR
@@ -18,7 +15,7 @@ flowchart LR
     C -->|"shares to encryption"| D["Ciphertexts<br/>of the result"]
 ```
 
-## Ask for a switch: `via_mpc`
+## Explicit switching: `via_mpc`
 
 Every Shechi type has `via_mpc`. Give it a function of a `Sharetensor`:
 
@@ -43,7 +40,7 @@ u = z_cov.via_mpc(lambda shares: eigen_decomp(mpc, shares)[0][:top_components_co
 A `Sharetensor` has `via_mpc` too; it just calls the function. Code written with `via_mpc` therefore runs on every
 secure type.
 
-## Switches that happen on their own
+## Automatic switching
 
 You do not need `via_mpc` for these. They switch when the data is encrypted, and you write them as usual:
 
@@ -57,7 +54,7 @@ You do not need `via_mpc` for these. They switch when the data is encrypted, and
 Nothing switches while every compute party still holds its partition of an `MPU` in the clear: each party then
 does the comparison, or evaluates the nonlinear function, on its own rows.
 
-## Let the cost model decide
+## Cost-based switching
 
 For the product of an encrypted matrix and a plaintext one, switching is sometimes cheaper than any encrypted
 kernel, and sometimes not. Inside `mpc.allow_mpc_switch()` Sequre estimates the cost of each option from the shapes

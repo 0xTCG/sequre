@@ -35,7 +35,7 @@ CP2:    salaries above 60: 2.0
 CP2:    Done
 ```
 
-## What happened
+## How it works
 
 `--local` started three parties on your machine, and each ran the whole program:
 
@@ -58,7 +58,7 @@ Line by line:
 sharing only, so it does not need them. Programs that use Shechi's types, from
 [tutorial 2](../tutorials/one-algorithm-many-types.md) on, run without the flag.
 
-## What was secret here?
+## Privacy scope of this example
 
 Inside the two functions, everything: they worked on shares and saw no salary. But the salaries themselves are
 written in the program, where every party can read them. That keeps a first example short; it is not how private
@@ -89,4 +89,4 @@ sequre -release examples/linear_regression.codon --local
 
 ## Next
 
-[Core concepts](core-concepts.md) explains the parties, the secure types and who learns what, in ten minutes.
+[Core concepts](core-concepts.md) explains the party roles, secure types, and disclosure rules.

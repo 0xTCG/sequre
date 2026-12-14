@@ -31,9 +31,7 @@ states exactly what is assumed and what each party can learn.
 
 ## One program, run by every party
 
-Every party runs the same program from top to bottom. `mpc.pid` says which party is running it: 0 for the dealer,
-1 and up for the compute parties. The protocols work because all parties perform the same operations in the same
-order: when one sends, another is waiting to receive.
+Every party runs the same program from top to bottom. `mpc.pid` identifies the current party: `0` for the dealer, `1` and up for the compute parties. The protocols stay synchronized because all parties execute the same operations in the same order: when one sends, another is waiting to receive.
 
 Two rules follow:
 
@@ -66,12 +64,12 @@ flowchart TD
     A --> C
 ```
 
-| Type | What it holds | How it computes | Reach for it when |
+| Type | What it holds | How it computes | Best used when |
 |---|---|---|---|
-| `Sharetensor` | Additive shares of a tensor, one share per compute party | MPC: protocols among the parties | The data is small or medium, you need exact fixed-point results, or the logic is heavy on comparisons |
-| `MPU` | A tensor distributed over the parties, either as rows each party owns (*partition*) or as shares (*additive*) | Shechi: homomorphic encryption at each party where it can, MPC where it must, chosen for you | Each party brings its own records, or the linear algebra is large |
-| `MPP`, `MPA` | The two forms inside an `MPU` | As `MPU` | You need a method that only one form has |
-| `Ciphertensor` | CKKS ciphertexts held by one party | Homomorphic encryption | You want control of encodings and levels |
+| `Sharetensor` | Additive shares of a tensor, one share per compute party | MPC protocols among the parties | Data is small or medium, exact fixed-point precision is needed, or logic is comparison-heavy |
+| `MPU` | A tensor distributed over the parties, either as owned rows (*partition*) or as shares (*additive*) | Shechi: HE locally where possible, MPC where required, chosen automatically | Each party holds its own records, or linear algebra is large |
+| `MPP`, `MPA` | The two underlying forms inside an `MPU` | Same as `MPU` | You need a method exposed only on the underlying type |
+| `Ciphertensor` | CKKS ciphertexts held by one party | Homomorphic encryption | You need direct control over encodings and levels |
 
 All of them take `+`, `-`, `*`, `@`, `.T` and indexing, so a function written with these runs on any of them, and
 on plaintext arrays too. Comparisons are the exception: a `Sharetensor` compares with anything, an `MPU` with a

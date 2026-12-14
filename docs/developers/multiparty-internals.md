@@ -1,93 +1,84 @@
 # Multiparty-type internals
 
-`MPU`, `MPP` and `MPA` present one tensor to your program while each party holds only its part of it. This page
-describes what each party holds and how the parties stay in step. The user-facing behaviour is in the
-[MPU](../api/mpu.md), [MPP](../api/mpp.md) and [MPA](../api/mpa.md) references.
+`MPU`, `MPP`, and `MPA` present a single logical tensor to your program while each party holds only its own piece. This page explains how each type stores its data and how parties stay synchronized. For the public API, see [MPU](../api/mpu.md), [MPP](../api/mpp.md), and [MPA](../api/mpa.md).
 
 ## What an `MPP` holds
 
 | Field | Description |
 |---|---|
-| `_mpc` | Reference to the MPC instance |
+| `_mpc` | Reference to `MPCEnv` |
 | `_ratios` | List of per-party row counts |
 | `_local_data` | This party's local plaintext rows |
-| `_encryption_unified` | Encrypted version of the local data (`Ciphertensor[Ciphertext]`) |
+| `_encryption_unified` | Encrypted local partition (`Ciphertensor[Ciphertext]`) |
 
-A partition starts in the clear at its owner. An operation that needs it encrypted encrypts it under the collective
-key and keeps the ciphertexts beside or instead of the plaintext. A product of two partitioned tensors can leave a
-partition *semi-encrypted*: some blocks as ciphertexts, the rest in the clear.
+A partition begins in plaintext at its owning party. Operations that need encryption encrypt it under the collective key, keeping ciphertexts alongside or instead of the plaintext. Cross-partition products can also leave a partition *semi-encrypted* (some blocks encrypted, others plaintext).
 
-The trusted dealer holds a zero-filled placeholder of the right shape, so that it can make the same calls.
+The trusted dealer (CP0) holds a zero-filled placeholder of the appropriate shape so it can issue identical collective calls.
 
 ## What an `MPA` holds
 
 | Field | Description |
 |---|---|
-| `_mpc` | Reference to the MPC instance |
-| `_plain` | Plaintext share (ndarray) |
+| `_mpc` | Reference to `MPCEnv` |
+| `_plain` | Local plaintext share (`ndarray`) |
 | `_encryption` | Per-party encrypted share (`Ciphertensor`) |
-| `_aggregate` | Aggregated (summed) encrypted ciphertext |
+| `_aggregate` | Summed encrypted ciphertext |
 
-An `MPA` may hold any of the three at once. The plaintext share and its encryption are per party; the aggregate is
-the encrypted sum of all shares, held as the *same* ciphertexts at every compute party. Operations keep the copies
-of an aggregate identical, and a refresh of an aggregate bootstraps each ciphertext once for every party.
+An `MPA` can hold any combination of these three fields simultaneously:
 
-Holding the aggregate beside the shares is redundant on purpose: operations use whichever form serves them, and
-rebuild the other with `encrypt()` or `aggregate()` when it is needed.
+- `_plain` and `_encryption` represent per-party shares.
+- `_aggregate` is the encrypted sum of all shares, held as **identical ciphertexts** at every compute party. Operations preserve this identity, so a refresh of an aggregate bootstraps each ciphertext once for all parties.
+
+Keeping `_aggregate` alongside shares is intentionally redundant: each operation uses whichever form is cheapest and rebuilds the other via `encrypt()` or `aggregate()` only when needed.
 
 ## What an `MPU` holds
 
-An `MPU` holds an `MPP` and an `MPA`, exactly one of which is set (`is_mpp()`, `is_mpa()`). Its methods forward to
-the one that is set, and some operations change which one that is: a sum across the partitions of an `MPP` yields an
-`MPA`.
+An `MPU` wraps an `MPP` and an `MPA`, with exactly one active (`is_mpp()` / `is_mpa()`). Operations dispatch to the active representation and can switch modes when appropriate (for example, summing an `MPP` across partitions produces an `MPA`).
 
 ## Keeping the parties in step
 
-The parties run the same program, but they do not hold the same things: one partition may be in the clear and
-another encrypted, one may be empty, and the dealer holds none. Three mechanisms keep them performing the same
-collective steps:
+Even though all parties run the same program, they may hold different representations (plaintext at one party, encrypted at another, empty at a third, and placeholders at CP0). Three mechanisms keep collective calls aligned:
 
-- **Placeholders.** A party that has nothing to contribute to a collective step, the dealer or a party with an empty
-  partition, takes the step on a placeholder.
-- **Agreement rounds.** Before an operation whose steps depend on how the partitions are held, the compute parties
-  tell one another, in one round, whether theirs is in the clear or encrypted. All of them then follow the same path.
-  Comparisons include the dealer in this round, because the dealer takes part in the MPC path.
-- **Refresh councils.** Ciphertexts are refreshed collectively, so every compute party must hold the same number of
-  refreshes. An operation that may refresh has every party hold one council, whatever it holds.
+- **Placeholders:** Any party with nothing to contribute (CP0 or a compute party with an empty partition) executes the collective step on a zero placeholder.
+- **Agreement rounds:** Before operations whose execution depends on representation (encryption vs. plaintext), compute parties exchange one round of flags so every party follows the same code path. Comparisons include CP0 in this round because CP0 participates in MPC comparisons.
+- **Refresh councils:** Because CKKS bootstrapping is collective, every compute party must enter the same number of refresh councils. Operations that may refresh run a single council across all compute parties regardless of what each holds.
 
-The rules for partitions held differently by different parties are under
-[Mixed cohorts](../api/mpp.md#mixed-cohorts).
+See [Mixed cohorts](../api/mpp.md#mixed-cohorts) for exact rules when partitions differ.
 
 ## Comparisons
 
-The exception is an MPP (or a partition-mode MPU) that every compute party holds in the clear. There each compute party compares its own partition locally, the result stays in the clear at its owner, and the trusted dealer takes no part. The trusted dealer cannot see how the compute parties hold an MPP, so every comparison starts with one round among all parties, CP0 included, to agree on the path. Call comparisons at every party. An MPP that some compute parties hold encrypted and others in the clear goes through MPC as a whole.
+Comparisons on a partition-mode `MPP`/`MPU` stay local when **every compute party** holds its partition in the clear: each owner compares its own rows, keeping results plaintext with no CP0 involvement.
+
+Because CP0 cannot see how compute parties hold an `MPP`, every comparison begins with one agreement round across **all** parties (CP0 included). If any compute party holds encrypted data (a mixed or encrypted cohort), the entire tensor switches to MPC for the comparison. Always call comparisons at every party.
 
 ## Products with a plaintext matrix
 
-MPP and MPA products with a plaintext matrix take the via-MPC path under `AllowMPCSwitch` too, for the whole tensor at once:
+When `AllowMPCSwitch` is active, `MPP @ ndarray` and `MPA @ ndarray` also consider switching via MPC for the whole tensor:
 
-- **MPP @ ndarray:** switching converts every partition's rows and multiplies them in MPC, while the HE path runs each compute party's product on its own partition at the same time (the partitions padded to the most rows). So the estimator compares the via-MPC cost of all the rows with the cheapest HE kernel on the largest partition, from the public ratios and shapes. When the via-MPC path wins, every party, CP0 included, takes one more round to find out whether the compute parties hold their partitions encrypted: only then does the MPP switch, at every party and with empty partitions joining in. Partitions held in the clear multiply locally.
-- **MPA @ ndarray:** an MPA held as an aggregate, or as encrypted shares, converts once (the aggregate's common ciphertexts, or the sum of the shares) and comes back as an aggregate. It is costed like a row-wise `Ciphertensor` of the MPA's shape, with the same extra round. An MPA that keeps its shares in the clear multiplies them locally.
+- **`MPP @ ndarray`:**
+    - Switching converts every partition's rows and multiplies in MPC; the HE path runs each compute party's partition in parallel (padded to the largest partition's row count).
+    - The cost estimator compares the via-MPC cost of all rows against the cheapest HE kernel on the largest partition using only public shapes and ratios.
+    - If via-MPC wins, all parties (including CP0) take one extra round to check whether compute parties actually hold encrypted partitions. Plaintext partitions still multiply locally; encrypted ones switch across all parties (empty partitions included).
+- **`MPA @ ndarray`:**
+    - Costed like a row-wise `Ciphertensor` of the same shape, with the same extra check round.
+    - An `MPA` held as an aggregate or encrypted shares switches once (using the aggregate's shared ciphertexts, or summing shares first) and returns an aggregate; plaintext shares multiply locally.
 
-Each partition's own product never switches on its own: that would need the trusted dealer, which takes no part in it.
+*(A single partition's own product never switches via MPC independently because CP0 does not participate in per-partition products.)*
 
 ## Conversions to shares
 
-The shares that `MPP.to_sharetensor` and `MPA.to_sharetensor` return are fixed point whatever the dtype: partitions switched from MHE come out fixed point, and integer partitions held in the clear are scaled to match, so that every party (the trusted dealer included) takes the same fixed-point steps. Integer values must therefore fit the fixed-point range, $|x| < 2^{k-f-1}$ (2^31 by default).
+`MPP.to_sharetensor` and `MPA.to_sharetensor` always return **fixed-point** `Sharetensor`s regardless of input `dtype`: encrypted partitions decode to fixed point, and plaintext integer partitions are scaled to match so all parties (including CP0) execute identical fixed-point steps. Integer inputs must therefore fit the fixed-point range ($\lvert x \rvert < 2^{K - F - 1}$, i.e., $2^{31}$ by default).
 
-[Shechi runtime](shechi-runtime.md#conversions-of-the-secure-types) lists the conversion methods.
+See [Conversions of the secure types](shechi-runtime.md#conversions-of-the-secure-types) for the full list.
 
 ## Steps that go through MPC
 
-Besides comparisons, these operations convert to shares and back on their own.
+Besides comparisons and cost-selected plaintext products, these operations switch to shares and back automatically:
 
-Ciphertensor layout changes:
-
-- `actual_transpose(mpc)` — when a non-diagonal ciphertensor needs an actual (non-lazy) transpose
-- `diagonal_contig(mpc)` — converting to diagonal-contiguous encoding from ciphertext form
-- `get_actual(mpc)` / `iget_actual(mpc)` — resolving pending transposition or diagonality
-
-Products of two partitioned tensors:
-
-- `_matmul_case_ntnt` — non-transposed × non-transposed with a switching path
-- `_matmul_case_tt` — transposed × transposed with a switching path
+- **Ciphertensor layout changes:**
+    - `actual_transpose(mpc)` — materializing a lazy transpose on a non-diagonal `Ciphertensor`.
+    - `diagonal_contig(mpc)` — converting encrypted data into diagonal-contiguous encoding.
+    - `get_actual(mpc)` / `iget_actual(mpc)` — resolving pending transposition or diagonality.
+- **Cross-partition matrix products:**
+    - `_matmul_case_ntnt` — non-transposed × non-transposed `MPP` product.
+    - `_matmul_case_tt` — transposed × transposed `MPP` product.

@@ -52,10 +52,7 @@ The programs in `applications/` are the analyses Sequre was built for and evalua
 | Metagenomic binning | `opal.codon` | Bins sequencing reads | Linear SVM |
 | Implicit image representation | `siren.codon` | Fits an image with a sine-activated network | `Sequential` with Decor's sin |
 
-Several are written for any tensor type, in the spirit of
-[one algorithm, many types](../tutorials/one-algorithm-many-types.md). The larger ones take their datasets and
-settings from the files in `applications/config/`. Most are driven by the test and benchmark runner (`opal.codon`
-and `ganon.codon` have no selector there yet):
+Several follow the generic pattern described in [One algorithm, many types](../tutorials/one-algorithm-many-types.md). The larger ones read their datasets and settings from `applications/config/`. Most are driven by the test and benchmark runner (`opal.codon` and `ganon.codon` have no selector there yet):
 
 ```bash
 sequre run -release scripts/invoke.codon run-benchmarks --local --king
@@ -63,7 +60,7 @@ sequre run -release scripts/invoke.codon run-benchmarks --local --king
 
 [Tests and benchmarks](../developers/testing.md) lists the runner's selectors.
 
-## Patterns worth copying
+## Recommended patterns
 
 - **Rows that stay with their owner.** `MPU(mpc, my_rows, "partition")` in the examples, `MPU.collective_load` in
   practice.

@@ -1,65 +1,74 @@
 # Randomness
 
-`mpc.randomness` manages the random streams of a party.
-
 _Defined in `stdlib/sequre/mpc/randomness.codon`_
 
-PRG (pseudorandom generator) streams. Every party has:
+`mpc.randomness` manages each party's pseudorandom generator (PRG) streams.
 
-- a **private stream** (key: its own pid), seeded from the operating system's randomness and known to it alone;
-- a **pairwise stream** with each other party `p` (key `p`), seeded with a seed the two exchange at startup;
-- the **global stream** (key `-1`), seeded with a seed CP0 broadcasts at startup and known to every party:
-  `with randomness.global_stream():` (the same as `seed_switch(-1)`).
+## PRG streams
 
-The seeds are fresh every run. One stream is live at a time, and draws (`rand`, `prg.random()`, ...) come from it.
-Outside every switch the private stream is live.
+Every party maintains three kinds of PRG stream, seeded fresh on every run:
 
-**Switches nest.** Inside `with randomness.seed_switch(p):` stream `p` is live; when the block exits, the stream that
-was live before it is live again, and every stream continues from where it stopped. A switch to the stream already
-live continues it. Exits must match: `restore_seed(p)` closes the innermost switch, which must be one to `p`
-(`ValueError` otherwise, and nothing changes). Prefer the `with` form: its exit runs even when the block raises, and it
-also closes a switch left open inside the block, then raises `ValueError`, which replaces an exception the block raised.
+- **Private stream** (key: `mpc.pid`): Seeded from OS randomness and known only to this party.
+- **Pairwise streams** (key: peer's `pid`): One stream per peer, seeded with a pairwise seed exchanged at startup.
+- **Global stream** (key: `-1`): Seeded from a seed broadcast by CP0 at startup and shared by every party (`with randomness.global_stream():`).
 
-**Which stream a draw uses.** Protocols name the stream of each secret draw: the dealer's values (truncation and
-comparison masks, random bits) and each party's MPC ↔ MHE switching masks come from the party's private stream, masks
-two parties agree on from their pairwise stream, and the HE protocols' masks (collective bootstrapping, encryption to
-shares) from Lattiseq's own generators. So a protocol called inside `global_stream()` keeps its secrets private and
-draws nothing from the global stream. Draws that name no stream come from the live one: initial weights
-(`randomize_weights`, a model's `compile`), `Sharetensor.rand`, MI's imputation noise, and data you draw yourself.
-`MPA.rand` is the exception: an MPA's random data is public, so it always draws from the global stream, and so do MPU's
-default (additive) `rand` and initial weights and noise on MPA-backed data.
-Draw values every party must agree on (public data, initial weights to compare with a plaintext run) under
-`global_stream()`, making the same draws at every party, CP0 included: otherwise the global stream falls out of step,
-and `sync_parties` fails.
+Only one stream is live at a time, and generic draws (`rand`, `prg.random()`, etc.) read from it. Outside any context switch, the private stream is live.
+
+### Nesting stream switches
+
+Stream switches nest:
+
+- Entering `with randomness.seed_switch(p):` makes stream `p` live; exiting restores the previously active stream, and every stream resumes where it left off. Switching to the already-live stream continues it.
+- Prefer the `with` statement over manual `switch_seed`/`restore_seed` calls: `with` cleans up on exceptions and detects unclosed inner switches (`ValueError`).
+
+### Which stream a draw uses
+
+- **Protocol secrets (explicit stream):** Protocols explicitly select their stream regardless of which stream is live. Dealer masks and switching masks read from the party's private stream; pairwise agreements read from pairwise streams; HE masks read from Lattiseq's generators. Calling a protocol inside `global_stream()` therefore keeps all protocol secrets private.
+- **User and model draws (live stream):** `randomize_weights`, `Sequential.compile`, `Sharetensor.rand`, MI imputation noise, and your own draws read from the currently live stream.
+- **Exception (`MPA.rand`):** `MPA` random data is public and always draws from the global stream (as do `MPU`'s default additive `rand`, and initial weights/noise on `MPA`-backed data).
+
+!!! tip "Keeping parties aligned"
+    Wrap draws that every party must match (such as public test data or shared initial weights) in `with mpc.randomness.global_stream():` at **every** party, including CP0. Skipping CP0 or diverging across parties causes `sync_parties` to fail with an out-of-sync error.
 
 ## Fields
 
 | Field | Type | Description |
 |---|---|---|
 | `pid` | `int` | This party's ID |
-| `live` | `int` | The live stream's key |
-| `prg_states` | `dict[int, tuple[array[u32], int]]` | The saved state of every stream except the live one, keyed by stream (−1: global; own pid: private; other pids: pairwise) |
-| `other_seeds` | `dict[int, seed_t]` | Seeds shared with each other party |
-| `global_seed` | `seed_t` | Global seed shared via trusted dealer broadcast |
+| `live` | `int` | Key of the currently active stream |
+| `prg_states` | `dict[int, tuple[array[u32], int]]` | Saved states of inactive streams (`-1`: global, `pid`: private, others: pairwise) |
+| `other_seeds` | `dict[int, seed_t]` | Pairwise seeds shared with each peer |
+| `global_seed` | `seed_t` | Global seed broadcast by the trusted dealer |
 
 ## Methods
 
 | Method | Signature | Description |
 |---|---|---|
-| `seed_switch` | `(pid)` | Context manager: `with randomness.seed_switch(pid): ...` draws from stream `pid` inside the block (switches nest) |
-| `global_stream` | `()` | Context manager: `with randomness.global_stream(): ...` draws from the global stream inside the block, for values every party draws alike (call it at every party, CP0 too). An alias of `seed_switch(-1)` |
-| `private` | `()` | Context manager: `with randomness.private(): ...` draws from this party's private stream inside the block, whatever stream is live |
-| `switch_seed` | `(pid)` | Opens a switch to stream `pid`, until the matching `restore_seed(pid)` |
-| `restore_seed` | `(pid)` | Closes the innermost switch, which must be one to `pid` (`ValueError` otherwise) |
-| `freeze_seed` | `(pid)` | Opens a switch to stream `pid`, as `switch_seed`, and remembers where the stream is. Only the global stream (`pid = -1`) can be frozen: any other `pid` raises `ValueError` (see below) |
-| `unfreeze_seed` | `(pid)` | Rewinds stream `pid` to where `freeze_seed(pid)` found it, as often as called, so that the next draws repeat the earlier ones. The innermost switch must be that `freeze_seed`'s (`ValueError` otherwise); it stays open until `restore_seed(pid)`, which keeps the draws made since the last `unfreeze_seed`. Example, the same shuffle of two lists: `freeze_seed(-1)`, `prg.shuffle(X)`, `unfreeze_seed(-1)`, `prg.shuffle(y)`, `restore_seed(-1)` |
-| `get_state` | `()` | A copy of the live stream's state |
-| `set_state` | `(state)` | Sets the live stream's state to a copy of `state` |
-| `stream_digest` | `(pid)` | A digest of where stream `pid` is (nothing is drawn): parties that drew alike from a stream they share get equal digests |
-| `reset_seed` | `(pid, seed)` | Re-seeds stream `pid`. The live stream stays where it is, unless it is `pid`'s |
-| `reset_global_seed` | `()` | Rewinds the global stream to its seed, the same at every party: to repeat shared draws, for example to run a plaintext and a secure computation from the same initial weights. No other stream changes |
-| `reset_streams` | `()` | Re-seeds every stream from the current seeds; runs at startup. No switch may be open |
+| `seed_switch` | `(pid)` | Context manager: switch to stream `pid` inside the block (nestable) |
+| `global_stream` | `()` | Context manager: switch to the global stream (`seed_switch(-1)`) |
+| `private` | `()` | Context manager: switch to this party's private stream |
+| `switch_seed` | `(pid)` | Push a switch to stream `pid` (pair with `restore_seed(pid)`) |
+| `restore_seed` | `(pid)` | Pop the innermost switch, verifying it matches `pid` (`ValueError` otherwise) |
+| `freeze_seed` | `(pid)` | Switch to stream `pid` and save its position (only `pid = -1` allowed) |
+| `unfreeze_seed` | `(pid)` | Rewind stream `pid` to the position saved by `freeze_seed(pid)` |
+| `get_state` | `()` | Return a copy of the live stream's state |
+| `set_state` | `(state)` | Restore the live stream's state from a copy |
+| `stream_digest` | `(pid)` | Return a non-consuming digest of stream `pid`'s position |
+| `reset_seed` | `(pid, seed)` | Re-seed stream `pid` (leaves the live stream unchanged unless it is `pid`) |
+| `reset_global_seed` | `()` | Rewind the global stream to its startup seed across all parties |
+| `reset_streams` | `()` | Re-seed all streams from current seeds (startup only; no switch may be open) |
 
-Rewind only the global stream (`freeze_seed`/`unfreeze_seed`, `set_state`, `reset_global_seed`). Rewinding a stream
-protocols draw from, your private stream or a pairwise one, makes the protocols reuse their masks, and two openings
-against the same mask reveal the difference of their inputs. `freeze_seed` refuses those streams.
+### Rewinding the global stream
+
+Use `freeze_seed(-1)` / `unfreeze_seed(-1)` or `reset_global_seed()` when you want multiple operations to draw identical public randomness, such as shuffling `X` and `y` identically or initializing a plaintext and a secure model with the same weights:
+
+```python
+mpc.randomness.freeze_seed(-1)
+prg.shuffle(X)
+mpc.randomness.unfreeze_seed(-1)   # rewinds to the frozen position
+prg.shuffle(y)
+mpc.randomness.restore_seed(-1)    # keeps draws since last unfreeze
+```
+
+!!! danger "Never rewind private or pairwise streams"
+    Rewinding a stream used by protocols causes masks to be reused, and opening two values under the same mask leaks their difference. `freeze_seed` raises `ValueError` for any `pid != -1`.
