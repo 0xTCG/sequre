@@ -1381,16 +1381,6 @@ class MPU[S, dtype]:
                 _ratios=mpp._ratios.copy(),
                 _local_data=zeros((mpp._local_data.shape[0], mpa.shape[1]), dtype=dtype))
         
-        mpa.aggregate()
-        # A diagonal aggregate whose stored matrix is tall with a column count that does not divide its row count (the
-        # storage M-MHE-33's fix added; lazily transposed or not) is no kernel's second factor, whatever a party's
-        # partition (V3_11 needs the sizes to divide, V3_01 leaves it out, a column-wise first factor has none): it is
-        # converted once among the compute parties and kept (MPA._without_diagonal_storage), decided from the
-        # aggregate's flags, the same at every compute party. Other diagonal aggregates keep their routes
-        aggregate = mpa._aggregate
-        if aggregate._diagonal_contiguous and aggregate._skinny and not Ciphertensor[Ciphertext]._slot_holds_column(aggregate.shape[1], aggregate.shape[0]):
-            mpa._without_diagonal_storage(rebuild_aggregate=True)
-
         _encryption = Ciphertensor[Ciphertext]()
         # As _matmul_mpa_mpp_t: a mixed MPP is encrypted at every party for the product, and TNT's diagonal-encoded result
         # is converted once through MPC to row-wise partitions, or column-wise ones for a tall product, before the cut
@@ -1398,6 +1388,37 @@ class MPU[S, dtype]:
         may_be_diagonal = False
         cut = False
         with mpp.partition_aligner(ALIGN_ENCRYPT) as aligner:
+            # A diagonal Dm stays diagonal only where every party that multiplies holds its partition encrypted row-wise
+            # for the product (M3 v01, whatever its row count) or diagonal-wise (below); else it is converted once among
+            # the compute parties and kept (the user, 2026-12-12: "U @ Dm converts unless all encrypted"). A party in
+            # the clear multiplied it by M3 v11, which refused row counts that do not divide Dm's sizes (L-355), took
+            # the route at unequal ratios from padded row counts and returned diagonal-encoded partitions that the cut
+            # below split wrongly (M-MP-45), and bootstrapped on every product (16 collective bootstraps at 8 x 8).
+            # Decided from the descriptors the aligner's round agreed (a mixed cohort's partitions in the clear count as
+            # the encryption it makes of them), the same at every compute party, before any party multiplies; a party
+            # without rows converts too, and CP0 has returned its zeros. Dm's aggregate is built here, after that round:
+            # where Dm converts and holds shares in the clear whose aggregate would be stored diagonal-wise, it is built
+            # in the named layout at once (MPA._aggregate_out_of_diagonal), not built and built again (review c34-r1-5)
+            # A cohort whose partitions are all encrypted diagonal-wise keeps the parent's route as well: a diagonal Dm
+            # is the only second factor its partitions take (M3 v11; converted, Dm met none and the product raised at
+            # the compute parties only, every call: the user, 2026-12-14, review c34-r1-1)
+            row_wise = MPU[S, dtype]._multiplies_row_wise(aligner.descriptors)
+            diagonal = MPU[S, dtype]._multiplies_diagonal(aligner.descriptors)
+            if not row_wise and not diagonal and not mpa.has_aggregate():
+                mpa._aggregate_out_of_diagonal()
+            else:
+                mpa.aggregate()
+                # Even an encrypted row-wise cohort converts a Dm that M3 v01 does not take: a tall diagonal aggregate
+                # whose column count does not divide its row count (the storage M-MHE-33's fix added, lazily transposed
+                # or not; no kernel's second factor, whatever a party's partition) and the lazy transpose of a wide one
+                # whose sides do not divide (the product raised at the compute parties only, L-355). Read from the
+                # aggregate's shape and flags, the same at every compute party
+                aggregate = mpa._aggregate
+                if aggregate._diagonal_contiguous:
+                    rows, cols = aggregate.actual_shape
+                    if ((aggregate._skinny and not Ciphertensor[Ciphertext]._slot_holds_column(aggregate.shape[1], aggregate.shape[0]))
+                            or not (diagonal or (row_wise and Ciphertensor[Ciphertext]._v3_01_supported(rows, cols, aggregate._transposed, aggregate.slots)))):
+                        mpa._without_diagonal_storage(rebuild_aggregate=True)
             if not mpp.is_empty():
                 allow_mpc_switch = mpc.default_allow_mpc_switch
                 allow_diagonal = mpc.default_allow_diagonal_results
@@ -1426,6 +1447,31 @@ class MPU[S, dtype]:
                 _encryption_unified=_encryption)
         # TNT's diagonal-encoded result converted once where no party cut (as in MPP._matmul_case_ntt)
         return result._converted_if_diagonal(may_be_diagonal and not cut, _tall(mpa.shape[1], mpp._ratios))
+
+    @staticmethod
+    def _multiplies_row_wise(descriptors: List[List[int]]) -> bool:
+        # Whether every party that holds rows multiplies a partition encrypted row-wise (the aligner's descriptors in
+        # ALIGN_ENCRYPT, after it encrypted a mixed cohort's partitions in the clear in the encrypted ones' layout); true
+        # where no party holds rows (nothing multiplies)
+        for d in descriptors:
+            if d[D_KIND] == MPP_CLEAR:
+                return False
+        if not any(d[D_KIND] == MPP_UNIFIED or d[D_KIND] == MPP_SEMI for d in descriptors):
+            return True
+        transposed, diagonal, agreed = _encrypted_layout(descriptors)
+        return agreed and not transposed and not diagonal
+
+    @staticmethod
+    def _multiplies_diagonal(descriptors: List[List[int]]) -> bool:
+        # Whether every party that holds rows multiplies a partition encrypted diagonal-wise (the descriptors as in
+        # _multiplies_row_wise); false where no party holds rows
+        for d in descriptors:
+            if d[D_KIND] == MPP_CLEAR:
+                return False
+        if not any(d[D_KIND] == MPP_UNIFIED or d[D_KIND] == MPP_SEMI for d in descriptors):
+            return False
+        transposed, diagonal, agreed = _encrypted_layout(descriptors)
+        return agreed and diagonal
 
     @staticmethod
     def _mpp_t_mpp_converts(mpc, first_descriptors: List[List[int]], other_descriptors: List[List[int]], ratios: List[int]) -> bool:

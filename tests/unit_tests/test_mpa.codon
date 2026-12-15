@@ -8,6 +8,7 @@ from sequre.utils.arrays import empty_ndarray
 from sequre.mpc.env import MPCEnv
 from sequre.types.ciphertensor import Ciphertensor, MATMUL_TNT
 from sequre.types.multiparty_aggregate import MPA
+from sequre.stdlib.builtin import maximum_axis
 from sequre.utils.testing import assert_eq, assert_eq_approx, same_at_every_party
 from sequre.utils.utils import random_floats, random_ints
 
@@ -1585,7 +1586,7 @@ def check_raised(mpc, label: str, raised: str, error: str, before: Tuple[List[in
 
 def test_mpa_setitem_raises(mpc):
     """M-MP-38: an MPA-valued setitem that raises leaves the target as it was, at every party: a row of the wrong length,
-    a layout Ciphertensor's setitem does not implement (a row-wise row into column-wise shares), an empty value into
+    a layout Ciphertensor's setitem does not implement (two row-wise rows into column-wise shares), an empty value into
     rows, an index out of range. A diagonal-encoded value, which raised at the compute parties only, is converted once
     and written, or refused before the conversion where its converted layout is one of those (cluster 33)."""
     a = cohort_matrix(mpc, 3, 4)
@@ -1610,13 +1611,14 @@ def test_mpa_setitem_raises(mpc):
     if mpc.pid:
         assert_eq_approx(f"CP{mpc.pid}:\tMPA: an empty slice into an empty selection writes nothing", revealed, a, error=1e-3)
 
-    # Layouts: a row-wise row into column-wise shares (neither side has a share in the clear)
+    # Layouts: two rows encrypted row-wise into column-wise shares (neither side has a share in the clear; one row is
+    # brought into the storage of the target's line since cluster 34: test_mpa_vectors_in_2dim_storage)
     tall = cohort_matrix(mpc, 4, 2)
     t = column_wise(mpc, tall)
-    v = mpa_vector_in_state(mpc, array([1.0, 2.0]), 2)
+    v = mpa_in_state(mpc, array([[1.0, 2.0], [0.5, -0.5]]), 2)
     before = setitem_snapshot(mpc, t, v)
-    raised = raised_by_row(t, v)
-    check_raised(mpc, "MPA: a row-wise encrypted row into column-wise shares", raised, "NotImplementedError", before, t, v, tall)
+    raised = raised_by_rows(t, v)
+    check_raised(mpc, "MPA: two rows encrypted row-wise into column-wise shares", raised, "NotImplementedError", before, t, v, tall)
     # A diagonal-encoded value raised at the compute parties only (M-MHE-34). Into row-wise shares it is converted out
     # of diagonal storage once (row-wise: a 2 x 2) and written; each compute party's share is the whole 2 x 2, so the
     # value is n_cp times it. Into a column-wise aggregate (a tall 3 x 2's) the converted value would be a row-wise
@@ -1966,6 +1968,1050 @@ def test_mpa_diagonal_conversion(mpc):
         assert_eq(f"CP{mpc.pid}:\t{label}: T holds the aggregate alone, row-wise", (t.has_plain(), t.has_encryption(), t.has_aggregate(), _diagonal_held(t)), (False, False, True, False))
 
 
+def vec4() -> ndarray[float, 1]:
+    return array([0.5, -1.25, 2.0, 0.75])
+
+
+def wide34() -> ndarray[float, 2]:
+    # 3 x 4: row-wise when encrypted (enc's rule)
+    out = zeros((3, 4))
+    for i in range(3):
+        for j in range(4):
+            out[i, j] = float((i * 7 + j * 3 + 5) % 13) / 8.0 - 0.75
+    return out
+
+
+def tall62() -> ndarray[float, 2]:
+    # 6 x 2: column-wise when encrypted (enc's rule)
+    out = zeros((6, 2))
+    for i in range(6):
+        for j in range(2):
+            out[i, j] = float((i * 5 + j * 3 + 2) % 11) / 8.0 - 0.5
+    return out
+
+
+def col51() -> ndarray[float, 2]:
+    # 5 x 1: column-wise when encrypted (enc's rule), one stored row of 5
+    return array([[0.25], [-1.5], [1.25], [0.75], [-0.5]])
+
+
+def row15() -> ndarray[float, 2]:
+    # 1 x 5: row-wise when encrypted, one stored row of 5
+    return array([[1.75, -0.25, -1.0, 0.5, 1.5]])
+
+
+def square44() -> ndarray[float, 2]:
+    # 4 x 4: row-wise when encrypted
+    out = zeros((4, 4))
+    for i in range(4):
+        for j in range(4):
+            out[i, j] = float((i * 3 + j * 5 + 1) % 9) / 4.0 - 1.0
+    return out
+
+
+def matrix_in_enc_layout(mpc, value, state: int) -> MPA[Tuple[int, int], float]:
+    # mpa_in_state (not the mixed state) with encrypted shares in enc's layout: a tall matrix column-wise
+    n_cp = mpc.comms.number_of_parties - 1
+    weight = 0.75 if mpc.pid == 1 else 0.25 / float(n_cp - 1)
+    share = value.copy() * weight if mpc.pid else value.zeros()
+    if state == 2 and mpc.pid:
+        return MPA[Tuple[int, int], float](mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, share))
+    m = MPA[Tuple[int, int], float](mpc, share)
+    if state == 1:
+        m.encrypt()
+    elif state == 3 or state == 4:
+        m.aggregate()
+        if state == 4 and mpc.pid:
+            m._plain = empty_ndarray(float, 2)
+    return m
+
+
+ONE_ELEMENT_ORIGINS = ["a vector of length 1", "x.dot(0)", "x.sum(0)", "a full sum", "an element of a row-wise matrix",
+                       "an element of a column-wise matrix", "ycol[2] of a 5 x 1 matrix (column-wise)",
+                       "m.T[3] of a 1 x 5 matrix (row-wise)"]
+ELEM_OPS = ["+", "-", "*"]
+
+
+def one_element_mpa(mpc, origin: int, state: int) -> Tuple[MPA[Tuple[int], float], float]:
+    # A one-element vector of one of ONE_ELEMENT_ORIGINS, from sources in MPA_STATES[state], and its value
+    x = vec4()
+    if origin == 0:
+        return mpa_vector_in_state(mpc, array([1.25]), state), 1.25
+    if origin == 1:
+        return mpa_vector_in_state(mpc, x, state).dot(0), (x * x).sum()
+    if origin == 2:
+        return mpa_vector_in_state(mpc, x, state).sum(0), x.sum()
+    if origin == 3:
+        w = wide34()
+        return matrix_in_enc_layout(mpc, w, state).sum(0).sum(0), w.sum()
+    if origin == 4:
+        w = wide34()
+        return matrix_in_enc_layout(mpc, w, state)[1, 2], w[1, 2]
+    if origin == 6:
+        c = col51()
+        return matrix_in_enc_layout(mpc, c, state)[2], c[2, 0]
+    if origin == 7:
+        r = row15()
+        return matrix_in_enc_layout(mpc, r, state).T[3], r[0, 3]
+    t = tall62()
+    return matrix_in_enc_layout(mpc, t, state)[1, 1], t[1, 1]
+
+
+def vector_held_like(mpc, values, like) -> MPA[Tuple[int], float]:
+    # A vector of values held as like is (shares in the clear, encrypted shares, the aggregate, or two of them)
+    if like.has_plain():
+        if like.has_encryption():
+            return mpa_vector_in_state(mpc, values, 1)
+        return mpa_vector_in_state(mpc, values, 3 if like.has_aggregate() else 0)
+    m = mpa_vector_in_state(mpc, values, 2 if like.has_encryption() else 4)
+    if like.has_encryption() and like.has_aggregate():
+        m.aggregate()
+    return m
+
+
+def elem_op(a, b, op: int):
+    if op == 0:
+        return a + b
+    if op == 1:
+        return a - b
+    return a * b
+
+
+def storage_of(m) -> str:
+    # What a compute party's MPA holds, and each ciphertensor's stored shape and flags
+    def ct_text(ct: Ciphertensor[ckks.Ciphertext]) -> str:
+        return f"{ct.shape} T{int(ct._transposed)} D{int(ct._diagonal_contiguous)}" if ct else "-"
+    plain = f"{list(m._plain.shape)}" if m.has_plain() else "-"
+    encryption = ct_text(m._encryption)
+    aggregate = ct_text(m._aggregate)
+    return f"P {plain} E {encryption} A {aggregate}"
+
+
+def away_from(values, candidates: List[float]) -> float:
+    # The first candidate at least 0.1 from every value: a comparison with it keeps a margin against the noise
+    for c in candidates:
+        if all(abs(v - c) >= 0.1 for v in values.tolist()):
+            return c
+    return candidates[-1] + 100.0
+
+
+def test_mpa_one_element_broadcast(mpc):
+    """M-MP-39, M-MP-43: a one-element vector beside a vector, on either side of +, - and *, is broadcast to the
+    vector's length in every holding: in the clear with NumPy, encrypted shares and aggregates by replicate, at every
+    compute party. Before, it broadcast under encryption only as the operation's right operand ("can only replicate to
+    larger array" at the compute parties only, CP0 having returned), and CP0's stand-in kept the first operand's shape,
+    so that the next operation CP0 took part in (a comparison through MPC) aborted every party. The one-element vectors
+    come from every origin of probe d's table (a vector of length 1, dot, sum, a full sum, an element of a row-wise and
+    of a column-wise matrix) and from a matrix with one stored row (review c34-r2-2: ycol[i] of an n x 1 matrix, m.T[j]
+    of a 1 x n one), their sources in each uniform holding. Checked: the value against NumPy, the result held as the
+    same operation of two vectors of that length is (and stored as a vector), CP0's stand-in of the result's shape, and
+    a comparison of the result through MPC with CP0 dealing."""
+    x = vec4()
+    for state in range(5):
+        for origin in range(len(ONE_ELEMENT_ORIGINS)):
+            for side in range(2):
+                for op in range(3):
+                    one, value = one_element_mpa(mpc, origin, state)
+                    vec = mpa_vector_in_state(mpc, x, state)
+                    twin = vector_held_like(mpc, array([value, value, value, value]), one)
+                    twin_vec = mpa_vector_in_state(mpc, x, state)
+                    full = array([value, value, value, value])
+                    if side == 0:
+                        label = f"MPA {MPA_STATES[state]}: ({ONE_ELEMENT_ORIGINS[origin]}) {ELEM_OPS[op]} x"
+                        r = elem_op(one, vec, op)
+                        ref = elem_op(twin, twin_vec, op)
+                        want = elem_op(full, x, op)
+                    else:
+                        label = f"MPA {MPA_STATES[state]}: x {ELEM_OPS[op]} ({ONE_ELEMENT_ORIGINS[origin]})"
+                        r = elem_op(vec, one, op)
+                        ref = elem_op(twin_vec, twin, op)
+                        want = elem_op(x, full, op)
+                    assert_eq(f"CP{mpc.pid}:\t{label}: the result's shape (CP0's stand-in too)", r.shape, (4,))
+                    held = storage_of(r)
+                    held_ref = storage_of(ref)
+                    revealed = r.reveal()
+                    c = away_from(want, [0.3, 1.1, -0.6, 2.3, -1.9])
+                    compared = (r > c).reveal()
+                    if mpc.pid:
+                        assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, want, error=0.01)
+                        assert_eq(f"CP{mpc.pid}:\t{label}: held as two vectors' result ({held} vs {held_ref})", held, held_ref)
+                        assert_eq_approx(f"CP{mpc.pid}:\t{label}: then > {c} through MPC", compared, array([float(w > c) for w in want.tolist()]), error=1e-3)
+        assert_parties_in_step(mpc, f"MPA {MPA_STATES[state]}: one-element vectors beside a vector")
+
+
+def raised_value_error(a, b, op: int) -> bool:
+    try:
+        elem_op(a, b, op)
+    except ValueError:
+        return True
+    return False
+
+
+def product_raised_value_error(a, b) -> bool:
+    # a * b of MPAs of different ranks (+ and - of a vector and a matrix still do not compile: their sum in the clear)
+    try:
+        a * b
+    except ValueError:
+        return True
+    return False
+
+
+def test_mpa_elem_wise_refusals(mpc):
+    """M-MP-42: unequal lengths where neither vector is one element raise ValueError at every party, CP0 included, before
+    any HE work, in every holding and both orders, and a public vector NumPy refuses as well; under encryption the
+    shorter vector was repeated cyclically (a wrong value, no error), in the clear NumPy raised at the compute parties
+    only, CP0 having returned. A vector times a matrix (a result of more dimensions than the vector) raises at every
+    party too, and an MPA of no elements. What note 6 leaves: a matrix and a vector, or a 1 x 1 matrix and a matrix,
+    broadcast in the clear for + and - (NumPy) and raise at the compute parties under encryption and for *, with no wrong
+    value anywhere and CP0's stand-in in the result's shape."""
+    m6 = array([0.5, -1.0, 1.5, 2.0, -0.5, 0.25])
+    x = vec4()
+    for state in range(5):
+        for op in range(3):
+            for order in range(2):
+                a = mpa_vector_in_state(mpc, m6, state)
+                b = mpa_vector_in_state(mpc, x, state)
+                raised = raised_value_error(a, b, op) if order == 0 else raised_value_error(b, a, op)
+                first = "[6]" if order == 0 else "[4]"
+                second = "[4]" if order == 0 else "[6]"
+                assert_eq(f"CP{mpc.pid}:\tMPA {MPA_STATES[state]}: {first} {ELEM_OPS[op]} {second} raises ValueError", raised, True)
+            a = mpa_vector_in_state(mpc, m6, state)
+            assert_eq(f"CP{mpc.pid}:\tMPA {MPA_STATES[state]}: [6] {ELEM_OPS[op]} a public [4] raises ValueError", raised_value_error(a, x, op), True)
+        assert_parties_in_step(mpc, f"MPA {MPA_STATES[state]}: unequal lengths")
+
+    # A vector times a matrix compiles (L-356's branch kept it from compiling) and raises at every party: an MPA keeps its
+    # rank
+    for state in range(5):
+        v = mpa_vector_in_state(mpc, x, state)
+        w = matrix_in_enc_layout(mpc, wide34(), state)
+        assert_eq(f"CP{mpc.pid}:\tMPA {MPA_STATES[state]}: [4] * [3, 4] raises ValueError", product_raised_value_error(v, w), True)
+    assert_parties_in_step(mpc, "MPA: a vector times a matrix")
+
+    empty = MPA[Tuple[int], float](mpc)
+    for op in range(3):
+        assert_eq(f"CP{mpc.pid}:\tMPA of no elements {ELEM_OPS[op]} 1.5 raises ValueError", raised_value_error(empty, 1.5, op), True)
+        assert_eq(f"CP{mpc.pid}:\tMPA x {ELEM_OPS[op]} an MPA of no elements raises ValueError", raised_value_error(mpa_vector_in_state(mpc, x, 0), empty, op), True)
+    assert_parties_in_step(mpc, "MPA of no elements")
+
+    # Note 6: a matrix beside a vector of its row's length, and a 1 x 1 matrix beside a matrix
+    w = wide34()
+    for state in range(5):
+        for op in range(3):
+            for case in range(2):
+                m = matrix_in_enc_layout(mpc, w, state)
+                if case == 0:
+                    label = f"MPA {MPA_STATES[state]}: [3, 4] {ELEM_OPS[op]} [4]"
+                    want = elem_op(w, x, op)
+                    raised = False
+                    try:
+                        r = elem_op(m, mpa_vector_in_state(mpc, x, state), op)
+                        assert_eq(f"CP{mpc.pid}:\t{label}: the result's shape", r.shape, (3, 4))
+                        revealed = r.reveal()
+                        if mpc.pid:
+                            assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, want, error=0.01)
+                    except AssertionError:
+                        raised = True
+                else:
+                    label = f"MPA {MPA_STATES[state]}: [1, 1] {ELEM_OPS[op]} [3, 4]"
+                    one = matrix_in_enc_layout(mpc, array([[1.25]]), state)
+                    want = elem_op(array([[1.25]]), w, op)
+                    raised = False
+                    try:
+                        r = elem_op(one, m, op)
+                        assert_eq(f"CP{mpc.pid}:\t{label}: the result's shape", r.shape, (3, 4))
+                        revealed = r.reveal()
+                        if mpc.pid:
+                            assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, want, error=0.01)
+                    except AssertionError:
+                        raised = True
+                # Shares in the clear on both sides (beside a cache or not) broadcast for + and - (NumPy); under
+                # encryption and for * (which encrypts) the compute parties raise, CP0 has returned its stand-in
+                clear = (state == 0 or state == 1 or state == 3) and op != 2
+                assert_eq(f"CP{mpc.pid}:\t{label}: {'broadcast' if clear else 'raises at the compute parties'}", raised, not clear and mpc.pid != 0)
+                assert_parties_in_step(mpc, label)
+
+
+def test_mpa_public_operand_shapes(mpc):
+    """M-MP-44: a public operand is brought to the result's shape at every party (NumPy), and a one-element MPA beside a
+    public vector to its length, so every compute party's share has the result's shape; the hub alone adds. Before, the
+    hub took the operand unchecked: a one-element MPA in the clear plus a public vector left the hub's share [4] and the
+    others' [1] (the reveal then failed), and a public row beside an encrypted or aggregate matrix asserted at the parties
+    that applied it. A scalar and an array of the MPA's shape take the same path as before: nothing sent for + and -."""
+    x = vec4()
+    w = wide34()
+    row = array([0.25, -0.5, 1.0, 1.5])
+    for state in range(5):
+        for op in range(3):
+            label = f"MPA {MPA_STATES[state]}: [3, 4] {ELEM_OPS[op]} a public row"
+            m = matrix_in_enc_layout(mpc, w, state)
+            r = elem_op(m, row, op)
+            held = [list(r._plain.shape) if r.has_plain() else r._encryption.actual_shape if r.has_encryption() else r._aggregate.actual_shape]
+            revealed = r.reveal()
+            if mpc.pid:
+                assert_eq(f"CP{mpc.pid}:\t{label}: this party's share in the result's shape", held, [[3, 4]])
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, elem_op(w, row, op), error=0.01)
+            assert_eq(f"CP{mpc.pid}:\t{label}: the result's shape (CP0's stand-in too)", r.shape, (3, 4))
+
+            label = f"MPA {MPA_STATES[state]}: [1] {ELEM_OPS[op]} a public [4]"
+            one = mpa_vector_in_state(mpc, array([1.25]), state)
+            r1 = elem_op(one, x, op)
+            held1 = [list(r1._plain.shape) if r1.has_plain() else r1._encryption.shape if r1.has_encryption() else r1._aggregate.shape]
+            assert_eq(f"CP{mpc.pid}:\t{label}: the result's shape (CP0's stand-in too)", r1.shape, (4,))
+            revealed1 = r1.reveal()
+            c = away_from(elem_op(array([1.25, 1.25, 1.25, 1.25]), x, op), [0.3, 1.1, -0.6, 2.3])
+            compared = (r1 > c).reveal()
+            if mpc.pid:
+                want = elem_op(array([1.25, 1.25, 1.25, 1.25]), x, op)
+                assert_eq(f"CP{mpc.pid}:\t{label}: this party's share in the result's shape", held1, [[4]])
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed1, want, error=0.01)
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: then > {c} through MPC", compared, array([float(t > c) for t in want.tolist()]), error=1e-3)
+        assert_parties_in_step(mpc, f"MPA {MPA_STATES[state]}: public operands")
+
+    # A scalar and an array of the MPA's shape: + and - send nothing, as before
+    for state in range(5):
+        for op in range(2):
+            m = matrix_in_enc_layout(mpc, w, state)
+            sent = mpc.stats.bytes_sent
+            r = elem_op(m, 2.5, op)
+            r2 = elem_op(m, w, op)
+            sent = mpc.stats.bytes_sent - sent
+            revealed = r.reveal()
+            revealed2 = r2.reveal()
+            if mpc.pid:
+                assert_eq(f"CP{mpc.pid}:\tMPA {MPA_STATES[state]}: {ELEM_OPS[op]} a scalar and {ELEM_OPS[op]} an array of its shape send nothing", sent, 0)
+                assert_eq_approx(f"CP{mpc.pid}:\tMPA {MPA_STATES[state]}: {ELEM_OPS[op]} 2.5", revealed, elem_op(w, 2.5, op), error=0.01)
+                assert_eq_approx(f"CP{mpc.pid}:\tMPA {MPA_STATES[state]}: {ELEM_OPS[op]} an array of its shape", revealed2, elem_op(w, w, op), error=0.01)
+    assert_parties_in_step(mpc, "MPA: a scalar and an array of the MPA's shape")
+
+
+def tall63() -> ndarray[float, 2]:
+    # 6 x 3: column-wise when encrypted (enc's rule)
+    out = zeros((6, 3))
+    for i in range(6):
+        for j in range(3):
+            out[i, j] = float((i * 5 + j * 3 + 1) % 11) / 8.0 - 0.5
+    return out
+
+
+def wide26() -> ndarray[float, 2]:
+    # 2 x 6: row-wise when encrypted
+    out = zeros((2, 6))
+    for i in range(2):
+        for j in range(6):
+            out[i, j] = float(i * 6 + j) * 0.25 - 1.5
+    return out
+
+
+def tall86() -> ndarray[float, 2]:
+    # 8 x 6: column-wise when encrypted
+    out = zeros((8, 6))
+    for i in range(8):
+        for j in range(6):
+            out[i, j] = float((i * 5 + j * 3) % 11) * 0.25 - 1.0
+    return out
+
+
+HOLDINGS_B = ["encrypted shares", "an aggregate", "shares in the clear beside their aggregate"]
+
+
+def matrix_held(mpc, value, holding: int, encoding: str) -> MPA[Tuple[int, int], float]:
+    # An MPA of value held as HOLDINGS_B[holding] (shares split as mpa_in_state splits them), its ciphertexts in
+    # encoding (enc's rule where empty: a tall matrix column-wise)
+    n_cp = mpc.comms.number_of_parties - 1
+    weight = 0.75 if mpc.pid == 1 else 0.25 / float(n_cp - 1)
+    share = value.copy() * weight if mpc.pid else value.zeros()
+    if not mpc.pid:
+        return MPA[Tuple[int, int], float](mpc, share)
+    if holding == 2:
+        m = MPA[Tuple[int, int], float](mpc, share)
+        if encoding:
+            with mpc.default_encoding(encoding):
+                m.aggregate()
+        else:
+            m.aggregate()
+        return m
+    ct = Ciphertensor[ckks.Ciphertext].enc(mpc, share, encoding=encoding) if encoding else Ciphertensor[ckks.Ciphertext].enc(mpc, share)
+    if holding == 0:
+        return MPA[Tuple[int, int], float](mpc, ct)
+    return MPA[Tuple[int, int], float](mpc, ct.aggregate(mpc), aggregate=True)
+
+
+def vector_held(mpc, values, holding: int) -> MPA[Tuple[int], float]:
+    # A vector held as HOLDINGS_B[holding], stored as a vector
+    return mpa_vector_in_state(mpc, values, [2, 4, 3][holding])
+
+
+def ct_storage(ct: Ciphertensor[ckks.Ciphertext]) -> str:
+    return f"{ct.shape} T{int(ct._transposed)} D{int(ct._diagonal_contiguous)}" if ct else "-"
+
+
+def check_representations(mpc, label: str, r, want):
+    # r's value at every compute party, each representation on its own (shares in the clear and the aggregate of
+    # shares beside their aggregate hold the same elements), and an aggregate the same at every compute party
+    has_plain = r.has_plain() and (r.has_aggregate() or r.has_encryption())
+    if mpc.pid and r.has_aggregate():
+        assert_eq(f"CP{mpc.pid}:\t{label}: the aggregate the same at every party", same_at_every_party(mpc, r._aggregate._data), True)
+    revealed = r.reveal()
+    if mpc.pid:
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, want, error=1e-3)
+    # The share in the clear alone, where the result holds it beside ciphertexts: a copy without them revealed (every
+    # compute party holds r alike, so they all reveal the same kind; CP0 reveals its stand-in either way)
+    alone = MPA(mpc, r._plain.copy()) if (mpc.pid == 0 or has_plain) else r
+    revealed_alone = alone.reveal()
+    if mpc.pid and has_plain:
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}: the share in the clear alone", revealed_alone, want, error=1e-3)
+
+
+def row_read(row, form: int):
+    if form == 0:
+        return row[0]
+    if form == 1:
+        return row[1]
+    if form == 2:
+        return row[-1]
+    if form == 3:
+        return row[1:3]
+    return row[:]
+
+
+ROW_READS = ["row[0]", "row[1]", "row[-1]", "row[1:3]", "row[:]"]
+
+
+def row_read_want(values, form: int):
+    n = values.shape[0]
+    if form == 0:
+        return values[0:1]
+    if form == 1:
+        return values[1:2]
+    if form == 2:
+        return values[n - 1:n]
+    if form == 3:
+        return values[1:3]
+    return values.copy()
+
+
+def source_row(mpc, source: int, holding: int):
+    # A vector kept in 2-dim storage (M-MP-40), from each source of the brief's table, its values, and the element
+    # X[i, j] of its matrix it is read from as row[1] (stored as getitem's result of row[1] is stored)
+    m = tall63()
+    if source == 0:
+        x = matrix_held(mpc, m, holding, "")
+        return x[2], array([m[2, 0], m[2, 1], m[2, 2]]), x[2, 1]
+    if source == 1:
+        x = matrix_held(mpc, m, holding, ENC_ROW)
+        xt = x.T
+        return xt[1], array([m[k, 1] for k in range(6)]), xt[1, 1]
+    if source == 2:
+        x = matrix_held(mpc, m, holding, ENC_DIAG)
+        return x[2], array([m[2, 0], m[2, 1], m[2, 2]]), matrix_held(mpc, m, holding, "")[2, 1]
+    x = matrix_held(mpc, m, holding, "")
+    return x[2:3][0], array([m[2, 0], m[2, 1], m[2, 2]]), x[2, 1]
+
+
+ROW_SOURCES = ["Mcw[2] (a row of column-wise shares)", "Mrw.T[1]", "Mdg[2] (a tall diagonal matrix's row)", "Mcw[2:3][0]"]
+
+
+def test_mpa_vectors_in_2dim_storage(mpc):
+    """M-MP-40: getitem on a vector an MPA keeps in 2-dim storage (a row of column-wise shares, stored [n, 1] flagged
+    transposed) reads along the vector: before, it read the stored rows, so row[0] and row[0:k] gave the whole row and
+    any other start an MPA of no elements, which raised at its next use; beside shares in the clear the result held a
+    right share and the whole row as its aggregate, which its reveal read. Every source of the brief's table (a row of
+    column-wise shares, Mrw.T[j], a row of a tall diagonal matrix, Mcw[2:3][0]), held as encrypted shares, an aggregate,
+    and shares in the clear beside their aggregate: the value, each representation on its own, an aggregate's copies
+    the same at every party, and row[1] stored as X[i, j] of that matrix is. A vector stored as a vector reads as before."""
+    for holding in range(3):
+        for source in range(4):
+            for form in range(5):
+                row, values, element = source_row(mpc, source, holding)
+                if form == 3 and values.shape[0] < 3:
+                    continue
+                label = f"MPA ({HOLDINGS_B[holding]}): {ROW_SOURCES[source]}, {ROW_READS[form]}"
+                r = row_read(row, form)
+                assert_eq(f"CP{mpc.pid}:\t{label}: the result's shape", r.shape, row_read_want(values, form).shape)
+                # (shares in the clear beside a diagonal aggregate drop it at the getitem, cluster 33: nothing stored)
+                if form == 1 and mpc.pid and (r.has_aggregate() or r.has_encryption()):
+                    stored = ct_storage(r._aggregate if r.has_aggregate() else r._encryption)
+                    stored_element = ct_storage(element._aggregate if element.has_aggregate() else element._encryption)
+                    assert_eq(f"CP{mpc.pid}:\t{label}: stored as X[i, j] is ({stored} vs {stored_element})", stored, stored_element)
+                check_representations(mpc, label, r, row_read_want(values, form))
+            assert_parties_in_step(mpc, f"MPA ({HOLDINGS_B[holding]}): {ROW_SOURCES[source]}")
+
+    # A vector stored as a vector (a row of row-wise shares) reads as before, stored as a vector
+    m = tall63()
+    for holding in range(3):
+        x = matrix_held(mpc, m, holding, ENC_ROW)
+        row = x[2]
+        r = row[1:3]
+        if mpc.pid and not r.has_plain():
+            ct = r._aggregate if r.has_aggregate() else r._encryption
+            assert_eq(f"CP{mpc.pid}:\tMPA ({HOLDINGS_B[holding]}): Mrw[2][1:3] stored as a vector", ct.ndim, 1)
+        check_representations(mpc, f"MPA ({HOLDINGS_B[holding]}): Mrw[2][1:3]", r, array([m[2, 1], m[2, 2]]))
+
+
+def operand_storage(m) -> str:
+    # The storage of the representation an operand contributes: its encrypted shares (those * builds from shares in the
+    # clear included, stored as encrypt() stores them) where it holds them, else its aggregate
+    return ct_storage(m._encryption) if m.has_encryption() else ct_storage(m._aggregate)
+
+
+def meeting(mpc, case: int, holding: int):
+    # One of MEETINGS: what is set or computed, its value, and the storage the result takes (self's: the target's, or
+    # that of the representation the left operand contributes, read after the operation)
+    m = tall63()
+    v_values = array([0.5, -0.25, 1.25])
+    row_values = array([m[2, 0], m[2, 1], m[2, 2]])
+    if case == 0:
+        row = matrix_held(mpc, m, holding, "")[2]
+        r = row + vector_held(mpc, v_values, holding)
+        return r, row_values + v_values, operand_storage(row)
+    if case == 1:
+        v = vector_held(mpc, v_values, holding)
+        r = v + matrix_held(mpc, m, holding, "")[2]
+        return r, v_values + row_values, operand_storage(v)
+    if case == 2:
+        row = matrix_held(mpc, m, holding, "")[2]
+        r = row * vector_held(mpc, v_values, holding)
+        return r, row_values * v_values, operand_storage(row)
+    if case == 3:
+        row = matrix_held(mpc, m, holding, "")[2]
+        before = ct_storage(row._aggregate if row.has_aggregate() else row._encryption)
+        row[1] += vector_held(mpc, array([0.75]), holding)
+        want = row_values.copy()
+        want[1] += 0.75
+        return row, want, before
+    if case == 4:
+        row = matrix_held(mpc, m, holding, "")[2]
+        before = ct_storage(row._aggregate if row.has_aggregate() else row._encryption)
+        row[1] += 1.5
+        want = row_values.copy()
+        want[1] += 1.5
+        return row, want, before
+    if case == 5:
+        row = matrix_held(mpc, m, holding, "")[2]
+        before = ct_storage(row._aggregate if row.has_aggregate() else row._encryption)
+        row[0:2] = vector_held(mpc, array([0.5, -0.25]), holding)
+        return row, array([0.5, -0.25, m[2, 2]]), before
+    if case == 6:
+        v = vector_held(mpc, v_values, holding)
+        before = ct_storage(v._aggregate if v.has_aggregate() else v._encryption)
+        v[0:2] = matrix_held(mpc, m, holding, "")[2][0:2]
+        return v, array([m[2, 0], m[2, 1], 1.25]), before
+    if case == 7:
+        v = vector_held(mpc, v_values, holding)
+        before = ct_storage(v._aggregate if v.has_aggregate() else v._encryption)
+        v[:] = matrix_held(mpc, m, holding, "")[2]
+        return v, row_values, before
+    raise ValueError("no such meeting")
+
+
+MEETINGS = ["row + v", "v + row", "row * v", "row[1] += one", "row[1] += 1.5", "row[0:2] = two", "v[0:2] = row[0:2]",
+            "v[:] = row"]
+
+
+def matrix_meeting(mpc, case: int, holding: int) -> Tuple[MPA[Tuple[int, int], float], ndarray[float, 2], str]:
+    # One of MATRIX_MEETINGS on a matrix: the target, its value, and its storage before
+    m = tall63()
+    v_values = array([0.5, -0.25, 1.25])
+    if case == 0:
+        x = matrix_held(mpc, m, holding, "")
+        before = ct_storage(x._aggregate if x.has_aggregate() else x._encryption)
+        x[1, 2] += vector_held(mpc, array([0.75]), holding)
+        want = m.copy()
+        want[1, 2] += 0.75
+        return x, want, before
+    if case == 1:
+        x = matrix_held(mpc, m, holding, "")[2:3]
+        before = ct_storage(x._aggregate if x.has_aggregate() else x._encryption)
+        x[0] = vector_held(mpc, v_values, holding)
+        return x, array([[0.5, -0.25, 1.25]]), before
+    if case == 2:
+        x = matrix_held(mpc, m, holding, "")
+        before = ct_storage(x._aggregate if x.has_aggregate() else x._encryption)
+        x[0] = vector_held(mpc, v_values, holding)
+        want = m.copy()
+        want[0, 0], want[0, 1], want[0, 2] = 0.5, -0.25, 1.25
+        return x, want, before
+    if case == 3:
+        t = tall86()
+        w = wide26()
+        x = matrix_held(mpc, t, holding, "")
+        before = ct_storage(x._aggregate if x.has_aggregate() else x._encryption)
+        x[0] = matrix_held(mpc, w, holding, "")[1]
+        want = t.copy()
+        for j in range(6):
+            want[0, j] = w[1, j]
+        return x, want, before
+    t = tall86()
+    w = wide26()
+    y = matrix_held(mpc, w, holding, "")
+    before = ct_storage(y._aggregate if y.has_aggregate() else y._encryption)
+    y[1] = matrix_held(mpc, t, holding, "")[3]
+    want = w.copy()
+    for j in range(6):
+        want[1, j] = t[3, j]
+    return y, want, before
+
+
+MATRIX_MEETINGS = ["X[1, 2] += one (X column-wise)", "X[0] = v (X one row of column-wise shares)",
+                   "X[0] = v (X tall, column-wise)", "X[0] = a row of a row-wise matrix (X column-wise)",
+                   "Y[1] = a row of column-wise shares (Y row-wise)"]
+
+
+def test_mpa_vectors_meet(mpc):
+    """M-MP-40: a vector in 2-dim storage meets a vector stored as a vector (row + v, v + row, row * v, row[i] += one,
+    row[i] += 1.5, row[0:2] = two and back, X[i, j] += one, X[0] = v on a one-row and a tall column-wise matrix, a row of
+    one layout set into a matrix of the other): the operation brings the two to one storage at every compute party and
+    runs. Before, the element-wise operations asserted in local_broadcast at the compute parties only (CP0 had
+    returned), and the setitems raised NotImplementedError. The result takes self's storage (the target's for a
+    setitem); the value at every party, an aggregate's copies the same."""
+    for holding in range(3):
+        for case in range(len(MEETINGS)):
+            label = f"MPA ({HOLDINGS_B[holding]}): {MEETINGS[case]}"
+            r, want, storage = meeting(mpc, case, holding)
+            if mpc.pid and not r.has_plain():
+                stored = ct_storage(r._aggregate if r.has_aggregate() else r._encryption)
+                assert_eq(f"CP{mpc.pid}:\t{label}: self's storage ({stored} vs {storage})", stored, storage)
+            check_representations(mpc, label, r, want)
+        assert_parties_in_step(mpc, f"MPA ({HOLDINGS_B[holding]}): vectors in 2-dim storage meet vectors")
+        for case in range(len(MATRIX_MEETINGS)):
+            label = f"MPA ({HOLDINGS_B[holding]}): {MATRIX_MEETINGS[case]}"
+            x, want, storage = matrix_meeting(mpc, case, holding)
+            if mpc.pid and not x.has_plain():
+                stored = ct_storage(x._aggregate if x.has_aggregate() else x._encryption)
+                assert_eq(f"CP{mpc.pid}:\t{label}: the target's storage ({stored} vs {storage})", stored, storage)
+            check_representations(mpc, label, x, want)
+        assert_parties_in_step(mpc, f"MPA ({HOLDINGS_B[holding]}): setitems of vectors into matrices")
+
+
+def row_reduction(row, case: int):
+    if case == 0:
+        return row.sum(0)
+    if case == 1:
+        return row.dot(0)
+    if case == 2:
+        return row * row.sum(0)
+    if case == 3:
+        return row - row.dot(0)
+    if case == 4:
+        return row ** 2
+    return row ** 3
+
+
+ROW_REDUCTIONS = ["row.sum(0)", "row.dot(0)", "row * row.sum(0)", "row - row.dot(0)", "row ** 2", "row ** 3"]
+
+
+def row_reduction_want(values, case: int):
+    total = values.sum()
+    squares = (values * values).sum()
+    if case == 0:
+        return array([total])
+    if case == 1:
+        return array([squares])
+    if case == 2:
+        return values * total
+    if case == 3:
+        return values - squares
+    if case == 4:
+        return values * values
+    return values * values * values
+
+
+def test_mpa_vectors_in_2dim_storage_sums(mpc):
+    """Review c34-r1-3: sum(0) and dot(0) of a vector an MPA keeps in 2-dim storage are its sum and its sum of squares,
+    one element at every party. MPA.sum handed the storage to Ciphertensor.sum, which read it as a matrix (the
+    transposed flag turned the full sum into each stored row's own value): the compute parties held the row itself, or
+    its squares, where CP0 held one element, and since the change row * row.sum(0) ran to the row squared. Also
+    review c34-r1-6: row ** 2 and row ** 3 of a row held in the clear beside its aggregate (the encryption as a vector
+    met the aggregate's [n, 1] storage at the compute parties only), and an empty selection of such a vector, which
+    takes a float and writes nothing (it asserted in Ciphertensor's setitem at the compute parties). Every source of
+    M-MP-40's table, in E, A and P beside A: the shape at every party and the value."""
+    for holding in range(3):
+        for source in range(4):
+            for case in range(len(ROW_REDUCTIONS)):
+                row, values, _ = source_row(mpc, source, holding)
+                label = f"MPA ({HOLDINGS_B[holding]}): {ROW_SOURCES[source]}, {ROW_REDUCTIONS[case]}"
+                r = row_reduction(row, case)
+                want = row_reduction_want(values, case)
+                assert_eq(f"CP{mpc.pid}:\t{label}: the result's shape", r.shape, want.shape)
+                check_representations(mpc, label, r, want)
+            row, values, _ = source_row(mpc, source, holding)
+            row[1:1] = 9.0
+            check_representations(mpc, f"MPA ({HOLDINGS_B[holding]}): {ROW_SOURCES[source]}, row[1:1] = 9.0", row, values)
+            assert_parties_in_step(mpc, f"MPA ({HOLDINGS_B[holding]}): {ROW_SOURCES[source]}, sums")
+
+
+def test_mpa_one_element_keeps_aggregate(mpc):
+    """Review c34-r1-2: v * one, one a one-element MPA held only in the clear, aggregates one itself, as at the parent:
+    one keeps its aggregate, and a second product by it sends the broadcast's council alone. Built on a broadcast copy
+    of one, the aggregate was lost, and every product sent it again (2.6 MB a product). v held as P, P beside E, E,
+    and P beside A (the holdings that take the branch)."""
+    x = vec4()
+    for state in range(4):
+        v = mpa_vector_in_state(mpc, x, state)
+        one = mpa_vector_in_state(mpc, array([1.25]), 0)
+        label = f"MPA {MPA_STATES[state]} * a one-element MPA in the clear"
+        sent = mpc.stats.bytes_sent
+        r = v * one
+        sent = mpc.stats.bytes_sent - sent
+        sent_again = mpc.stats.bytes_sent
+        r2 = v * one
+        sent_again = mpc.stats.bytes_sent - sent_again
+        kept = mpc.pid != 0 and one.has_aggregate()
+        got = r.reveal()
+        got_again = r2.reveal()
+        if mpc.pid:
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}", got, x * 1.25, error=1e-3)
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}, again", got_again, x * 1.25, error=1e-3)
+            assert_eq(f"CP{mpc.pid}:\t{label}: one keeps its aggregate, and the second product sends a tenth of the first's bytes at most ({sent_again} B, {sent} B)", (kept, sent_again * 10 <= sent), (True, True))
+    assert_parties_in_step(mpc, "MPA: v * a one-element MPA in the clear")
+
+
+def test_mpa_one_element_from_one_stored_row(mpc):
+    """Review c34-r2-2: an element of a matrix with one stored row (ycol[i] of an n x 1 matrix, column-wise when
+    encrypted; m.T[j] of a 1 x n one) came out of getitem as a vector flagged transposed, as its matrix. As the first
+    operand of + or * beside a vector, or times a public vector, it passed the flag to the result, and Ciphertensor's
+    element-wise check wrote it into the other vector, which the operation only reads. expand_dims() of either then read
+    the vector as a column: its product with a matrix was the first element times the matrix's first row, with no
+    error, and setting it into a matrix's row asserted at the compute parties only. Checked, in the encrypted holdings:
+    one unflagged, the result and r.expand_dims() held as two vectors' are, v unflagged (it may keep the aggregate a
+    product built) with its value, the products of r.expand_dims() with a public and an encrypted matrix, m[1] = r, and
+    one * a public vector. Review c34-r2-4: m[1, 2] = one and ycol[1] = ycol[1] * 2.0 (refused at the compute parties
+    only, the parent's too). Review c34-r2-1: an aggregate v + one sent the replicate's council and then aggregated one
+    (2.6 MB a sum): as many bytes as beside a vector of one now."""
+    x = vec4()
+    m = square44()
+    for state in range(1, 5):
+        for origin in range(6, 8):
+            for op in [0, 2]:
+                one, value = one_element_mpa(mpc, origin, state)
+                v = mpa_vector_in_state(mpc, x, state)
+                full = array([value, value, value, value])
+                twin = vector_held_like(mpc, full, one)
+                twin_v = mpa_vector_in_state(mpc, x, state)
+                label = f"MPA {MPA_STATES[state]}: ({ONE_ELEMENT_ORIGINS[origin]}) {ELEM_OPS[op]} x"
+                r = elem_op(one, v, op)
+                ref = elem_op(twin, twin_v, op)
+                want = elem_op(full, x, op)
+                held_one, held, held_ref, after = storage_of(one), storage_of(r), storage_of(ref), storage_of(v)
+                revealed_v = v.reveal()
+                e = r.expand_dims()
+                held_e, held_e_ref = storage_of(e), storage_of(ref.expand_dims())
+                want_row = array([want.tolist()])
+                product = (e @ m).reveal()
+                encrypted_product = want_row @ m
+                if state == 2 or state == 4:
+                    encrypted_product = (e @ matrix_in_enc_layout(mpc, m, 2)).reveal()
+                rows = matrix_in_enc_layout(mpc, m, state)
+                rows[1] = r
+                written = rows.reveal()
+                want_rows = m.copy()
+                for j in range(4):
+                    want_rows[1, j] = want[j]
+                by_public = one * x
+                by_public_ref = twin * x
+                held_public, held_public_ref = storage_of(by_public), storage_of(by_public_ref)
+                revealed = r.reveal()
+                revealed_public = by_public.reveal()
+                if mpc.pid:
+                    assert_eq(f"CP{mpc.pid}:\t{label}: one unflagged ({held_one})", "T1" in held_one, False)
+                    assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, want, error=0.01)
+                    assert_eq(f"CP{mpc.pid}:\t{label}: held as two vectors' result ({held} vs {held_ref})", held, held_ref)
+                    assert_eq(f"CP{mpc.pid}:\t{label}: x unflagged ({after})", "T1" in after, False)
+                    assert_eq_approx(f"CP{mpc.pid}:\t{label}: x's value as it was", revealed_v, x, error=0.01)
+                    assert_eq(f"CP{mpc.pid}:\t{label}: expand_dims() held as two vectors' result's ({held_e} vs {held_e_ref})", held_e, held_e_ref)
+                    assert_eq_approx(f"CP{mpc.pid}:\t{label}: expand_dims() @ a public matrix", product, want_row @ m, error=0.02)
+                    assert_eq_approx(f"CP{mpc.pid}:\t{label}: expand_dims() @ an encrypted matrix", encrypted_product, want_row @ m, error=0.02)
+                    assert_eq_approx(f"CP{mpc.pid}:\t{label}: set into a matrix's row", written, want_rows, error=0.01)
+                    assert_eq(f"CP{mpc.pid}:\t{label}: one * a public vector held as a vector's ({held_public} vs {held_public_ref})", held_public, held_public_ref)
+                    assert_eq_approx(f"CP{mpc.pid}:\t{label}: one * a public vector", revealed_public, full * x, error=0.01)
+        assert_parties_in_step(mpc, f"MPA {MPA_STATES[state]}: one-element vectors of one stored row")
+
+    # Review c34-r2-4: setitems of such an element into 2-dim storage were refused at the compute parties only
+    # (NotImplementedError), the parent's too, the one-column matrix's own updates included
+    c = col51()
+    for state in [2, 4]:
+        for origin in range(6, 8):
+            one, value = one_element_mpa(mpc, origin, state)
+            rows = matrix_in_enc_layout(mpc, m, state)
+            rows[1, 2] = one
+            want_rows = m.copy()
+            want_rows[1, 2] = value
+            column = matrix_in_enc_layout(mpc, c, state)
+            column[1] = column[1] * 2.0
+            want_column = c.copy()
+            want_column[1, 0] = 2.0 * c[1, 0]
+            written_rows = rows.reveal()
+            written_column = column.reveal()
+            if mpc.pid:
+                label = f"MPA {MPA_STATES[state]}: ({ONE_ELEMENT_ORIGINS[origin]})"
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: m[1, 2] = one", written_rows, want_rows, error=0.01)
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: ycol[1] = ycol[1] * 2.0", written_column, want_column, error=0.01)
+    assert_parties_in_step(mpc, "MPA: setitems of one-element vectors of one stored row")
+
+    for origin in range(6, 8):
+        for state in [2, 4]:
+            one, value = one_element_mpa(mpc, origin, state)
+            single = vector_held_like(mpc, array([value]), one)
+            v = mpa_vector_in_state(mpc, x, 4)
+            w = mpa_vector_in_state(mpc, x, 4)
+            label = f"MPA only an aggregate + ({ONE_ELEMENT_ORIGINS[origin]}, {MPA_STATES[state]})"
+            sent = mpc.stats.bytes_sent
+            r = v + one
+            sent = mpc.stats.bytes_sent - sent
+            sent_single = mpc.stats.bytes_sent
+            r_single = w + single
+            sent_single = mpc.stats.bytes_sent - sent_single
+            got = r.reveal()
+            got_single = r_single.reveal()
+            if mpc.pid:
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}", got, x + value, error=0.01)
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: beside a vector of one", got_single, x + value, error=0.01)
+                assert_eq(f"CP{mpc.pid}:\t{label}: as many bytes as beside a vector of one ({sent} B, {sent_single} B)", sent, sent_single)
+    assert_parties_in_step(mpc, "MPA: an aggregate + a one-element vector of one stored row")
+
+
+def test_mpa_vectors_in_2dim_storage_expand_dims(mpc):
+    """Review c34-r2-3: expand_dims() of a vector an MPA keeps in 2-dim storage (M-MP-40) handed the storage to
+    Ciphertensor.expand_dims, which gave [n, 1] a third dimension: the next read of the result raised at the compute
+    parties only, CP0 holding its (1, n) stand-in. Since the change row + v is held in the row's storage too. A row of
+    column-wise shares is a 1 x n matrix in that storage already (copied as it is); other storage goes through a vector
+    (row.T: the storage of a column, review c34-r3-2). Every source of M-MP-40's table in E, A and P beside A, the row
+    itself, row + v and row.T: the shape at every party, the value, each representation on its own, and a product with
+    a public matrix."""
+    for holding in range(3):
+        for source in range(4):
+            for case in range(3):
+                row, values, _ = source_row(mpc, source, holding)
+                n = values.shape[0]
+                plus = [")", " + v)", ").T"][case]
+                label = f"MPA ({HOLDINGS_B[holding]}): ({ROW_SOURCES[source]}{plus}.expand_dims()"
+                want = values
+                if case == 1:
+                    w = array([0.25 * float(k) - 0.5 for k in range(n)])
+                    v = mpa_vector_in_state(mpc, w, [2, 4, 3][holding])
+                    row = row + v
+                    want = values + w
+                elif case == 2:
+                    row = row.T
+                e = row.expand_dims()
+                assert_eq(f"CP{mpc.pid}:\t{label}: the shape", e.shape, (1, n))
+                want_e = array([want.tolist()])
+                check_representations(mpc, label, e, want_e)
+                public = zeros((n, 3))
+                for i in range(n):
+                    for j in range(3):
+                        public[i, j] = float((i * 2 + j * 5 + 1) % 7) / 4.0 - 0.75
+                product = (e @ public).reveal()
+                if mpc.pid:
+                    assert_eq_approx(f"CP{mpc.pid}:\t{label} @ a public matrix", product, want_e @ public, error=0.02)
+            assert_parties_in_step(mpc, f"MPA ({HOLDINGS_B[holding]}): {ROW_SOURCES[source]}, expand_dims")
+
+
+def values84() -> ndarray[float, 2]:
+    # 8 x 4: column-wise when encrypted with ENC_COL
+    out = zeros((8, 4))
+    for i in range(8):
+        for j in range(4):
+            out[i, j] = float((i * 5 + j * 3 + 1) % 7) / 4.0 - 0.5
+    return out
+
+
+def refused_with_assertion(m, v) -> bool:
+    # m + v, refused at the compute parties only (note 6's class: a 1 x 4 matrix held column-wise beside a vector under
+    # encryption, local_broadcast's AssertionError); CP0 returns its stand-in
+    try:
+        m + v
+    except AssertionError:
+        return True
+    return False
+
+
+def vector_built_flagged(mpc, values, state: int) -> MPA[Tuple[int], float]:
+    # A vector a program builds on a tensor flagged transposed (Ciphertensor.T of a vector), as encrypted shares
+    # (state 2) or an aggregate (state 4); CP0 holds its zeros in the clear
+    n_cp = mpc.comms.number_of_parties - 1
+    weight = 0.75 if mpc.pid == 1 else 0.25 / float(n_cp - 1)
+    share = values.copy() * weight if mpc.pid else values.zeros()
+    if not mpc.pid:
+        return MPA(mpc, share)
+    ct = Ciphertensor[ckks.Ciphertext].enc(mpc, share, encoding=ENC_ROW)
+    if state == 2:
+        return MPA[Tuple[int], float](mpc, ct.T)
+    return MPA[Tuple[int], float](mpc, ct.aggregate(mpc).T, aggregate=True)
+
+
+def test_mpa_vector_transpose(mpc):
+    """Review c34-r3-1: a vector's .T came back flagged transposed, and so did maximum_axis(m, axis=1), which ends in
+    .T; expand_dims() then read the vector as a column, so r.expand_dims() @ a public matrix was r's first element
+    times the matrix's first row at every compute party, with no error (the parent's too; one.T + v, which the parent
+    refused, ran to it), and m[1] = r asserted at the compute parties only. A vector's .T is the vector now, as NumPy's.
+    Encrypted shares and an aggregate: v.T, v.T + w, v.T * w and one.T + v held unflagged, their value, the shape and
+    the product of their expand_dims() with a public matrix, and m[1] = r; maximum_axis(m, axis=1) of a matrix in the
+    clear and held column-wise. Review c34-r4-2: a vector a program builds on a flagged tensor (MPA(mpc, ct.T)) was
+    refused by setitems at the compute parties only and kept the flag through sums and products: the constructors from
+    ciphertexts unflag a vector, so it is checked as v.T is. Review c34-r3-2 (L-369): Mcw[2:3] + v, refused at the
+    compute parties, left v flagged (the operation's check wrote the flag into it): v unflagged afterwards and its
+    product right."""
+    x = vec4()
+    w_values = array([0.25, 1.0, -0.5, 1.5])
+    public = square44()
+    for state in [2, 4]:
+        for case in range(6):
+            v = mpa_vector_in_state(mpc, x, state)
+            w = mpa_vector_in_state(mpc, w_values, state)
+            one = mpa_vector_in_state(mpc, array([1.25]), state)
+            r = v.T
+            want = x
+            if case >= 4:
+                r = vector_built_flagged(mpc, x, state)
+                if case == 5:
+                    r = r + w
+                    want = x + w_values
+            if case == 1:
+                r = v.T + w
+                want = x + w_values
+            elif case == 2:
+                r = v.T * w
+                want = x * w_values
+            elif case == 3:
+                r = one.T + v
+                want = x + 1.25
+            label = f"MPA {MPA_STATES[state]}: {['v.T', 'v.T + w', 'v.T * w', 'one.T + v', 'MPA(mpc, ct.T)', 'MPA(mpc, ct.T) + w'][case]}"
+            held = storage_of(r)
+            e = r.expand_dims()
+            shape = e.shape
+            product = (e @ public).reveal()
+            rows = matrix_in_enc_layout(mpc, public, state)
+            rows[1] = r
+            written = rows.reveal()
+            revealed = r.reveal()
+            want_rows = public.copy()
+            for j in range(4):
+                want_rows[1, j] = want[j]
+            if mpc.pid:
+                assert_eq(f"CP{mpc.pid}:\t{label}: held unflagged ({held})", "T1" in held, False)
+                assert_eq(f"CP{mpc.pid}:\t{label}: expand_dims()'s shape", shape, (1, 4))
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, want, error=0.01)
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: expand_dims() @ a public matrix", product, array([want.tolist()]) @ public, error=0.02)
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: set into a matrix's row", written, want_rows, error=0.01)
+        assert_parties_in_step(mpc, f"MPA {MPA_STATES[state]}: a vector's transpose")
+
+    m = wide34()
+    want_max = array([max(m[i, j] for j in range(4)) for i in range(3)])
+    public33 = square44()[0:3, 0:3].copy()
+    for layout in range(3):
+        if layout == 0:
+            held_m = mpa_in_state(mpc, m, 0)
+        else:
+            held_m = matrix_held(mpc, m, layout - 1, ENC_COL)
+        label = f"MPA {['in the clear', 'encrypted column-wise', 'an aggregate column-wise'][layout]}: maximum_axis(m, axis=1)"
+        r = maximum_axis(mpc, held_m, 1)
+        held = storage_of(r)
+        product = (r.expand_dims() @ public33).reveal()
+        revealed = r.reveal()
+        if mpc.pid:
+            assert_eq(f"CP{mpc.pid}:\t{label}: held unflagged ({held})", "T1" in held, False)
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, want_max, error=0.02)
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}: expand_dims() @ a public matrix", product, array([want_max.tolist()]) @ public33, error=0.05)
+    assert_parties_in_step(mpc, "MPA: maximum_axis along rows")
+
+    for holding in range(2):
+        v = mpa_vector_in_state(mpc, x, [2, 4][holding])
+        m84 = matrix_held(mpc, values84(), holding, ENC_COL)[2:3]
+        raised = refused_with_assertion(m84, v)
+        held = storage_of(v)
+        product = (v.expand_dims() @ public).reveal()
+        if mpc.pid:
+            label = f"MPA ({HOLDINGS_B[holding]}): after Mcw[2:3] + v"
+            assert_eq(f"CP{mpc.pid}:\t{label}: refused at the compute parties", raised, True)
+            assert_eq(f"CP{mpc.pid}:\t{label}: v unflagged ({held})", "T1" in held, False)
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}: v.expand_dims() @ a public matrix", product, array([x.tolist()]) @ public, error=0.02)
+    assert_parties_in_step(mpc, "MPA: a refused operation leaves its vector operand as it was")
+
+
+def square_cost(mpc, m, other) -> Tuple[List[int], List[int], int, int]:
+    # m * other: the result's holding, m's afterwards, this party's bytes and send requests
+    sent, requests = mpc.stats.bytes_sent, mpc.stats.send_requests
+    r = m * other
+    sent, requests = mpc.stats.bytes_sent - sent, mpc.stats.send_requests - requests
+    return held_flags(mpc, r), held_flags(mpc, m), sent, requests
+
+
+def dot_holdings(mpc, m, axis: int) -> Tuple[List[int], List[int]]:
+    # m.dot(axis): the result's holding and m's afterwards
+    r = m.dot(axis)
+    return held_flags(mpc, r), held_flags(mpc, m)
+
+
+def test_mpa_square_holdings(mpc):
+    """L-356 (decision 6): MPA._mul's branch for an MPA times itself compared __ptr__(self) with __ptr__(other), the
+    addresses of the two parameters, which never match; it is removed, which lets * of MPAs of different ranks compile
+    (test_mpa_elem_wise_refusals). m * m and m.dot(axis) return what they returned (probe d, section 5): encrypted
+    shares from shares in the clear, encrypted shares or shares beside an aggregate, with m holding an encryption and
+    an aggregate afterwards; an aggregate from an aggregate. Their bytes and send requests are those of the same product
+    of m and another MPA held alike, which is the path m * m took (the branch never ran)."""
+    a = cohort_matrix(mpc, 4, 4) * 0.25
+    want_square = a * a
+    # (state, the result's holding, m's afterwards)
+    cases = [(0, "E", [1, 1, 1]), (2, "E", [0, 1, 1]), (3, "E", [1, 1, 1]), (4, "A", [0, 0, 1])]
+    for case in cases:
+        state, result_holds, m_after = case
+        label = f"MPA ({MPA_STATES[state]}): m * m"
+        m = mpa_in_state(mpc, a, state)
+        r_flags, m_flags, sent, requests = square_cost(mpc, m, m)
+        m1 = mpa_in_state(mpc, a, state)
+        m2 = mpa_in_state(mpc, a, state)
+        r2_flags, _, sent2, requests2 = square_cost(mpc, m1, m2)
+        revealed = (m * m).reveal()
+        if mpc.pid:
+            assert_eq(f"CP{mpc.pid}:\t{label}: the result holds {result_holds}", r_flags, held_as(result_holds))
+            assert_eq(f"CP{mpc.pid}:\t{label}: m holds after it {m_after} (plain, encryption, aggregate)", m_flags, m_after)
+            assert_eq(f"CP{mpc.pid}:\t{label}: the holding, bytes and sends of m * m' (m' held alike)", (r_flags, sent, requests), (r2_flags, sent2, requests2))
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, want_square, error=1e-2)
+        assert_parties_in_step(mpc, label)
+    for axis in range(2):
+        label = f"MPA (shares in the clear): m.dot({axis})"
+        m = mpa_in_state(mpc, a, 0)
+        r_flags, m_flags = dot_holdings(mpc, m, axis)
+        revealed = m.dot(axis).reveal()
+        if mpc.pid:
+            assert_eq(f"CP{mpc.pid}:\t{label}: encrypted shares, m holding its shares, an encryption and an aggregate", (r_flags, m_flags), (held_as("E"), [1, 1, 1]))
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, want_square.sum(axis), error=1e-2)
+        assert_parties_in_step(mpc, label)
+
+
+def test_mpa_reveal_local_copy(mpc):
+    """M-MP-02, the MPA half: reveal_local() returns a copy of the share in the clear. It returned the share itself, so a
+    write into what it returned changed the MPA, every MPA sharing that share (a row's parent; the operand of m + c at
+    the compute parties that do not add c), and left an encryption or aggregate beside it stale. Writes into the arrays
+    of M, of a row of M and of M + 2.5 leave every reveal of M, the row and the sum right, in the clear and beside an
+    encryption or an aggregate. The constructor keeps the array it is given (M-MP-02's entry: a copy would double a
+    large input's memory)."""
+    a = cohort_matrix(mpc, 3, 4) * 0.25
+    for state in (0, 1, 3):
+        label = f"MPA ({MPA_STATES[state]})"
+        m = mpa_in_state(mpc, a, state)
+        row = m[1]
+        s = m + 2.5
+        local = m.reveal_local()
+        local_row = row.reveal_local()
+        local_sum = s.reveal_local()
+        if mpc.pid:
+            local[0, 0] = 99.0
+            local_row[2] = 99.0
+            local_sum[2, 1] = 99.0
+        revealed = m.reveal()
+        revealed_row = row.reveal()
+        revealed_sum = s.reveal()
+        revealed_doubled = (m * 2.0).reveal()
+        if mpc.pid:
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}: M after writes into reveal_local()'s arrays", revealed, a, error=1e-3)
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}: M[1] after them", revealed_row, a[1], error=1e-3)
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}: M + 2.5 after them", revealed_sum, a + 2.5, error=1e-3)
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}: then M * 2", revealed_doubled, a * 2.0, error=2e-3)
+        assert_parties_in_step(mpc, f"{label}: reveal_local() a copy")
+
+
 def test_mpa[TP](mpc: MPCEnv[TP], modulus: TP):
     mpc.comms.sync_parties()
     alg_struct = "ring" if modulus.popcnt() == 1 else "field"
@@ -2017,5 +3063,17 @@ def test_mpa[TP](mpc: MPCEnv[TP], modulus: TP):
     test_mpa_setitem_shared_storage(mpc)
     test_mpa_setitem_raises(mpc)
     test_mpa_aggregate_operations_stay_identical(mpc)
+    test_mpa_one_element_broadcast(mpc)
+    test_mpa_elem_wise_refusals(mpc)
+    test_mpa_public_operand_shapes(mpc)
+    test_mpa_vectors_in_2dim_storage(mpc)
+    test_mpa_vectors_meet(mpc)
+    test_mpa_vectors_in_2dim_storage_sums(mpc)
+    test_mpa_one_element_keeps_aggregate(mpc)
+    test_mpa_one_element_from_one_stored_row(mpc)
+    test_mpa_vectors_in_2dim_storage_expand_dims(mpc)
+    test_mpa_vector_transpose(mpc)
+    test_mpa_square_holdings(mpc)
+    test_mpa_reveal_local_copy(mpc)
 
     print(f'CP{mpc.pid}:\tSequre MHE MPA tests on {alg_struct} passed.\n')

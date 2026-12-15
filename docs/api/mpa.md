@@ -18,6 +18,8 @@ mpa = MPA(mpc, my_plaintext_share)
 mpa = MPA(mpc, my_ciphertensor)
 ```
 
+Every compute party holds an MPA the same way: construct it from the same kind of value at every compute party, and call `.encrypt()` at every compute party or at none.
+
 ## Factory methods
 
 | Method | Description |
@@ -73,7 +75,7 @@ mpa = MPA(mpc, my_ciphertensor)
 - A share in the clear is encrypted in the layout of the other side's ciphertexts, a vector's as a vector.
 - `a` then holds that representation only: after an element set from an encrypted value, `a` holds its share encrypted, and later operations on it run on ciphertexts.
 - `v` is left as it was (it may keep the encryption or aggregate it built, as in `a[i] + v`), and a later write into `a` does not reach it.
-- The value's shape must be the selection's, or the selection's without its leading ones (`m[1:2] = <a vector>`; shares in the clear broadcast as NumPy does); another shape raises `ValueError` (a value of more dimensions than the selection does not compile), and a layout that ciphertext setitems do not implement (a row-wise encrypted row into column-wise shares or the reverse; two or more elements of a row of column-wise shares into a vector stored otherwise) `NotImplementedError`, at every compute party before any HE work, leaving `a` as it was.
+- The value's shape must be the selection's, or the selection's without its leading ones (`m[1:2] = <a vector>`; shares in the clear broadcast as NumPy does); another shape raises `ValueError` (a value of more dimensions than the selection does not compile), and a layout that ciphertext setitems do not implement (two or more rows encrypted row-wise into column-wise shares, or the reverse) `NotImplementedError`, at every compute party before any HE work, leaving `a` as it was.
 - A float `v` sets the selected entries of the value: the hub's share takes `v` and the other compute parties' shares 0, in the clear or encrypted (trivial ciphertexts of the public value, in the share's layout), and an aggregate takes `v` in every copy alike; an encryption or aggregate kept beside shares in the clear is dropped (`encrypt()`, `aggregate()` rebuild it).
 - What a setitem writes, of an MPA or a float, is copied first, so an MPA sharing storage with this one (a view's parent, the operand of `m + c`) is left as it was: a setitem on a view does not write through.
 - The compute parties are expected to hold the MPAs alike (all in the clear or all encrypted)
@@ -85,7 +87,7 @@ mpa = MPA(mpc, my_ciphertensor)
 | `.encrypt()` | Convert plaintext to encrypted component |
 | `.aggregate()` | Aggregate plaintext/encrypted into aggregated component |
 | `.reveal()` | The sum of the shares, to every compute party, and nothing else about them. Shares every compute party holds in the clear are sent under pairwise masks that cancel in the sum (fixed point with twice the MPC fraction bits for floats, 64 by default; ints exact); encrypted ones go through the aggregate |
-| `.reveal_local()` | This compute party's own share: in the clear as it is, or an encrypted share decrypted to it alone (call it at every compute party). An MPA that holds only its aggregate, the same ciphertexts at every party, has no share of its own: revealing it reveals the sum, to every compute party |
+| `.reveal_local()` | This compute party's own share: in the clear a copy, or an encrypted share decrypted to it alone (call it at every compute party). An MPA that holds only its aggregate, the same ciphertexts at every party, has no share of its own: revealing it reveals the sum, to every compute party |
 | `.level()` | Minimum encryption level |
 
 ## Distributed operations

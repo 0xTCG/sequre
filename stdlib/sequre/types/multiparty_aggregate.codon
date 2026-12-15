@@ -85,6 +85,7 @@ class MPA[S, dtype]:
         self._mpc = mpc
         self._plain_1 = empty_ndarray(dtype, 1)
         self._plain_2 = empty_ndarray(dtype, 2)
+        encryption = MPA._unflagged(encryption)
         self._encryption = Ciphertensor[Ciphertext]() if aggregate else encryption
         self._aggregate = encryption if aggregate else Ciphertensor[Ciphertext]()
         # An aggregate is the same ciphertexts at every party: refreshes bootstrap it once, collectively, and keep it so.
@@ -103,8 +104,8 @@ class MPA[S, dtype]:
         encryption: Ciphertensor[Ciphertext],
         aggregate: Ciphertensor[Ciphertext]) -> MPA[S, dtype]:
         out = MPA[S, dtype](mpc, plain)
-        out._encryption = encryption
-        out._aggregate = aggregate
+        out._encryption = MPA._unflagged(encryption)
+        out._aggregate = MPA._unflagged(aggregate)
         if encryption: out._encryption._is_broadcast = False
         if aggregate: out._aggregate._is_broadcast = True
         return out
@@ -135,14 +136,49 @@ class MPA[S, dtype]:
         mpc = self._mpc
         if mpc.pid == 0:
             return MPA[type(_plain.shape), dtype]._from_plain(mpc, _plain)
-        
+
         # Diagonal storage cannot be sliced: converted once, kept (_without_diagonal_storage)
         self._without_diagonal_storage()
+        length = self.shape[0]
         return MPA[type(_plain.shape), dtype]._from_parts(
             self._mpc,
             _plain,
-            self._encryption._getitem(mpc, adj_index) if self.has_encryption() else Ciphertensor[Ciphertext](),
-            self._aggregate._getitem(mpc, adj_index) if self.has_aggregate() else Ciphertensor[Ciphertext]())
+            MPA[S, dtype]._getitem_storage(mpc, self._encryption, adj_index, length) if self.has_encryption() else Ciphertensor[Ciphertext](),
+            MPA[S, dtype]._getitem_storage(mpc, self._aggregate, adj_index, length) if self.has_aggregate() else Ciphertensor[Ciphertext]())
+
+    @staticmethod
+    def _getitem_storage(mpc, ct: Ciphertensor[Ciphertext], index, length: int) -> Ciphertensor[Ciphertext]:
+        # ct[index], index as _adjust_indices gives it (length: the MPA's first dimension). A 1-dim MPA kept in 2-dim
+        # storage is indexed along its logical row or column (_storage_index), as the setitems write it: its index read
+        # as a row index of the storage gave a row of column-wise shares whole for index 0 and nothing for any other
+        # (M-MP-40). Its element is stored as an element of that matrix is ([1, 1], flagged as the storage is)
+        if static.len(S) == 1:
+            if ct.ndim == 2:
+                return ct._getitem(mpc, MPA[S, dtype]._storage_index(index, length, ct))
+        return ct._getitem(mpc, index)
+
+    @staticmethod
+    def _unflagged(ct: Ciphertensor[Ciphertext]) -> Ciphertensor[Ciphertext]:
+        # A vector's storage has no orientation: an MPA holds no 1-dim tensor flagged transposed (the two constructors
+        # from ciphertexts, __init__ and _from_parts, take this). An element of a matrix with one stored row (ycol[i]
+        # of a column-wise n x 1 matrix, M.T[j] of a row-wise 1 x n one) came out of getitem flagged as its matrix, and
+        # so did a vector's .T and a vector built on a flagged tensor, and the flag spread: element-wise operations
+        # took it to their result and wrote it into the other operand, expand_dims read the vector as a column (a
+        # wrong product), setitems asserted. The same ciphertexts, unflagged
+        if ct.ndim != 1 or not ct._transposed:
+            return ct
+        out = ct.copy(shallow=True)
+        out._transposed = False
+        return out
+
+    @staticmethod
+    def _storage_index(index, length: int, ct: Ciphertensor[Ciphertext]) -> Tuple[slice, slice]:
+        # A 1-dim MPA's index (a slice, as _adjust_indices gives it) as the pair of its 2-dim storage (a row of
+        # column-wise shares, [n, 1] flagged transposed: logical [1, n]; a column, logical [n, 1]): the span along the
+        # logical row or column
+        start, stop = Ciphertensor._range_of(index, length)
+        rows, _ = ct.actual_shape
+        return (slice(0, 1, 1), slice(start, stop, 1)) if rows == 1 else (slice(start, stop, 1), slice(0, 1, 1))
 
     def __setitem__(self, index, other: MPA):
         # T[index] = V writes one representation W of the MPA T and leaves T holding W and nothing else ("Write one,
@@ -203,8 +239,19 @@ class MPA[S, dtype]:
         chosen = 0
         while chosen < len(planned) and not MPA[S, dtype]._setitem_fits(mpc, adj_index, shape[0], planned[chosen][0][1], planned[chosen][1][1]):
             chosen += 1
+        # Where none fits as held, a vector set into a line of entries stored otherwise (M-MP-40: a vector into a row of
+        # column-wise shares, or such a row into a vector) is brought into the line's storage first, as the element-wise
+        # operations bring two vectors to one storage
+        convert = False
+        line_storage = Ciphertensor[Ciphertext]()
         if chosen == len(planned):
-            raise NotImplementedError("MPA: setting a value of this layout is not implemented (a row-wise encrypted row into column-wise storage or the reverse, with no share in the clear to encrypt in the other's layout; two or more elements of a row of column-wise shares into a vector stored otherwise, whose share in the clear is encrypted as a vector)")
+            chosen = 0
+            while chosen < len(planned) and not convert:
+                convert, line_storage = MPA[S, dtype]._line_storage(mpc, adj_index, shape[0], planned[chosen][0][1], planned[chosen][1][1], selected)
+                if not convert:
+                    chosen += 1
+        if chosen == len(planned):
+            raise NotImplementedError("MPA: setting a value of this layout is not implemented (two or more rows encrypted row-wise into column-wise storage or the reverse, with no share in the clear to encrypt in the other's layout)")
         if target_held[1]._diagonal_contiguous:
             self._without_diagonal_storage()
         if value_held[1]._diagonal_contiguous:
@@ -215,7 +262,7 @@ class MPA[S, dtype]:
             self._setitem_operand(sources[chosen][0], aggregates, False),
             other._setitem_operand(sources[chosen][1], aggregates, True))
         target = MPA[S, dtype]._own_list(t)
-        value = v.copy()
+        value = MPA._in_storage_of(mpc, v, line_storage).copy() if convert else v.copy()
         # An aggregate is the same ciphertexts at every compute party, an encrypted share each party's own
         target._is_broadcast = aggregates
         value._is_broadcast = aggregates
@@ -449,9 +496,7 @@ class MPA[S, dtype]:
         # column-wise shares, [n, 1] flagged transposed) is indexed along its logical row or column.
         if static.len(S) == 1:
             if target.ndim == 2:
-                start, stop = Ciphertensor._range_of(index, length)
-                rows, _ = target.actual_shape
-                line = (slice(0, 1, 1), slice(start, stop, 1)) if rows == 1 else (slice(start, stop, 1), slice(0, 1, 1))
+                line = MPA[S, dtype]._storage_index(index, length, target)
                 if write:
                     target._setitem(mpc, line, value)
                 else:
@@ -473,6 +518,28 @@ class MPA[S, dtype]:
         except NotImplementedError:
             return False
         return True
+
+    @staticmethod
+    def _line_storage(mpc, index, length: int, target: Ciphertensor[Ciphertext], value: Ciphertensor[Ciphertext], selected: List[int]) -> Tuple[bool, Ciphertensor[Ciphertext]]:
+        # The storage (a placeholder) a vector of k values takes to be set into a line of k entries of target that
+        # Ciphertensor's setitem does not take it into as it is held: a vector, or one value per stored row in target's
+        # orientation (a row of column-wise shares), the first it takes, from the layouts alone (no HE work). False where
+        # the selection or the value is not a line, or neither fits
+        line = MPA[S, dtype]._without_leading_ones(selected)
+        if len(line) != 1 or value.ndim == 0 or value.size != line[0]:
+            return False, Ciphertensor[Ciphertext]()
+        if value.ndim == 2 and value.shape[0] != 1 and value.shape[1] != 1:
+            return False, Ciphertensor[Ciphertext]()
+        k = line[0]
+        as_vector = Ciphertensor[Ciphertext].placeholder([k], value.slots)
+        if MPA[S, dtype]._setitem_fits(mpc, index, length, target, as_vector):
+            return True, as_vector
+        per_row = Ciphertensor[Ciphertext].placeholder([k, 1], value.slots)
+        per_row._transposed = target._transposed if target.ndim == 2 else False
+        per_row._reset_chunk_size()
+        if MPA[S, dtype]._setitem_fits(mpc, index, length, target, per_row):
+            return True, per_row
+        return False, Ciphertensor[Ciphertext]()
 
     @staticmethod
     def _region_shape(index, shape) -> List[int]:
@@ -552,10 +619,11 @@ class MPA[S, dtype]:
             start, stop = Ciphertensor._range_of(index, shape[0])
             if target.ndim == 2:
                 # A 1-dim MPA kept in 2-dim storage (a row of column-wise shares, [n, 1] flagged transposed, as getitem
-                # gives it): the positions along its logical row (or column)
+                # gives it): the positions along its logical row (or column). An empty selection writes nothing (its
+                # empty block asserted in Ciphertensor's setitem at the compute parties, where a vector took it)
+                if stop == start:
+                    return
                 rows, _ = target.actual_shape
-                whole = slice(0, 1, 1)
-                span = slice(start, stop, 1)
                 block = ones((1, stop - start) if rows == 1 else (stop - start, 1), dtype=float) * value
                 if target._transposed:
                     item = Ciphertensor[Ciphertext].enc_public(mpc, block.T.copy(), encoding=ENC_ROW)
@@ -563,7 +631,7 @@ class MPA[S, dtype]:
                 else:
                     item = Ciphertensor[Ciphertext].enc_public(mpc, block, encoding=ENC_ROW)
                 item._is_broadcast = target._is_broadcast
-                target._setitem(mpc, (whole, span) if rows == 1 else (span, whole), item)
+                target._setitem(mpc, MPA[S, dtype]._storage_index(index, shape[0], target), item)
                 return
             item = Ciphertensor[Ciphertext].enc_public(mpc, ones((stop - start,), dtype=float) * value, encoding=ENC_ROW)
             item._is_broadcast = target._is_broadcast
@@ -673,7 +741,11 @@ class MPA[S, dtype]:
         self.encrypt()
         self.aggregate()
         factor = self._aggregate if other == 2 else secure_operator.pow(mpc, self._aggregate, other - 1)
-        return MPA[S, dtype](mpc, self._encryption.mul(mpc, factor))
+        # In the encryption's storage, as _mul brings its factors (_meet): a vector kept in 2-dim storage (a row of
+        # column-wise shares) beside its encryption as a vector met it in local_broadcast at the compute parties only
+        # (review c34-r1-6)
+        x, y = MPA._meet(mpc, self._encryption, factor, static.len(S) == 1)
+        return MPA[S, dtype](mpc, x.mul(mpc, y))
 
     def enc[dtype, ndim: Literal[int]](self, mpc, data: ndarray[dtype, ndim]):
         S = type(data.shape)
@@ -721,15 +793,27 @@ class MPA[S, dtype]:
         _aggregate = Ciphertensor[Ciphertext]()
         
         if self.has_plain(): _plain = self._plain.expand_dims(axis=axis)
-        if self.has_encryption(): _encryption = self._encryption.expand_dims(axis=axis)
-        if self.has_aggregate(): _aggregate = self._aggregate.expand_dims(axis=axis)
+        if self.has_encryption(): _encryption = MPA._expanded(self._mpc, self._encryption)
+        if self.has_aggregate(): _aggregate = MPA._expanded(self._mpc, self._aggregate)
 
         return MPA[Tuple[int, int], dtype]._from_parts(
             self._mpc,
             _plain,
             _encryption,
             _aggregate)
-    
+
+    @staticmethod
+    def _expanded(mpc, ct: Ciphertensor[Ciphertext]) -> Ciphertensor[Ciphertext]:
+        # A 1-dim MPA's representation as a 1 x n matrix. A vector takes a leading dimension. One kept in 2-dim storage
+        # (M-MP-40) whose logical shape is [1, n] (a row of column-wise shares) is that matrix already, copied as it is
+        # (Ciphertensor.expand_dims gave it a third dimension, which raised at the compute parties only); another such
+        # storage goes through a vector (_as_vector)
+        if ct.ndim == 2:
+            if ct.actual_shape[0] == 1:
+                return ct.copy()
+            return MPA._as_vector(mpc, ct).expand_dims(axis=0)
+        return ct.expand_dims(axis=0)
+
     @property
     def ndim(self) -> int:
         return static.len(S)
@@ -772,6 +856,7 @@ class MPA[S, dtype]:
     
     @property
     def T(self):
+        # A vector's transpose is the vector (as NumPy's): _from_parts unflags its ciphertexts (_unflagged)
         return MPA[S, dtype]._from_parts(
             self._mpc,
             # A copy, as a block's (getitem)
@@ -967,10 +1052,11 @@ class MPA[S, dtype]:
         return out
 
     def reveal_local(self, *args):
-        # This compute party's own share: in the clear as it is; an encrypted share decrypted to this party alone
-        # (MPCMHE.decrypt's default mode, in which every compute party takes part, so call it at every party). An MPA
-        # that holds only its aggregate, the same ciphertexts at every party, has no share of its own: revealing it
-        # reveals the sum, to every party.
+        # This compute party's own share: in the clear, a copy (a write into the returned array changes no MPA: the share
+        # may be another MPA's too, a row's parent or the operand of m + c, and an encryption or aggregate beside it went
+        # stale, M-MP-02); an encrypted share decrypted to this party alone (MPCMHE.decrypt's default mode, in which every
+        # compute party takes part, so call it at every party). An MPA that holds only its aggregate, the same ciphertexts
+        # at every party, has no share of its own: revealing it reveals the sum, to every party.
         mpc = self._mpc
         if self.has_distributed():
             print(f"CP{mpc.pid}: INFO: Revealing local MPA share")
@@ -980,8 +1066,8 @@ class MPA[S, dtype]:
             raise ValueError("MPA: empty MPA share")
         
         if mpc.pid == 0 or self.has_plain():
-            return self._plain
-        
+            return self._plain.copy()
+
         if self.has_encryption():
             revealed_matrix = self._encryption.reveal(mpc, T=dtype)
         else:
@@ -1014,15 +1100,28 @@ class MPA[S, dtype]:
             return MPA[Tuple[int], dtype]._from_plain(mpc, self._plain.sum_axis(axis=axis))
         
         if self.has_plain():
-            return MPA[Tuple[int], dtype]._from_plain(mpc, self._plain.sum_axis(axis=axis)) 
+            return MPA[Tuple[int], dtype]._from_plain(mpc, self._plain.sum_axis(axis=axis))
         self._without_diagonal_sum_storage(axis)
         if self.has_encryption():
-            return MPA[Tuple[int], dtype](mpc, self._encryption.sum(mpc, axis=axis))
+            return MPA[Tuple[int], dtype](mpc, MPA[S, dtype]._sum_held(mpc, self._encryption, axis))
         elif self.has_aggregate():
-            return MPA[Tuple[int], dtype](mpc, self._aggregate.sum(mpc, axis=axis), aggregate=True)
+            return MPA[Tuple[int], dtype](mpc, MPA[S, dtype]._sum_held(mpc, self._aggregate, axis), aggregate=True)
         else: # MPA is empty
             return MPA[Tuple[int], dtype](mpc)
-    
+
+    @staticmethod
+    def _sum_held(mpc, ct: Ciphertensor[Ciphertext], axis: int) -> Ciphertensor[Ciphertext]:
+        # The sum along axis of a representation the MPA holds. A 1-dim MPA kept in 2-dim storage (M-MP-40) is summed
+        # whole, as its vector is: one stored row of its values read as a vector; one value per stored row (in its first
+        # slot, the rest masked: a row of column-wise shares) by adding the stored rows. Read as a matrix, the sum gave
+        # each stored row's value, the row itself where CP0 holds one element (review c34-r1-3)
+        if static.len(S) == 1:
+            if ct.ndim == 2:
+                if ct.shape[0] == 1:
+                    return MPA._relabeled(ct, [ct.size], False).sum(mpc, axis=0)
+                return ct.sum(mpc, axis=int(ct._transposed))
+        return ct.sum(mpc, axis=axis)
+
     def _without_diagonal_sum_storage(self, axis: int):
         # Out of diagonal storage (_without_diagonal_storage) where the sum along axis refuses the representation the
         # sum reads, the encrypted shares or else the aggregate (Ciphertensor._diagonal_sum_refusal): along the stored
@@ -1266,28 +1365,228 @@ class MPA[S, dtype]:
             raise IndexError(f"MPA: index {index} is out of range for an axis of {n}")
         return i
 
+    @staticmethod
+    def _shape_text(shape: List[int]) -> str:
+        # A shape as NumPy prints it: (4,), (3, 4)
+        if len(shape) == 1:
+            return f"({shape[0]},)"
+        return "(" + ", ".join([str(d) for d in shape]) + ")"
+
+    @staticmethod
+    def _elem_wise_shape(first, other) -> List[int]:
+        # The shape of the result of first + other, first - other or first * other (first an MPA; other an MPA, an array
+        # or a number), from the operands' logical shapes by NumPy's broadcasting rule. Every party runs it, CP0
+        # included (its stand-ins have the shapes), before any HE work, and how a party holds its data does not enter
+        # it. A pair NumPy refuses raises here at every party (under encryption a shorter vector was repeated
+        # cyclically, M-MP-42), as does a result of more dimensions than first (an MPA keeps its rank), and so does an MPA
+        # that holds nothing (at the parent CP0 returned and the compute parties asserted)
+        if first.is_empty():
+            raise ValueError("MPA: an element-wise operation needs operands that hold data (an MPA of no elements holds none)")
+        if isinstance(other, MPA):
+            if other.is_empty():
+                raise ValueError("MPA: an element-wise operation needs operands that hold data (an MPA of no elements holds none)")
+        a = [d for d in first.shape]
+        # A number keeps first's shape (Codon's ndarray is a by-value type too, so the test names the two with shapes)
+        if not (isinstance(other, MPA) or isinstance(other, ndarray)):
+            return a
+        b = [d for d in other.shape]
+        n = max(len(a), len(b))
+        out = List[int](n)
+        for k in range(n):
+            x = a[k - n + len(a)] if k >= n - len(a) else 1
+            y = b[k - n + len(b)] if k >= n - len(b) else 1
+            if x != y and x != 1 and y != 1:
+                first_text = MPA._shape_text(a)
+                other_text = MPA._shape_text(b)
+                raise ValueError(f"MPA: operands could not be broadcast together with shapes {first_text} {other_text}")
+            out.append(x if y == 1 else y)
+        if n > len(a):
+            first_text = MPA._shape_text(a)
+            other_text = MPA._shape_text(b)
+            raise ValueError(f"MPA: operands of shapes {first_text} {other_text} give a {n}-dim result, and an MPA of {len(a)} dimensions keeps its rank")
+        return out
+
+    @staticmethod
+    def _stand_in(mpc, shape: List[int]) -> MPA[S, dtype]:
+        # CP0's stand-in for an element-wise result: zeros of the result's shape (it kept the first operand's, a
+        # one-element vector's beside the compute parties' broadcast result: M-MP-43)
+        if static.len(S) == 1:
+            return MPA[S, dtype](mpc, zeros((shape[0],), dtype=dtype))
+        else:
+            return MPA[S, dtype](mpc, zeros((shape[0], shape[1]), dtype=dtype))
+
+    @staticmethod
+    def _clear_to(plain: ndarray, shape: List[int]):
+        # A share in the clear or a public array in the result's shape (NumPy's broadcast, as a new array); the array
+        # itself where it has that shape
+        if static.len(plain.shape) == static.len(S):
+            if [d for d in plain.shape] == shape:
+                return plain
+        if static.len(S) == 1:
+            return plain + zeros((shape[0],), dtype=plain.dtype)
+        else:
+            return plain + zeros((shape[0], shape[1]), dtype=plain.dtype)
+
+    def _clear_broadcast_to(self, shape: List[int]) -> MPA[S, dtype]:
+        # A one-element vector held only in the clear, beside a longer vector, broadcast to the result's length with NumPy
+        # (no HE work), so that what an operation encrypts or aggregates of it has that length; any other MPA as it is.
+        # Every compute party holds the MPA alike (decision 4), so every one takes the same branch.
+        if static.len(S) == 1:
+            if len(shape) == 1 and shape[0] > 1 and self.is_plain() and self._plain.shape[0] == 1:
+                return MPA[S, dtype]._from_plain(self._mpc, MPA[S, dtype]._clear_to(self._plain, shape))
+        return self
+
+    @staticmethod
+    def _relabeled(ct: Ciphertensor[Ciphertext], shape: List[int], transposed: bool) -> Ciphertensor[Ciphertext]:
+        # The same ciphertexts read with another stored shape where they hold the same values in the same slots (one
+        # stored row of n values and a vector of n; one value per stored row in either orientation)
+        out = ct.copy(shallow=True)
+        out.shape = shape
+        out._transposed = transposed
+        out._diagonal_contiguous = False
+        out._skinny = False
+        out._reset_chunk_size()
+        return out
+
+    @staticmethod
+    def _as_vector(mpc, ct: Ciphertensor[Ciphertext]) -> Ciphertensor[Ciphertext]:
+        # A 1-dim MPA's encrypted share or aggregate kept in 2-dim storage (M-MP-40) as a vector. One stored row of its
+        # values is read as a vector (no HE work). One value per stored row (a row of column-wise shares, stored [n, 1])
+        # is gathered, each value masked out of its stored row and rotated to its slot: one refresh council for
+        # encrypted shares, none for an aggregate unless a bootstrap is due (Ciphertensor._move_rows)
+        if ct.ndim == 1 or ct._diagonal_contiguous:
+            return ct
+        n = ct.size
+        if ct.shape[0] == 1:
+            return MPA._relabeled(ct, [n], False)
+        if ct.shape[1] != 1:
+            return ct
+        slots = ct.slots
+        stored = [ct._data[k * ct._chunk_size:(k + 1) * ct._chunk_size] for k in range(ct.shape[0])]
+        data = Ciphertensor[Ciphertext]._move_rows(
+            mpc, [stored], 1, [(k, 0, 1, k) for k in range(n)], (n + slots - 1) // slots, ct._is_broadcast)[0]
+        return Ciphertensor[Ciphertext](data, [n], slots, False, False, False, ct._is_broadcast)
+
+    @staticmethod
+    def _vector_into(mpc, v: Ciphertensor[Ciphertext], target: Ciphertensor[Ciphertext]) -> Ciphertensor[Ciphertext]:
+        # A vector of n values in the 2-dim storage of target (n values too): one stored row read as it is; one value per
+        # stored row scattered, each value masked out and rotated to the first slot of its stored row (one refresh
+        # council for encrypted shares, none for an aggregate unless a bootstrap is due)
+        if target.ndim == 1 or v.ndim != 1 or target._diagonal_contiguous:
+            return v
+        n = v.size
+        if target.shape[0] == 1:
+            return MPA._relabeled(v, [1, n], target._transposed)
+        src = v._data
+        Ciphertensor[Ciphertext]._refresh_masked(mpc, src[:], v._is_broadcast)
+        data = List[Ciphertext](n)
+        for k in range(n):
+            data.extend(Ciphertensor[Ciphertext]._move_rows(mpc, [[src]], n, [(0, k, k + 1, 0)], 1, v._is_broadcast, refresh=False)[0])
+        return Ciphertensor[Ciphertext](data, [n, 1], v.slots, target._transposed, False, False, v._is_broadcast)
+
+    @staticmethod
+    def _in_storage_of(mpc, ct: Ciphertensor[Ciphertext], target: Ciphertensor[Ciphertext]) -> Ciphertensor[Ciphertext]:
+        # A 1-dim MPA's representation in the storage of another one of the same length (M-MP-40: a row of
+        # column-wise shares met a vector at the compute parties only, in local_broadcast). Storages of one value per
+        # stored row, or of one stored row, differ only in their flag; others go through a vector
+        if ct.ndim == target.ndim and ct.shape == target.shape and ct._transposed == target._transposed:
+            return ct
+        if ct._diagonal_contiguous or target._diagonal_contiguous:
+            return ct
+        if ct.ndim == 2 and target.ndim == 2 and ct.shape == target.shape:
+            return MPA._relabeled(ct, target.shape.copy(), target._transposed)
+        return MPA._vector_into(mpc, MPA._as_vector(mpc, ct), target)
+
+    @staticmethod
+    def _broadcast_one(mpc, one: Ciphertensor[Ciphertext], like: Ciphertensor[Ciphertext]) -> Ciphertensor[Ciphertext]:
+        # A one-element vector's representation brought to like's length (M-MP-39). Beside storage of one value per
+        # stored row, copies of its ciphertext in that storage (no HE work); else replicated as a vector (a mask and a
+        # sum of rotations: for encrypted shares the masks' refresh councils, which every compute party holds)
+        n = like.size
+        if like.ndim == 2 and like.shape == [n, 1] and n > 1 and not like._diagonal_contiguous:
+            c = MPA._as_vector(mpc, one)._data[0]
+            return Ciphertensor[Ciphertext]([c.copy() for _ in range(n)], [n, 1], one.slots, like._transposed, False, False, one._is_broadcast)
+        return MPA._as_vector(mpc, one).replicate(mpc, n)
+
+    @staticmethod
+    def _meet(mpc, first: Ciphertensor[Ciphertext], other: Ciphertensor[Ciphertext], vectors: bool) -> Tuple[Ciphertensor[Ciphertext], Ciphertensor[Ciphertext]]:
+        # The representations of two vectors, first's and other's, made ready for an element-wise operation at a compute
+        # party: a one-element operand broadcast to the other's length (_broadcast_one: before, only an operand that was
+        # the operation's right one broadcast, and a shorter vector was repeated), then other in first's storage
+        # (_in_storage_of), which the result takes. Every compute party takes the same steps, the councils of encrypted
+        # shares' refreshes included: an MPA is held alike at every compute party. Pairs of matrices are left as they are
+        if not vectors:
+            return first, other
+        if first.size == 1 and other.size > 1:
+            first = MPA._broadcast_one(mpc, first, other)
+        elif other.size == 1 and first.size > 1:
+            other = MPA._broadcast_one(mpc, other, first)
+        return first, MPA._in_storage_of(mpc, other, first)
+
+    @staticmethod
+    def _fit_to(mpc, ct: Ciphertensor[Ciphertext], shape: List[int]) -> Ciphertensor[Ciphertext]:
+        # An encrypted share or an aggregate in the shape of a result with a public operand: a one-element vector's
+        # replicated to the result's length. A matrix smaller than the result (beside a larger public matrix, which NumPy
+        # broadcasts it to in the clear) is not broadcast under encryption: every compute party raises, before any HE work
+        if len(shape) == 1:
+            if ct.size == 1 and shape[0] > 1:
+                return MPA._as_vector(mpc, ct).replicate(mpc, shape[0])
+            return ct
+        if ct.actual_shape != shape:
+            held = MPA._shape_text(ct.actual_shape)
+            result = MPA._shape_text(shape)
+            raise NotImplementedError(f"MPA: encrypted shares or an aggregate of shape {held} cannot be broadcast to {result} (only in the clear)")
+        return ct
+
+    @staticmethod
+    def _public_to(other, shape: List[int]):
+        # A public operand in the result's shape: an array broadcast with NumPy, a number as it is
+        if isinstance(other, ndarray):
+            return MPA[S, dtype]._clear_to(other, shape)
+        return other
+
     @sequre
-    def _add_public[S, dtype](mpc, self: MPA[S, dtype], other) -> MPA[S, dtype]:
+    def _public_op(mpc, x: Ciphertensor[Ciphertext], public, op: int) -> Ciphertensor[Ciphertext]:
+        # x + public (op 0), x - public (1) or x * public (2), public in the result's shape. A 1-dim MPA's representation
+        # kept in 2-dim storage takes the array in the storage's logical shape (a row, or a column)
+        if isinstance(public, ndarray):
+            if static.len(public.shape) == 1:
+                if x.ndim == 2:
+                    rows, cols = x.actual_shape
+                    y = public.reshape((rows, cols))
+                    return (x + y) if op == 0 else ((x - y) if op == 1 else x * y)
+        return (x + public) if op == 0 else ((x - public) if op == 1 else x * public)
+
+    @sequre
+    def _add_public[S, dtype](mpc, self: MPA[S, dtype], other, shape: List[int]) -> MPA[S, dtype]:
+        # self + a public operand. The operand is brought to the result's shape (NumPy) and a one-element vector self to
+        # the result's length, at every compute party, so that every share has the result's shape; the hub alone adds the
+        # operand (the additive sharing). Before, the hub took the operand unchecked and the other parties kept their
+        # shares' shape (M-MP-44)
         if mpc.pid == 0:
-            return MPA[S, dtype]._from_plain(mpc, self._plain)
-        
+            return MPA[S, dtype]._stand_in(mpc, shape)
+        hub = mpc.pid == mpc.comms.hub_pid
+        public = MPA[S, dtype]._public_to(other, shape)
+
         if self.has_plain():
-            return MPA[S, dtype]._from_plain(mpc, (self._plain + other) if mpc.pid == mpc.comms.hub_pid else self._plain)
-        
+            return MPA[S, dtype]._from_plain(mpc, (self._plain + public) if hub else MPA[S, dtype]._clear_to(self._plain, shape))
+
         if self.has_encryption():
-            return MPA[S, dtype](mpc, (self._encryption + other) if mpc.pid == mpc.comms.hub_pid else self._encryption)
+            x = MPA._fit_to(mpc, self._encryption, shape)
+            return MPA[S, dtype](mpc, MPA[S, dtype]._public_op(mpc, x, public, 0) if hub else x)
 
         assert self.has_aggregate(), "MPA: invalid/empty addend"
-        return MPA[S, dtype](mpc, self._aggregate + other, aggregate=True)
-    
+        x = MPA._fit_to(mpc, self._aggregate, shape)
+        return MPA[S, dtype](mpc, MPA[S, dtype]._public_op(mpc, x, public, 0), aggregate=True)
+
     @sequre
     def _add_cipher[S, dtype](mpc, self: MPA[S, dtype], other: Ciphertensor) -> MPA[S, dtype]:
         if mpc.pid == 0:
             return MPA[S, dtype]._from_plain(mpc, self._plain)
-        
+
         if self.is_plain():
             self.encrypt()
-        
+
         if self.has_encryption() and not Ciphertensor.requires_collective(self._encryption, other):
             return MPA[S, dtype](mpc, (self._encryption + other) if mpc.pid == mpc.comms.hub_pid else self._encryption)
 
@@ -1296,61 +1595,82 @@ class MPA[S, dtype]:
 
     @sequre
     def _add[S, dtype](mpc, self: MPA[S, dtype], other) -> MPA[S, dtype]:
-        if mpc.pid == 0:
-            return MPA[S, dtype](mpc, self._plain)
-
-        if isinstance(other, ndarray) or isinstance(other, ByVal):
-            return MPA[S, dtype]._add_public(mpc, self, other)
-        
         if isinstance(other, Ciphertensor):
+            if mpc.pid == 0:
+                return MPA[S, dtype](mpc, self._plain)
             return MPA[S, dtype]._add_cipher(mpc, self, other)
 
-        if self.has_plain() and other.has_plain():
-            return MPA[S, dtype](mpc, self._plain + other._plain)
-        
-        if self.has_aggregate() and other.has_aggregate():
-            return MPA[S, dtype](mpc, self._aggregate + other._aggregate, aggregate=True)
-        
-        if self.has_plain() and not other.has_plain():
-            self.encrypt()
-        if not self.has_plain() and other.has_plain():
-            other.encrypt()
-
-        if self.has_distributed():
-            if other.has_distributed():
-                return MPA[S, dtype](mpc, self._encryption + other._encryption)
-            if other.has_aggregate() and not Ciphertensor.requires_collective(self._encryption, other._aggregate):
-                return MPA[S, dtype](mpc, (self._encryption + other._aggregate) if mpc.pid == mpc.comms.hub_pid else self._encryption)
-        
-        if self.has_aggregate() and other.has_encryption() and not Ciphertensor.requires_collective(self._aggregate, other._encryption):
-            return MPA[S, dtype](mpc, (self._aggregate + other._encryption) if mpc.pid == mpc.comms.hub_pid else other._encryption)
-
-        self.aggregate()
-        other.aggregate()
-        return MPA[S, dtype](mpc, self._aggregate + other._aggregate, aggregate=True)
-    
-    @sequre
-    def _sub_public[S, dtype](mpc, self: MPA[S, dtype], other) -> MPA[S, dtype]:
+        # The shape rule, at every party before CP0's stand-in (_elem_wise_shape); then a one-element vector beside a
+        # vector is broadcast in what the branch below reads (_clear_broadcast_to, _meet), at every compute party
+        shape = MPA._elem_wise_shape(self, other)
+        if isinstance(other, ndarray) or isinstance(other, ByVal):
+            return MPA[S, dtype]._add_public(mpc, self, other, shape)
         if mpc.pid == 0:
-            return MPA[S, dtype]._from_plain(mpc, self._plain)
-        
+            return MPA[S, dtype]._stand_in(mpc, shape)
+
+        hub = mpc.pid == mpc.comms.hub_pid
+        vectors = len(shape) == 1
+        first = self._clear_broadcast_to(shape)
+        second = other._clear_broadcast_to(shape)
+
+        if first.has_plain() and second.has_plain():
+            return MPA[S, dtype](mpc, first._plain + second._plain)
+
+        if first.has_aggregate() and second.has_aggregate():
+            x, y = MPA._meet(mpc, first._aggregate, second._aggregate, vectors)
+            return MPA[S, dtype](mpc, x + y, aggregate=True)
+
+        if first.has_plain() and not second.has_plain():
+            first.encrypt()
+        if not first.has_plain() and second.has_plain():
+            second.encrypt()
+
+        if first.has_distributed():
+            if second.has_distributed():
+                x, y = MPA._meet(mpc, first._encryption, second._encryption, vectors)
+                return MPA[S, dtype](mpc, x + y)
+            if second.has_aggregate():
+                x, y = MPA._meet(mpc, first._encryption, second._aggregate, vectors)
+                if not Ciphertensor.requires_collective(x, y):
+                    return MPA[S, dtype](mpc, (x + y) if hub else x)
+
+        if first.has_aggregate() and second.has_encryption():
+            x, y = MPA._meet(mpc, first._aggregate, second._encryption, vectors)
+            if not Ciphertensor.requires_collective(x, y):
+                return MPA[S, dtype](mpc, (x + y) if hub else y)
+
+        first.aggregate()
+        second.aggregate()
+        x, y = MPA._meet(mpc, first._aggregate, second._aggregate, vectors)
+        return MPA[S, dtype](mpc, x + y, aggregate=True)
+
+    @sequre
+    def _sub_public[S, dtype](mpc, self: MPA[S, dtype], other, shape: List[int]) -> MPA[S, dtype]:
+        # As _add_public
+        if mpc.pid == 0:
+            return MPA[S, dtype]._stand_in(mpc, shape)
+        hub = mpc.pid == mpc.comms.hub_pid
+        public = MPA[S, dtype]._public_to(other, shape)
+
         if self.has_plain():
-            return MPA[S, dtype]._from_plain(mpc, (self._plain - other) if mpc.pid == mpc.comms.hub_pid else self._plain)
-        
+            return MPA[S, dtype]._from_plain(mpc, (self._plain - public) if hub else MPA[S, dtype]._clear_to(self._plain, shape))
+
         if self.has_encryption():
-            return MPA[S, dtype](mpc, (self._encryption - other) if mpc.pid == mpc.comms.hub_pid else self._encryption)
+            x = MPA._fit_to(mpc, self._encryption, shape)
+            return MPA[S, dtype](mpc, MPA[S, dtype]._public_op(mpc, x, public, 1) if hub else x)
 
         assert self.has_aggregate(), "MPA: invalid/empty addend"
-        return MPA[S, dtype](mpc, self._aggregate - other, aggregate=True)
-    
+        x = MPA._fit_to(mpc, self._aggregate, shape)
+        return MPA[S, dtype](mpc, MPA[S, dtype]._public_op(mpc, x, public, 1), aggregate=True)
+
     @sequre
     def _sub_cipher[S, dtype](mpc, self: MPA[S, dtype], other: Ciphertensor) -> MPA[S, dtype]:
         if mpc.pid == 0:
             return MPA[S, dtype]._from_plain(mpc, self._plain)
-        
+
         if self.is_plain():
             self.encrypt()
-        
+
         if self.has_encryption() and not Ciphertensor.requires_collective(self._encryption, other):
             return MPA[S, dtype](mpc, (self._encryption - other) if mpc.pid == mpc.comms.hub_pid else self._encryption)
 
@@ -1359,100 +1679,133 @@ class MPA[S, dtype]:
 
     @sequre
     def _sub[S, dtype](mpc, self: MPA[S, dtype], other) -> MPA[S, dtype]:
-        if mpc.pid == 0:
-            return MPA[S, dtype](mpc, self._plain)
-
-        if isinstance(other, ndarray) or isinstance(other, ByVal):
-            return MPA[S, dtype]._sub_public(mpc, self, other)
-        
+        # As _add
         if isinstance(other, Ciphertensor):
+            if mpc.pid == 0:
+                return MPA[S, dtype](mpc, self._plain)
             return MPA[S, dtype]._sub_cipher(mpc, self, other)
 
-        if self.has_plain() and other.has_plain():
-            return MPA[S, dtype](mpc, self._plain - other._plain)
-        
-        if self.has_aggregate() and other.has_aggregate():
-            return MPA[S, dtype](mpc, self._aggregate - other._aggregate, aggregate=True)
-        
-        if self.has_plain() and not other.has_plain():
-            self.encrypt()
-        if not self.has_plain() and other.has_plain():
-            other.encrypt()
+        shape = MPA._elem_wise_shape(self, other)
+        if isinstance(other, ndarray) or isinstance(other, ByVal):
+            return MPA[S, dtype]._sub_public(mpc, self, other, shape)
+        if mpc.pid == 0:
+            return MPA[S, dtype]._stand_in(mpc, shape)
 
-        if self.has_distributed():
-            if other.has_distributed():
-                return MPA[S, dtype](mpc, self._encryption - other._encryption)
-            if other.has_aggregate() and not Ciphertensor.requires_collective(self._encryption, other._aggregate):
-                return MPA[S, dtype](mpc, (self._encryption - other._aggregate) if mpc.pid == mpc.comms.hub_pid else self._encryption)
-        
-        if self.has_aggregate() and other.has_encryption() and not Ciphertensor.requires_collective(self._aggregate, other._encryption):
-            # Ciphertensor.neg: a unary minus on a Ciphertensor is not rewritten here and raised at every party but the hub
-            return MPA[S, dtype](mpc, (self._aggregate - other._encryption) if mpc.pid == mpc.comms.hub_pid else other._encryption.neg(mpc))
+        hub = mpc.pid == mpc.comms.hub_pid
+        vectors = len(shape) == 1
+        first = self._clear_broadcast_to(shape)
+        second = other._clear_broadcast_to(shape)
 
-        self.aggregate()
-        other.aggregate()
-        return MPA[S, dtype](mpc, self._aggregate - other._aggregate, aggregate=True)
+        if first.has_plain() and second.has_plain():
+            return MPA[S, dtype](mpc, first._plain - second._plain)
+
+        if first.has_aggregate() and second.has_aggregate():
+            x, y = MPA._meet(mpc, first._aggregate, second._aggregate, vectors)
+            return MPA[S, dtype](mpc, x - y, aggregate=True)
+
+        if first.has_plain() and not second.has_plain():
+            first.encrypt()
+        if not first.has_plain() and second.has_plain():
+            second.encrypt()
+
+        if first.has_distributed():
+            if second.has_distributed():
+                x, y = MPA._meet(mpc, first._encryption, second._encryption, vectors)
+                return MPA[S, dtype](mpc, x - y)
+            if second.has_aggregate():
+                x, y = MPA._meet(mpc, first._encryption, second._aggregate, vectors)
+                if not Ciphertensor.requires_collective(x, y):
+                    return MPA[S, dtype](mpc, (x - y) if hub else x)
+
+        if first.has_aggregate() and second.has_encryption():
+            x, y = MPA._meet(mpc, first._aggregate, second._encryption, vectors)
+            if not Ciphertensor.requires_collective(x, y):
+                # Ciphertensor.neg: a unary minus on a Ciphertensor is not rewritten here and raised at every party but the hub
+                return MPA[S, dtype](mpc, (x - y) if hub else y.neg(mpc))
+
+        first.aggregate()
+        second.aggregate()
+        x, y = MPA._meet(mpc, first._aggregate, second._aggregate, vectors)
+        return MPA[S, dtype](mpc, x - y, aggregate=True)
 
     @sequre
-    def _mul_public[S, dtype](mpc, self: MPA[S, dtype], other) -> MPA[S, dtype]:
+    def _mul_public[S, dtype](mpc, self: MPA[S, dtype], other, shape: List[int]) -> MPA[S, dtype]:
+        # As _add_public, every party multiplying its share
         if mpc.pid == 0:
-            return MPA[S, dtype]._from_plain(mpc, self._plain)
-        
+            return MPA[S, dtype]._stand_in(mpc, shape)
+
         if isinstance(other, int):
             if abs(other) < MHE_MUL_TO_ADD_THRESHOLD and not self.is_plain():
                 # Do series of additions instead of single multiplication if other operand is small int constant
                 return secure_operator.mul_via_add(mpc, self, other)
-        
+
+        public = MPA[S, dtype]._public_to(other, shape)
         if self.has_plain():
-            return MPA[S, dtype]._from_plain(mpc, self._plain * other)
-        
+            return MPA[S, dtype]._from_plain(mpc, self._plain * public)
+
         if self.has_aggregate():
-            return MPA[S, dtype](mpc, self._aggregate * other, aggregate=True)
-        
+            x = MPA._fit_to(mpc, self._aggregate, shape)
+            return MPA[S, dtype](mpc, MPA[S, dtype]._public_op(mpc, x, public, 2), aggregate=True)
+
         assert self.has_encryption(), "MPA: invalid/empty factor"
-        return MPA[S, dtype](mpc, self._encryption * other)
-    
+        x = MPA._fit_to(mpc, self._encryption, shape)
+        return MPA[S, dtype](mpc, MPA[S, dtype]._public_op(mpc, x, public, 2))
+
     @sequre
     def _mul_cipher[S, dtype](mpc, self: MPA[S, dtype], other: Ciphertensor) -> MPA[S, dtype]:
         if mpc.pid == 0:
             return MPA[S, dtype]._from_plain(mpc, self._plain)
-        
+
         if self.is_plain():
             self.encrypt()
-        
+
         if self.has_aggregate():
             return MPA[S, dtype](mpc, self._aggregate * other, aggregate=True)
-        
+
         assert self.has_encryption(), "MPA: invalid/empty factor"
         return MPA[S, dtype](mpc, self._encryption * other)
-    
+
     @sequre
     def _mul[S, dtype](mpc, self: MPA[S, dtype], other) -> MPA[S, dtype]:
-        if mpc.pid == 0:
-            return MPA[S, dtype](mpc, self._plain)
-
-        if isinstance(other, ndarray) or isinstance(other, ByVal):
-            return MPA[S, dtype]._mul_public(mpc, self, other)
-        
+        # As _add, the product of two MPAs holding shares being encrypted shares (one factor's encryption times the
+        # other's aggregate)
         if isinstance(other, Ciphertensor):
+            if mpc.pid == 0:
+                return MPA[S, dtype](mpc, self._plain)
             return MPA[S, dtype]._mul_cipher(mpc, self, other)
-        
-        if __ptr__(self) == __ptr__(other):
-            self.aggregate()
-            return MPA[S, dtype](mpc, self._aggregate * other._aggregate, aggregate=True)
-        
-        if self.has_distributed():
-            self.encrypt()
+
+        shape = MPA._elem_wise_shape(self, other)
+        if isinstance(other, ndarray) or isinstance(other, ByVal):
+            return MPA[S, dtype]._mul_public(mpc, self, other, shape)
+        if mpc.pid == 0:
+            return MPA[S, dtype]._stand_in(mpc, shape)
+
+        vectors = len(shape) == 1
+        first = self._clear_broadcast_to(shape)
+        second = other._clear_broadcast_to(shape)
+
+        # m * m takes the branches below as any two MPAs do: encrypted shares where m holds shares (its encryption times
+        # its aggregate), an aggregate where it holds only one. A branch for an MPA times itself compared __ptr__(self)
+        # with __ptr__(other), the addresses of the two parameters, which never matched, and kept * of MPAs of different
+        # ranks from compiling (L-356; the user, 2026-12-12: "Encrypted shares, as today")
+        if first.has_distributed():
+            first.encrypt()
+            # other itself, not its broadcast: the operand keeps the aggregate it builds, as at the parent, and a
+            # one-element one is broadcast in _meet (built on the broadcast, the aggregate's round was lost and taken
+            # again by every product: review c34-r1-2)
             other.aggregate()
-            return MPA[S, dtype](mpc, self._encryption * other._aggregate)
-        
-        if other.has_distributed():
-            other.encrypt()
-            self.aggregate()
-            return MPA[S, dtype](mpc, other._encryption * self._aggregate)
-        
-        assert self.is_aggregate() and other.is_aggregate(), "MPA: invalid/empty factor"
-        return MPA[S, dtype](mpc, other._aggregate * self._aggregate, aggregate=True)
+            x, y = MPA._meet(mpc, first._encryption, other._aggregate, vectors)
+            return MPA[S, dtype](mpc, x * y)
+
+        if second.has_distributed():
+            second.encrypt()
+            first.aggregate()
+            x, y = MPA._meet(mpc, first._aggregate, second._encryption, vectors)
+            return MPA[S, dtype](mpc, y * x)
+
+        assert first.is_aggregate() and second.is_aggregate(), "MPA: invalid/empty factor"
+        x, y = MPA._meet(mpc, first._aggregate, second._aggregate, vectors)
+        return MPA[S, dtype](mpc, y * x, aggregate=True)
 
     @sequre
     def _matmul_public[S, dtype](mpc, self: MPA[S, dtype], other: ndarray) -> MPA[S, dtype]:
