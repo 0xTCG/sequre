@@ -17,7 +17,6 @@ from sequre.stdlib.builtin import sign, maximum
 from sequre.types.builtin import *
 from sequre.types.ciphertensor import Ciphertensor
 from sequre.types.sharetensor import Sharetensor
-from sequre.types.utils import EmptyWith
 from sequre.utils.io import read_ndarray
 from sequre.constants import \
     ENC_ROW, ENC_COL, ENC_DIAG, MHE_MUL_TO_ADD_THRESHOLD, \
@@ -55,6 +54,19 @@ ALIGN_ENCRYPT = 3  # as ALIGN_UNIFORM, and every encrypted partition unified, an
                    # for products whose per-party results must share one kind and layout
 
 
+# The status of a compute party's part of MPP.collective_load, which every party agrees on
+LOAD_OK = 0
+LOAD_SHAPE = 1  # negative rows, or no columns
+LOAD_OPEN = 2   # its file could not be opened
+LOAD_SHORT = 3  # its file holds fewer values than its rows x cols
+LOAD_VALUE = 4  # its file holds a value that is not a number
+
+
+# What MPP.filter sends in place of a party's new row count when it cannot filter
+FILTER_ENCRYPTED = -1  # an encrypted partition
+FILTER_MASK_SIZE = -2  # a mask that covers neither the party's rows nor the cohort's
+
+
 # HE steps of per-partition operations. A compute party runs, on placeholders, every step that another party runs and it
 # does not (MPP._run_elem_wise_shadows), so that every party makes the same number of refresh councils
 STEP_UNIFIED_PT = 0  # element-wise: the unified encryption times data in the clear (a plaintext or a scalar)
@@ -81,7 +93,9 @@ LAYOUT_DIAG_T = 3    # the transpose in diagonal storage, flagged transposed
 def _describe_encryption(d: List[int], field: int, enc: Ciphertensor[Ciphertext]):
     if enc:
         d[field] = 1
-        d[field + 1] = enc.shape[0] if (enc.ndim == 2 and enc._transposed) else enc.shape[-1]
+        # The columns as held (a vector's length): a diagonal storage's stored shape is [min, max] of the matrix's, which
+        # read as columns gave the larger side of a tall matrix (and the smaller of a transposed wide one)
+        d[field + 1] = enc.actual_shape[-1]
         d[field + 2] = int(enc._transposed)
         d[field + 3] = int(enc._diagonal_contiguous)
 
@@ -172,6 +186,58 @@ def _full_width(d: List[int]) -> int:
     if d[D_UNIFIED]:
         return d[D_UNIFIED + 1]
     return d[D_LOCAL + 1] + d[D_LEFT + 1] + d[D_RIGHT + 1]
+
+
+def _is_held_row(ratios: List[int]) -> bool:
+    # How a 1-dim MPP reads (M-MP-11): one-hot ratios that sum to 1, a row held by one compute party (as long as its
+    # holder's part); any other ratios, a column split over the compute parties (as long as the ratios' sum). The
+    # flag does not decide it: it records how the vector was made (a column of a matrix comes out transposed)
+    return ratios.sum() == 1
+
+
+def _described_width(descriptors: List[List[int]]) -> int:
+    # The partitions' width (a 1-dim partition's length) from the agreed descriptors, -1 if every partition is empty
+    width = -1
+    for d in descriptors:
+        if d[D_KIND] != MPP_EMPTY:
+            width = max(width, _full_width(d))
+    return width
+
+
+def _shape_text(shape: List[int]) -> str:
+    # A shape as NumPy prints it: (4,), (3, 4)
+    if len(shape) == 1:
+        return f"({shape[0]},)"
+    return "(" + ", ".join([str(d) for d in shape]) + ")"
+
+
+def _check_public_broadcast(mpp_shape: List[int], operand_shape: List[int]):
+    # NumPy's broadcasting rule for an element-wise operation of an MPP of logical shape mpp_shape (-1: a size that
+    # cannot be known, unchecked) and a public operand: ValueError where NumPy refuses the pair (a vector of the
+    # MPP's row count, say: NumPy never reads it as a column, L-363), NotImplementedError where NumPy would broadcast the
+    # MPP itself to a larger shape (an MPP keeps its shape)
+    n = len(mpp_shape)
+    m = len(operand_shape)
+    larger = False
+    for k in range(1, m + 1):
+        x = mpp_shape[n - k]
+        y = operand_shape[m - k]
+        if x < 0 or x == y or y == 1:
+            continue
+        if x == 1:
+            larger = True
+            continue
+        raise ValueError(f"MPP: operands could not be broadcast together with shapes {_shape_text(mpp_shape)} {_shape_text(operand_shape)}")
+    if larger:
+        raise NotImplementedError(f"MPP: an operand of shape {_shape_text(operand_shape)} would broadcast the MPP of shape {_shape_text(mpp_shape)} to a larger shape, which is not implemented (an MPP keeps its shape)")
+
+
+def _as_matrix[T, nd: Literal[int]](data: ndarray[T, nd]):
+    # A public operand as a matrix of the logical shape: a vector is a row (NumPy's broadcasting)
+    if static.len(data.shape) == 1:
+        return data.reshape((1, data.shape[0]))
+    else:
+        return data
 
 
 def _padded_kind(descriptors: List[List[int]]) -> List[int]:
@@ -503,6 +569,117 @@ def _vector_set(mpc, enc: Ciphertensor[Ciphertext], k: int, item: Ciphertensor[C
         enc._setitem(mpc, k, item, refresh=False)
 
 
+def _across_stored_rows(enc: Ciphertensor[Ciphertext], row: bool) -> bool:
+    # Whether a logical row (row) or column of a 2-dim encryption lies across its stored rows, one value in each: a row
+    # of column-wise storage, a column of row-wise storage (diagonal layouts excluded: their getitem refuses)
+    return enc.ndim == 2 and not enc._diagonal_layout() and (enc._transposed if row else not enc._transposed)
+
+
+def _gather_sources(enc: Ciphertensor[Ciphertext], lo: int, hi: int, slot: int) -> Tuple[List[List[Ciphertext]], List[Tuple[int, int, int, int]]]:
+    # Stored rows [lo, hi) of enc and the moves that gather their values at position slot into a vector, in order
+    stored = [enc._data[k * enc._chunk_size:(k + 1) * enc._chunk_size] for k in range(lo, hi)]
+    moves = [(k, slot, slot + 1, k) for k in range(hi - lo)]
+    return stored, moves
+
+
+def _gather_masked(enc: Ciphertensor[Ciphertext], lo: int, hi: int, slot: int) -> List[Ciphertext]:
+    # The ciphertexts _gather masks, for the caller's indexing council
+    if hi <= lo:
+        return List[Ciphertext]()
+    stored, moves = _gather_sources(enc, lo, hi, slot)
+    return Ciphertensor[Ciphertext]._move_masked(enc.slots, [stored], enc.shape[1], moves, (hi - lo + enc.slots - 1) // enc.slots)
+
+
+def _gather(mpc, enc: Ciphertensor[Ciphertext], lo: int, hi: int, slot: int) -> Ciphertensor[Ciphertext]:
+    # The values at position slot of stored rows [lo, hi) of enc as a vector (a line lying across stored rows:
+    # _across_stored_rows), each masked out of its stored row and rotated to its place; the masked ciphertexts were
+    # refreshed in the caller's council (_gather_masked). A 1-dim MPP's part is a vector (M-MP-46): such a line came
+    # out as a one-column 2-dim encryption of one ciphertext per value, which the vector operations did not meet
+    if hi <= lo:
+        return Ciphertensor[Ciphertext](slots=enc.slots)
+    stored, moves = _gather_sources(enc, lo, hi, slot)
+    data = Ciphertensor[Ciphertext]._move_rows(mpc, [stored], enc.shape[1], moves, (hi - lo + enc.slots - 1) // enc.slots, enc._is_broadcast, refresh=False)[0]
+    return Ciphertensor[Ciphertext](data, [hi - lo], enc.slots, False, False, False, enc._is_broadcast)
+
+
+def _row_masked[TR](mpc, enc: Ciphertensor[Ciphertext], ri: TR, c_lo: int, c_hi: int) -> List[Ciphertext]:
+    # The ciphertexts _row_get masks
+    if isinstance(TR, int):
+        if _across_stored_rows(enc, True):
+            return _gather_masked(enc, c_lo, c_hi, ri)
+    return enc._getitem_masked(mpc, (ri, slice(c_lo, c_hi, 1)))
+
+
+def _row_get[TR](mpc, enc: Ciphertensor[Ciphertext], ri: TR, c_lo: int, c_hi: int) -> Ciphertensor[Ciphertext]:
+    # Rows ri (an int or a slice), columns [c_lo, c_hi) of a 2-dim encryption as held; a row (an int) as a vector
+    if isinstance(TR, int):
+        if _across_stored_rows(enc, True):
+            return _gather(mpc, enc, c_lo, c_hi, ri)
+    return enc._getitem(mpc, (ri, slice(c_lo, c_hi, 1)), refresh=False)
+
+
+def _column_of_masked(mpc, enc: Ciphertensor[Ciphertext], j: int) -> List[Ciphertext]:
+    # The ciphertexts _column_of masks
+    if _across_stored_rows(enc, False):
+        return _gather_masked(enc, 0, enc.shape[0], j)
+    return enc._getitem_masked(mpc, (slice(None, None, 1), j))
+
+
+def _column_of(mpc, enc: Ciphertensor[Ciphertext], j: int) -> Ciphertensor[Ciphertext]:
+    # Column j of a 2-dim encryption as held, as a vector
+    if _across_stored_rows(enc, False):
+        return _gather(mpc, enc, 0, enc.shape[0], j)
+    return enc._getitem(mpc, (slice(None, None, 1), j), refresh=False)
+
+
+def _kept_runs(mask) -> List[Tuple[int, int, int, int]]:
+    # The moves that bring a mask's kept entries together in order: each run of consecutive kept entries from its
+    # position to the next free one (one source row)
+    runs = List[Tuple[int, int, int, int]]()
+    dst = 0
+    i = 0
+    n = len(mask)
+    while i < n:
+        if bool(mask[i]):
+            j = i
+            while j < n and bool(mask[j]):
+                j += 1
+            runs.append((0, i, j, dst))
+            dst += j - i
+            i = j
+        else:
+            i += 1
+    return runs
+
+
+def _filter_stored_columns_sources(enc: Ciphertensor[Ciphertext]) -> List[List[List[Ciphertext]]]:
+    # Each stored row of a column-wise encryption as the one source row of its destination
+    return [[enc._data[k * enc._chunk_size:(k + 1) * enc._chunk_size]] for k in range(enc.shape[0])]
+
+
+def _filter_stored_columns_masked(enc: Ciphertensor[Ciphertext], runs: List[Tuple[int, int, int, int]], kept: int) -> List[Ciphertext]:
+    # The ciphertexts _filter_encryption masks in a column-wise encryption, for cohort_filter's council
+    if kept == 0 or not enc:
+        return List[Ciphertext]()
+    return Ciphertensor[Ciphertext]._move_masked(enc.slots, _filter_stored_columns_sources(enc), enc.shape[1], runs, (kept + enc.slots - 1) // enc.slots)
+
+
+def _filter_encryption(mpc, enc: Ciphertensor[Ciphertext], own_mask, runs: List[Tuple[int, int, int, int]], kept: int) -> Ciphertensor[Ciphertext]:
+    # A 2-dim encryption's logical rows where own_mask is set: whole stored rows of a row-wise one; the stored columns
+    # of a column-wise one, each run of kept values masked out and moved to its place (the masked ciphertexts refreshed
+    # in the caller's council: _filter_stored_columns_masked)
+    if not enc:
+        return enc
+    if not enc._transposed:
+        return enc.filter(own_mask)
+    dst_len = (kept + enc.slots - 1) // enc.slots
+    rows = Ciphertensor[Ciphertext]._move_rows(mpc, _filter_stored_columns_sources(enc), enc.shape[1], runs, dst_len, enc._is_broadcast, refresh=False)
+    data = List[Ciphertext](enc.shape[0] * dst_len)
+    for row in rows:
+        data.extend(row)
+    return Ciphertensor[Ciphertext](data, [enc.shape[0], kept], enc.slots, True, False, False, enc._is_broadcast)
+
+
 def _as_vector_item(enc: Ciphertensor[Ciphertext]) -> Ciphertensor[Ciphertext]:
     # One element as a 1-dim encryption without a layout flag: a [1, 1] tensor (an element of a row stored as a column)
     # or a one-value vector flagged transposed (an element of a column's encryption) is the same single ciphertext, and
@@ -510,6 +687,33 @@ def _as_vector_item(enc: Ciphertensor[Ciphertext]) -> Ciphertensor[Ciphertext]:
     if (enc.ndim == 2 and enc.shape == [1, 1]) or (enc.ndim == 1 and enc.shape == [1] and enc._transposed):
         return Ciphertensor[Ciphertext](_data=enc._data.copy(), shape=[1], slots=enc.slots)
     return enc
+
+
+def _vector_as_matrix(enc: Ciphertensor[Ciphertext], storage_axis: int) -> Ciphertensor[Ciphertext]:
+    # A vector's encryption as the partition of its expansion (MPP.expand_dims), its ciphertexts as they are: one stored
+    # row of the vector's values ([1, n] stored), along axis 0 read as one row (row-wise), along axis 1 read as a column
+    # of n rows (column-wise, flagged transposed). Ciphertensor.expand_dims only inserts the axis into the stored shape
+    # (after flipping it for a flagged vector), so an unflagged vector expanded along axis 1 stored n rows in one
+    # ciphertext, and the reveal asserted at the compute parties (L-374)
+    return Ciphertensor[Ciphertext](enc._data.copy(), [1, enc.shape[0]], enc.slots, storage_axis == 1, False, False, enc._is_broadcast)
+
+
+def _row_in_storage_of(mpc, item: Ciphertensor[Ciphertext], target: Ciphertensor[Ciphertext]) -> Ciphertensor[Ciphertext]:
+    # A row setitem's encrypted value (item) brought to the storage of the 2-dim target it goes into. A vector into
+    # column-wise storage (a row of such storage is gathered into a vector since M-MP-46) becomes one value per stored
+    # row (logical [1, w], stored [w, 1], flagged transposed): stored row k a copy of the vector's ciphertext rotated so
+    # that value k sits at slot 0. No mask: the setitem masks the value where it writes it (Ciphertensor._set_ranges),
+    # its indexing council refreshing what that masks, and rotations take no level. Anything else is returned as it is
+    if not (item.ndim == 1 and target.ndim == 2 and target._transposed and not target._diagonal_contiguous):
+        return item
+    slots = item.slots
+    w = item.shape[0]
+    data = List[Ciphertext](w)
+    for k in range(w):
+        c = item._data[k // slots].copy()
+        Ciphertensor[Ciphertext]._rotate_slots(mpc, [c], k % slots)
+        data.append(c)
+    return Ciphertensor[Ciphertext](data, [w, 1], slots, True, False, False, item._is_broadcast)
 
 
 def _encrypt_like[T, ndim: Literal[int]](mpc, data: ndarray[T, ndim], transposed: bool) -> Ciphertensor[Ciphertext]:
@@ -537,15 +741,14 @@ class MPP[S, dtype]:
     _ratios lists every party's row count. CP0 holds a placeholder of the whole matrix. _transposed is a lazy
     transpose: the partitions stay rows of the matrix as held.
 
-    A 1-dim MPP is one of two things, told apart by _transposed:
-    - not transposed: a row held by one compute party (the holder). Its ratios are one-hot at the holder, whose
-      partition is the row; the other compute parties hold nothing, and CP0 a placeholder of the row's length. X[i]
-      gives one.
-    - transposed: a column split over the compute parties. Its ratios are each party's length (0 for an empty
-      partition), and CP0 holds a placeholder of the total length. X.T[j] gives one.
-    A vector of length 1 held by one party with one-hot ratios reads the same either way. MPP(mpc, vector), which takes
-    each party's vector, builds an untransposed 1-dim MPP whose ratios are the lengths: sums read it as a column, as
-    Sharetensor.to_mpp reads ratios that sum to more than 1.
+    A 1-dim MPP is one of two things, told apart by its ratios (_is_held_row), whatever _transposed says:
+    - one-hot ratios that sum to 1: a row held by one compute party (the holder), whose partition is the row; the other
+      compute parties hold nothing, and CP0 a placeholder of the row's length. X[i] gives one.
+    - any other ratios: a column split over the compute parties. Its ratios are each party's length (0 for an empty
+      partition), and CP0 holds a placeholder of the total length. X.T[j] and MPP(mpc, vector), which takes each
+      party's vector, give one.
+    A vector of length 1 held by one party reads the same either way. Each party's part is a vector (1-dim storage).
+    The flag records how the vector was made (a column of a matrix comes out transposed); .T of a vector leaves it.
 
     Sums (sum, dot) follow from where they add up. Of a 2-dim MPP, within the partitions (along the rows as held:
     X.sum(1), X.T.sum(0)) the result is a column split with the operand's ratios, each party's sums in its own
@@ -681,14 +884,27 @@ class MPP[S, dtype]:
         self._local_data_2 = empty_ndarray(dtype, 2)
         if static.len(S) != 2 and static.len(S) != 1:
             compile_error("MPP can only be 1-dimensional and 2-dimensional")
-        assert static.len(S) == encryption.ndim, "MPP: dimensions mismatch in MPP init via Ciphertensor"
-        
-        self._ratios = mpc.comms.collect(encryption.actual_shape[0], include_trusted_dealer=True)[1:]
+        # Every party's rows (a vector's length), rank and width (-1: an empty encryption, an empty partition) in the
+        # constructor's one round, which every party enters: the checks follow it, at every party alike (L-364: the rank
+        # was asserted before the round, which an empty encryption failed at its party alone)
+        facts = [0, -1, -1]
+        if encryption:
+            facts = [encryption.actual_shape[0] if encryption.ndim == static.len(S) else 0, encryption.ndim, encryption.actual_shape[-1]]
+        collected = mpc.comms.collect(facts, include_trusted_dealer=True)
+        for q in range(len(collected)):
+            if collected[q][1] != -1 and collected[q][1] != static.len(S):
+                raise ValueError(f"MPP: a {static.len(S)}-dimensional MPP takes {static.len(S)}-dimensional encryptions; CP{q}'s is {collected[q][1]}-dimensional")
+        self._ratios = [f[0] for f in collected[1:]]
+        width = max([f[2] for f in collected[1:]] + [0])
+        if static.len(S) == 2:
+            for q in range(1, len(collected)):
+                if collected[q][0] and collected[q][2] != width:
+                    raise ValueError(f"MPP: the compute parties' encryptions differ in width: CP{q}'s holds {collected[q][2]} columns, another's {width}")
         if static.len(S) == 1:
             _local_data = zeros((self._ratios.sum(),), dtype=dtype) if mpc.pid == 0 else empty_ndarray(dtype, static.len(S))
         else:
-            _local_data = zeros((self._ratios.sum(), encryption.shape[1]), dtype=dtype) if mpc.pid == 0 else empty_ndarray(dtype, static.len(S))
-        _encryption_unified = Ciphertensor[Ciphertext]() if mpc.pid == 0 else encryption
+            _local_data = zeros((self._ratios.sum(), width), dtype=dtype) if mpc.pid == 0 else empty_ndarray(dtype, static.len(S))
+        _encryption_unified = Ciphertensor[Ciphertext]() if mpc.pid == 0 or not encryption else encryption
         
         self._mpc = mpc
         self._local_data = _local_data
@@ -743,7 +959,8 @@ class MPP[S, dtype]:
         if static.len(S) == 1:
             _local_data = zeros((self._ratios.sum(),), dtype=dtype) if mpc.pid == 0 else empty_ndarray(dtype, static.len(S))
         else:
-            _local_data = zeros((self._ratios.sum(), encryption.shape[1]), dtype=dtype) if mpc.pid == 0 else empty_ndarray(dtype, static.len(S))
+            # The columns as held (a column-wise or tall diagonal encryption stores the other side first: review c35-r1)
+            _local_data = zeros((self._ratios.sum(), encryption.actual_shape[1]), dtype=dtype) if mpc.pid == 0 else empty_ndarray(dtype, static.len(S))
         _encryption_unified = Ciphertensor[Ciphertext]() if mpc.pid == 0 else encryption
         
         self._mpc = mpc
@@ -787,7 +1004,13 @@ class MPP[S, dtype]:
             _transposed=self._transposed)
 
     def set(self, other: MPP[S, dtype]):
-        self._ratios = other._ratios.copy()
+        # Other's state copied into this MPP: it shares no storage with other (M-MP-02: every field was other's own, so
+        # a write into either reached both)
+        self._take(other.copy())
+    
+    def _take(self, other: MPP[S, dtype]):
+        # Other's fields as this MPP's own, for a caller whose other is new (no copy)
+        self._ratios = other._ratios
         self._local_data = other._local_data
         self._encryption_left = other._encryption_left
         self._encryption_right = other._encryption_right
@@ -796,8 +1019,10 @@ class MPP[S, dtype]:
     
     @property
     def local(self):
+        # A copy of the partition in the clear: a write into it changed the MPP and was lost wherever an encryption was
+        # cached beside the data (M-MP-02)
         assert self.is_local(), "MPP is not local"
-        return self._local_data
+        return self._local_data.copy()
     
     @property
     def modulus(self) -> mpc_uint:
@@ -851,15 +1076,20 @@ class MPP[S, dtype]:
             return _shape[::-1] if self._transposed else _shape
         
         if static.len(S) == 1:
-            if self._transposed:
+            # A vector reads by its ratios, whatever its flag (M-MP-11): a column split over the parties is as long as
+            # the ratios' sum; a row held by one party as long as its holder's part, which the holder tells the others
+            if not _is_held_row(self._ratios):
                 return (self._ratios.sum(),)
-            
             cols = self.shape[0] if len(self.shape) else 0
             return (mpc.comms.broadcast_from(cols, argmax(self._ratios) + 1),)
         
         _shape = self.shape[::-1] if self._transposed else self.shape
 
-        if mpc.council(self.is_empty()).any():
+        empties = mpc.council(self.is_empty())
+        if empties.all():
+            # Every partition empty (a filter that kept no rows): the width the empty partitions are stored with
+            cols = max(mpc.comms.collect(self._local_data.shape[-1] if static.len(S) == 2 and self._local_data.ndim == 2 else 0))
+        elif empties.any():
             cols = max(mpc.comms.collect(_shape[-1]))
         else:
             cols = _shape[-1]
@@ -887,9 +1117,12 @@ class MPP[S, dtype]:
     @property
     def T(self) -> MPP[S, dtype]:
         # The transpose, an MPP of its own (a copy: a program may change it in place); the library takes
-        # _transposed_view where it only reads the operand (M-MHE-17)
+        # _transposed_view where it only reads the operand (M-MHE-17). A vector's is a copy of the vector, as NumPy's
+        # .T of a vector is the vector: it reads by its ratios (_is_held_row), and its flag stays as it was made (it
+        # flipped, and the flag decided the reading: M-MP-11, M-MP-53)
         new_mpp = self.copy()
-        new_mpp._transposed ^= True
+        if static.len(S) == 2:
+            new_mpp._transposed ^= True
         return new_mpp
 
     def _transposed_view(self) -> MPP[S, dtype]:
@@ -979,6 +1212,13 @@ class MPP[S, dtype]:
     def __add__(self, other) -> MPP[S, dtype]:
         self._mpc.stats.secure_add_count += 1
         return self._do_elem_wise_op(other, secure_operator.add)
+
+    def _add_on_left(self, other) -> MPP[S, dtype]:
+        # other + self for a public other on the left (an ndarray, a float): self + other, with the left side's cost
+        # (_do_elem_wise_op_with_public's left)
+        self._mpc.stats.secure_add_count += 1
+        _self, _other = self._check_binary_operands(other)
+        return _self._do_elem_wise_op_with_public(_other, secure_operator.add, left=True)
     
     def __sub__(self, other) -> MPP[S, dtype]:
         self._mpc.stats.secure_sub_count += 1
@@ -1093,27 +1333,67 @@ class MPP[S, dtype]:
 
     @staticmethod
     def collective_load[dtype](mpc: MPCEnv, data_path: str, rows: int, cols: int, binary: bool) -> MPP[Tuple[int, int], dtype]:
-        assert rows and cols, "MPP: Collective load can load only matrices"
-        
+        # Every party reaches the same outcome (M-MP-07: a failed check, a missing or short file, or rows = 0 raised at
+        # one party alone while the others returned wrong ratios or waited). Each compute party reads its file first (a
+        # party of 0 rows holds an empty partition and reads none); the compute parties exchange their rows, columns
+        # and status in one collect, and the hub sends all of them to CP0 in the message that carried the ratios; then
+        # every party raises alike, with one message, if a party failed or the columns differ. CP0 reads no file and
+        # its own rows and cols are not checked (that would take a message from CP0): its placeholder takes the agreed
+        # columns
         if mpc.pid == 0:
-            ratios = mpc.comms.receive_as_jar(mpc.comms.hub_pid, T=list[int])
+            flat = mpc.comms.receive_as_jar(mpc.comms.hub_pid, T=list[int])
+            ratios, agreed_cols = MPP._agreed_load([flat[k:k + 3] for k in range(0, len(flat), 3)])
             return MPP[Tuple[int, int], dtype](
                 _mpc=mpc,
                 _ratios=ratios,
-                _local_data=zeros((ratios.sum(), cols), dtype=dtype))
+                _local_data=zeros((ratios.sum(), agreed_cols), dtype=dtype))
         
-        assert mpc.comms.collect(cols).reduce_and() == cols, f"MPP: The numbers of columns should be the same in the horizontaly partitioned matrix. \n\tCollected cols: {mpc.comms.collect(cols)}\n\t cols at CP{mpc.pid}: {cols}"
-        ratios = mpc.comms.collect(rows)
+        data = zeros((0, max(cols, 0)), dtype=dtype)
+        status = LOAD_OK
+        if rows < 0 or cols <= 0:
+            status = LOAD_SHAPE
+        elif rows > 0:
+            opened = False
+            try:
+                with open(data_path) as f:
+                    opened = True
+                    data = read_ndarray(f, (rows, cols), binary, dtype=dtype, strict=True)
+            except ValueError:
+                status = LOAD_VALUE
+            except OSError:
+                status = LOAD_SHORT if opened else LOAD_OPEN
+        
+        everyone = mpc.comms.collect([rows, cols, status])
         if mpc.pid == mpc.comms.hub_pid:
-            mpc.comms.send_as_jar(ratios, 0)
-        
-        with open(data_path) as f:
-            data = read_ndarray(f, (rows, cols), binary, dtype=dtype)
+            flat = List[int]()
+            for e in everyone:
+                flat.extend(e)
+            mpc.comms.send_as_jar(flat, 0)
+        ratios, _ = MPP._agreed_load(everyone)
         
         return MPP[Tuple[int, int], dtype](
             _mpc=mpc,
             _ratios=ratios,
             _local_data=data)
+
+    @staticmethod
+    def _agreed_load(everyone: List[List[int]]) -> Tuple[List[int], int]:
+        # The ratios and the columns of a collective load from every compute party's [rows, cols, status], the same at
+        # every party, CP0 included; raises alike at every party if a party failed or the columns differ
+        for q in range(len(everyone)):
+            status = everyone[q][2]
+            if status == LOAD_SHAPE:
+                raise ValueError(f"MPP: collective_load failed at CP{q + 1}: it loads {everyone[q][0]} rows of {everyone[q][1]} columns (rows cannot be negative, columns must be positive)")
+            if status == LOAD_OPEN:
+                raise IOError(f"MPP: collective_load failed at CP{q + 1}: its file could not be opened")
+            if status == LOAD_SHORT:
+                raise IOError(f"MPP: collective_load failed at CP{q + 1}: its file holds fewer than {everyone[q][0]} x {everyone[q][1]} values")
+            if status == LOAD_VALUE:
+                raise ValueError(f"MPP: collective_load failed at CP{q + 1}: its file holds a value that is not a number")
+        cols = [e[1] for e in everyone]
+        if any(c != cols[0] for c in cols):
+            raise ValueError(f"MPP: collective_load: the compute parties load different numbers of columns ({', '.join([f'CP{q + 1} {cols[q]}' for q in range(len(cols))])})")
+        return [e[0] for e in everyone], cols[0]
     
     def astype(self, t: type) -> MPP[S, t]:
         if isinstance(dtype, float) and isinstance(t, int):
@@ -1132,69 +1412,152 @@ class MPP[S, dtype]:
         return self.astype(float)
     
     def filter(self, mask) -> MPP[S, dtype]:
-        assert self.shape[0] == len(mask) or self.cohort_shape[0] == len(mask), f"MPP: partition and filter mask size mismatch: {self.shape[0]} != {len(mask)}"
-        assert not self._transposed, "Not implemented yet: filtering transposed MPP"
-        assert self.is_local(), "Not implemented yet: filtering encrypted MPP"
-        
+        # The rows where mask is set: a mask of this compute party's rows, or of the cohort's (cut to the party's rows);
+        # CP0's covers the cohort's. Every party takes the same steps (M-MP-01: an empty partition, or a party whose own
+        # row count differed from the mask's length, took other steps, and the others hung or read garbage ratios): the
+        # one round with every party, CP0 included, that agrees on the new ratios carries each party's new row count or
+        # a mark of what it cannot filter, and every party raises alike if any party sent one. An empty partition filters
+        # to an empty one. Filtering encrypted partitions is not implemented (cohort_filter filters them).
         mpc = self._mpc
-        if self.shape[0] != len(mask) and mpc.pid:
-            start = self._ratios[:mpc.pid - 1].sum()
-            stop = start + self._ratios[mpc.pid - 1]
-            mask = mask[start:stop]
-        
-        assert self.shape[0] == len(mask), f"MPP: partition and filter mask size mismatch: {self.shape[0]} != {len(mask)}"
-        _local_data = self._local_data.filter(mask)
-        _ratios = mpc.comms.collect(_local_data.shape[0], include_trusted_dealer=True)[1:]
+        if self._transposed:
+            raise NotImplementedError("MPP: filtering a transposed MPP is not implemented yet")
+        if static.len(S) == 1:
+            if _is_held_row(self._ratios):
+                raise NotImplementedError("MPP: filtering a row held by one party is not implemented yet")
+        total = self._ratios.sum()
+        own = self._ratios[mpc.pid - 1] if mpc.pid else total
+        n = len(mask)
+        count = FILTER_MASK_SIZE
+        _local_data = empty_ndarray(dtype, static.len(S))
+        if n == own or n == total:
+            if mpc.pid == 0:
+                count = 0
+            elif self.is_empty():
+                count = 0
+                _local_data = self._local_data.copy()
+            elif self.is_local():
+                own_mask = mask
+                if n != own:
+                    start = self._ratios[:mpc.pid - 1].sum()
+                    own_mask = mask[start:start + own]
+                _local_data = self._local_data.filter(own_mask)
+                count = _local_data.shape[0]
+            else:
+                count = FILTER_ENCRYPTED
+        counts = mpc.comms.collect(count, include_trusted_dealer=True)
+        for q in range(len(counts)):
+            if counts[q] == FILTER_ENCRYPTED:
+                raise NotImplementedError(f"MPP: filtering encrypted partitions is not implemented yet (CP{q} holds one; cohort_filter filters them)")
+        for q in range(len(counts)):
+            if counts[q] == FILTER_MASK_SIZE:
+                raise ValueError(f"MPP: the filter mask at CP{q} covers neither its partition's rows nor the cohort's {total}")
+        _ratios = counts[1:]
+        if mpc.pid == 0:
+            _local_data = self._placeholder_rows(_ratios.sum())
 
         return MPP[S, dtype](
             _mpc=mpc,
             _ratios=_ratios,
             _local_data=_local_data)
     
+    def _placeholder_rows(self, rows: int):
+        # CP0's placeholder of rows rows (a vector's entries), its other dimensions those of its placeholder now
+        if static.len(S) == 1:
+            return zeros((rows,), dtype=dtype)
+        else:
+            return zeros((rows, self._local_data.shape[1]), dtype=dtype)
+    
     def cohort_filter(self, mask: ndarray[int, 1]) -> MPP[S, dtype]:
+        # The cohort's rows where mask (one entry per row of the cohort, the same at every party) is set, each compute
+        # party keeping its own (M-MP-16: it did not compile; repaired, an empty party kept stale ratios and an
+        # encrypted cohort's next product killed it, and refusals came per party after CP0 returned). Every party, CP0
+        # and an empty one included, takes the new ratios from the mask. A partition in the clear, row-wise encryptions
+        # and a semi-encrypted partition's blocks (its block in the clear kept) keep whole rows; a column-wise encryption
+        # keeps its stored columns, each kept run of values masked out and moved to its place, in one refresh council
+        # that every compute party joins where any party holds one. The compute parties agree on their partitions first
+        # (one round among them): diagonal-encoded ones are switched to row-wise storage through the counted switch and
+        # kept (a diagonal MP value converts once). A partition left without rows keeps the columns. A transposed MPP
+        # and a mask of another length raise at every party alike, from public values.
         if static.len(S) == 1:
             compile_error("MPP: cannot filter 1-dimensional MPP")
         
         mpc = self._mpc
+        total = self._ratios.sum()
+        if len(mask) != total:
+            raise ValueError(f"MPP: cohort_filter takes a mask of the cohort's {total} rows, not of {len(mask)}")
+        if self._transposed:
+            raise NotImplementedError("MPP: cohort_filter of a transposed MPP is not implemented yet")
 
-        adjusted_ratios = self._ratios.zeros()
-        for i, flag in enumerate(mask):
-            adjusted_ratios[self._find_idx_in_ratios(i)] += int(bool(flag))
+        new_ratios = self._ratios.zeros()
+        offset = 0
+        for q in range(len(self._ratios)):
+            for i in range(offset, offset + self._ratios[q]):
+                new_ratios[q] += int(bool(mask[i]))
+            offset += self._ratios[q]
         
         if mpc.pid == 0:
             return MPP[S, dtype](
                 _mpc=self._mpc,
-                _ratios=adjusted_ratios,
-                _local_data=self._local_data.filter(mask))
+                _ratios=new_ratios,
+                _local_data=self._placeholder_rows(new_ratios.sum()))
 
-        ref_pid = mpc.pid - 1
-        slice_start = self._ratios[:ref_pid].sum()
-        adjusted_mask = mask[slice_start:slice_start + self._ratios[ref_pid]]
-
-        assert self.shape[0] == len(adjusted_mask), f"MPP: partition and filter mask size mismatch: {self.shape[0]} != {len(adjusted_mask)}"
-        assert not self._transposed, "Not implemented yet: filtering transposed MPP"
+        descriptors = mpc.comms.collect(_partition_descriptor(self))
+        if _any_diagonal_descriptor(descriptors):
+            descriptors = self._without_diagonal_partitions(descriptors, [True for _ in descriptors])
+        council = any(bool(d[f]) and bool(d[f + 2]) for d in descriptors for f in (D_UNIFIED, D_LEFT, D_RIGHT))
         
-        if self.is_empty():
-            return self.copy()
-                
+        start = self._ratios[:mpc.pid - 1].sum()
+        own = self._ratios[mpc.pid - 1]
+        own_mask = mask[start:start + own]
+        kept = new_ratios[mpc.pid - 1]
+        runs = _kept_runs(own_mask)
+        
+        encryptions = self._cohort_filter_encryptions(kept)
+        if council:
+            masked = List[Ciphertext]()
+            for enc in encryptions:
+                if enc._transposed:
+                    masked.extend(_filter_stored_columns_masked(enc, runs, kept))
+            mpc.mhe.refresh_council(masked)
+        
+        if kept == 0 or self.is_empty():
+            width = _described_width(descriptors)
+            return MPP[S, dtype](
+                _mpc=self._mpc,
+                _ratios=new_ratios,
+                _local_data=zeros((0, max(width, 0)), dtype=dtype))
         if self.is_local():
             return MPP[S, dtype](
                 _mpc=self._mpc,
-                _ratios=adjusted_ratios,
-                _local_data=self._local_data.filter(adjusted_mask))
-        elif self.is_semi_encrypted():
+                _ratios=new_ratios,
+                _local_data=self._local_data.filter(own_mask))
+        if self.has_partial_encryption():
+            # A semi-encrypted partition: its block in the clear and its blocks, each by its rows
             return MPP[S, dtype](
                 _mpc=self._mpc,
-                _ratios=adjusted_ratios,
-                _encryption_left=self._encryption_left.filter(adjusted_mask),
-                _encryption_right=self._encryption_right.filter(adjusted_mask))
-        elif self.is_full_encrypted():
-            return MPP[S, dtype](
-                _mpc=self._mpc,
-                _ratios=adjusted_ratios,
-                _encryption_unified=self._encryption_unified.filter(adjusted_mask))
-        else:
-            raise ValueError("MPP: invalid partition")
+                _ratios=new_ratios,
+                _local_data=self._local_data.filter(own_mask) if self.has_local_data() else self._local_data.copy(),
+                _encryption_left=_filter_encryption(mpc, self._encryption_left, own_mask, runs, kept),
+                _encryption_right=_filter_encryption(mpc, self._encryption_right, own_mask, runs, kept),
+                _encryption_unified=Ciphertensor[Ciphertext](),
+                _transposed=False)
+        return MPP[S, dtype](
+            _mpc=self._mpc,
+            _ratios=new_ratios,
+            _encryption_unified=_filter_encryption(mpc, self._encryption_unified, own_mask, runs, kept))
+    
+    def _cohort_filter_encryptions(self, kept: int) -> List[Ciphertensor[Ciphertext]]:
+        # The encryptions cohort_filter filters at this compute party, as its branches pick them
+        out = List[Ciphertensor[Ciphertext]]()
+        if kept == 0 or self.is_empty() or self.is_local():
+            return out
+        if self.has_partial_encryption():
+            for enc in (self._encryption_left, self._encryption_right):
+                if enc:
+                    out.append(enc)
+            return out
+        out.append(self._encryption_unified)
+        return out
     
     def unify_encryption(self, transposed: int = -1):
         # This compute party's partition as one encryption (_encryption_unified), kept beside what it holds: a
@@ -1247,10 +1610,13 @@ class MPP[S, dtype]:
         else:
             self._encryption_unified = Ciphertensor[Ciphertext].enc(mpc, local_data, encoding=ENC_ROW)
             self._encryption_unified._transposed = is_transposed
+        # A row of a semi-encrypted partition holds its encrypted blocks as vectors (a row of column-wise storage is
+        # gathered into one since M-MP-46): the three join along their one axis
+        axis = 1 if self._encryption_unified.ndim == 2 else 0
         if self._encryption_left:
-            self._encryption_unified = self._encryption_left.concat(mpc, self._encryption_unified, axis=1)
+            self._encryption_unified = self._encryption_left.concat(mpc, self._encryption_unified, axis=axis)
         if self._encryption_right:
-            self._encryption_unified = self._encryption_unified.concat(mpc, self._encryption_right, axis=1)
+            self._encryption_unified = self._encryption_unified.concat(mpc, self._encryption_right, axis=axis)
 
     def collect(self, transposed: int = -1) -> list[Ciphertensor[Ciphertext]]:
         # Every compute party's partition as one encryption (unify_encryption; transposed is its), to every compute party
@@ -1304,51 +1670,125 @@ class MPP[S, dtype]:
         return Ciphertensor[Ciphertext]()
     
     def aggregate(self) -> MPP[S, dtype]:
+        # The element-wise sum of the partitions, encrypted, split over the compute parties by its logical rows
+        # (apply_ratios over the most rows; a 1-dim column split's entries), with the same ratios at every party, CP0
+        # included (M-MP-30: unequal ratios raised at the compute parties after the round, CP0 having returned; a
+        # column-wise sum was split by its stored rows; the 1-dim form summed nothing). At unequal ratios the partitions
+        # are aligned to the most rows first (MPPAligner, ALIGN_ROWS: one descriptor round among the compute parties)
+        # and collected in the agreed layout; at equal ratios the collect is the one round, as before. A part that does
+        # not take whole stored rows of the sum (a column-wise sum's, a vector's) is masked out of it, in one refresh
+        # council that every compute party joins where any party masks (the sum is the same at every party, so each
+        # party knows every party's part). A row held by one party is its own sum: a copy, encrypted.
         mpc = self._mpc
-
+        if static.len(S) == 1:
+            if _is_held_row(self._ratios):
+                if mpc.pid == 0:
+                    return MPP[S, dtype](_mpc=mpc, _ratios=self._ratios.copy(), _local_data=self._local_data.copy(), _transposed=self._transposed)
+                if self.is_empty():
+                    return self._empty_part(self._ratios.copy(), self._transposed, S1=S)
+                self.unify_encryption()
+                return MPP[S, dtype](_mpc=mpc, _ratios=self._ratios.copy(), _encryption_unified=self._encryption_unified.copy(), _transposed=self._transposed)
+        
+        most = max(self._ratios)
+        _ratios = MPP.apply_ratios(self._ratios, most)
         if mpc.pid == 0:
-            _local_data = zeros((max(self._ratios), *self.shape[1:]), dtype=dtype)
-            
-            if static.len(S) == 1:
-                _ratios = self._ratios.copy()
-            elif static.len(S) == 2:
-                _ratios = MPP.apply_ratios(self._ratios, max(self._ratios))
-            else:
-                compile_error("MPP: invalid shape")
-
             return MPP[S, dtype](
                 _mpc=mpc,
                 _ratios=_ratios,
-                _local_data=_local_data,
+                _local_data=self._placeholder_rows(most),
                 _transposed=self._transposed)
 
-        if static.len(S) == 1:
-            _ratios = self._ratios.copy()
-            self.unify_encryption()
-            _encryption_unified = self._encryption_unified
-        elif static.len(S) == 2:
-            _encryption_unified=self.collect().sum(mpc)
-            _ratios = MPP.apply_ratios(self._ratios, _encryption_unified.shape[0])
-            start = _ratios[:mpc.pid - 1].sum()
-            stop = start + _ratios[mpc.pid - 1]
-            _encryption_unified = _encryption_unified._getitem(mpc, slice(start, stop, 1))
-        else:
-            compile_error("MPP: invalid shape")
-        
+        total = self._collected_aligned().sum(mpc)
+        if static.len(S) == 2 and total._diagonal_layout():
+            # Every partition diagonal-encoded, and so their sum, which the split by rows below cannot cut (review
+            # c35-r1-3: refused at the compute parties, CP0 having returned). The sum is the same at every compute
+            # party, so each sees this alike: switched once, mirrored, to row-wise storage (column-wise for a tall sum,
+            # as diagonal storage converts elsewhere), no round with CP0
+            shape = total.actual_shape
+            total._is_broadcast = True
+            total = total._converted(mpc, lambda stensor: stensor, ENC_COL if shape[0] > shape[1] else ENC_ROW)
+            total._is_broadcast = False
+        bounds = List[Tuple[int, int]]()
+        offset = 0
+        for r in _ratios:
+            bounds.append((offset, offset + r))
+            offset += r
+        council = False
+        for b in bounds:
+            if b[1] > b[0] and total._getitem_masked(mpc, slice(b[0], b[1], 1)):
+                council = True
+        start, stop = bounds[mpc.pid - 1]
+        if council:
+            mpc.mhe.refresh_council(total._getitem_masked(mpc, slice(start, stop, 1)) if stop > start else List[Ciphertext]())
+        if stop == start:
+            return self._empty_part(_ratios, self._transposed, S1=S)
         return MPP[S, dtype](
             _mpc=mpc,
             _ratios=_ratios,
-            _encryption_unified=_encryption_unified,
+            _encryption_unified=total._getitem(mpc, slice(start, stop, 1), refresh=False),
             _transposed=self._transposed)
     
+    def _collected_aligned(self) -> List[Ciphertensor[Ciphertext]]:
+        # Every compute party's partition as one encryption, to every compute party (collect), padded to the most rows
+        # (or entries) at unequal ratios, in the layout the compute parties agree on (aggregate's option A)
+        if self.cohort_is_aligned():
+            return self.collect()
+        # The aligner's round, taken here: a diagonal-encoded partition with rows, but fewer than the most, cannot be
+        # padded by rows (the aligner refuses it at the compute parties, CP0 having returned), so such partitions go
+        # to row-wise storage first, through the counted switch, and keep it
+        descriptors = self._mpc.comms.collect(_partition_descriptor(self))
+        if static.len(S) == 2 and MPPAligner[S, dtype]._diagonal_cut(self._ratios, descriptors) >= 0:
+            descriptors = self._without_diagonal_partitions(descriptors, [True for _ in descriptors])
+        with self.partition_aligner(ALIGN_ROWS, descriptors) as aligner:
+            transposed, _, agreed = _encrypted_layout(aligner.descriptors)
+            return self.collect(int(transposed) if agreed and static.len(S) == 2 else -1)
+    
     def aggregate_at(self, target_pid: int) -> MPP[S, dtype]:
+        # The element-wise sum of the partitions (aligned to the most rows at unequal ratios, as in aggregate), encrypted,
+        # at the compute party target_pid; every other compute party holds an empty partition. Every party, CP0
+        # included, takes the same ratios from public values: the target holds the sum's rows (M-MP-30: it did not
+        # compile; repaired, each party took ratios from its own partition, unequal ratios raised at the target alone
+        # and an empty partition at that party alone, and CP0 kept the operand's ratios). An empty partition sends an
+        # empty encryption, which the sum skips. A row held by one party goes to the target as it is.
         mpc = self._mpc
+        if not (0 < target_pid < mpc.comms.number_of_parties):
+            raise ValueError(f"MPP: aggregate_at takes a compute party (1 to {mpc.comms.number_of_parties - 1}), not {target_pid}")
+        held_row = False
+        if static.len(S) == 1:
+            held_row = _is_held_row(self._ratios)
+        rows = 1 if held_row else max(self._ratios)
+        _ratios = [rows if p == target_pid else 0 for p in range(1, mpc.comms.number_of_parties)]
         if mpc.pid == 0:
-            return self.copy()
+            return MPP[S, dtype](
+                _mpc=mpc,
+                _ratios=_ratios,
+                _local_data=self._local_data.copy() if held_row else self._placeholder_rows(rows),
+                _transposed=self._transposed)
         
-        self.unify_encryption()
-        enc = self._encryption_unified.copy()
-        _ratios = [0 if p != target_pid else enc.shape[0] for p in range(1, mpc.comms.number_of_parties)]
+        if held_row or (static.len(S) == 1 and self.cohort_is_aligned()):
+            self.unify_encryption()
+            enc = self._encryption_unified.copy()
+        elif static.len(S) == 1:
+            with self.partition_aligner(ALIGN_ROWS) as aligner:
+                self.unify_encryption(-1)
+                enc = self._encryption_unified.copy()
+        else:
+            # The target alone sums the partitions, and a sum of two layouts converts one operand through MPC inside the
+            # operation, a collective step only the target would enter (review c35-r1-2: it died there). So the compute
+            # parties agree on their partitions first (one round; at unequal ratios the aligner's, which takes them) and
+            # send them in one layout: encrypted layouts that differ go to row-wise storage, and so do diagonal ones
+            # beside partitions in the clear (which encrypt by rows) or ones the aligner could not pad, through the
+            # counted switch, kept by the MPP; a partition in the clear is encrypted in the encrypted ones' layout
+            descriptors = mpc.comms.collect(_partition_descriptor(self))
+            _, diagonal, agreed = _encrypted_layout(descriptors)
+            if not agreed:
+                descriptors = self._row_wise_partitions(descriptors)
+            elif diagonal and (any(d[D_KIND] == MPP_CLEAR for d in descriptors) or MPPAligner[S, dtype]._diagonal_cut(self._ratios, descriptors) >= 0):
+                descriptors = self._without_diagonal_partitions(descriptors, [True for _ in descriptors])
+            with self.partition_aligner(ALIGN_ROWS, descriptors) as aligner:
+                transposed, _, agreed = _encrypted_layout(aligner.descriptors)
+                self.unify_encryption(int(transposed) if agreed else -1)
+                enc = self._encryption_unified.copy()
         partitions = mpc.comms.collect_at(enc, target_pid)
         if mpc.pid == target_pid:
             return MPP[S, dtype](
@@ -1356,11 +1796,7 @@ class MPP[S, dtype]:
                 _ratios=_ratios,
                 _encryption_unified=partitions.sum(mpc),
                 _transposed=self._transposed)
-        
-        return MPP[S, dtype](
-            _mpc=mpc,
-            _ratios=_ratios,
-            _transposed=self._transposed)
+        return self._empty_part(_ratios, self._transposed, S1=S)
     
     def join(self) -> Ciphertensor[Ciphertext]:
         # The whole cohort as one encryption, its partitions extended in party order, at every compute party. Extending
@@ -1414,7 +1850,7 @@ class MPP[S, dtype]:
         # gave the compute parties other ratios than CP0 and wrong partitions (H-25), and the compute parties dropped
         # _transposed (M-MP-14). Layouts that differ, and diagonal storage, raise at every compute party alike.
         if self._ratios == ratios:
-            return self
+            return self.copy()  # storage of its own, as every other ratios' result (M-MP-02)
 
         assert force or self._ratios.sum() == ratios.sum(), f"MPP: cannot align partitions {self._ratios} to {ratios}"
         mpc = self._mpc
@@ -1617,7 +2053,7 @@ class MPP[S, dtype]:
         print(f"CP{mpc.pid}: INFO: Revealing MPP partition")
 
         if mpc.pid == 0:
-            return self._local_data.T if self._transposed else self._local_data
+            return (self._local_data.T if self._transposed else self._local_data).copy()
 
         if static.len(S) > 2:
             compile_error("MPP: can only be 1-dimensional or 2-dimensional")
@@ -1636,7 +2072,8 @@ class MPP[S, dtype]:
         elif self.has_partial_encryption():
             arr_mat = self._join_decrypted_blocks(plaintexts)
         else:
-            arr = self._local_data
+            # A copy, as the MPA's (M-MP-02: the partition itself was returned)
+            arr = self._local_data.copy()
             return arr.T if self._transposed and not arr.is_empty() else arr  # (an empty array cannot be transposed)
 
         if static.len(S) == 1:
@@ -1681,6 +2118,11 @@ class MPP[S, dtype]:
             self._encryption_unified.level())
 
     def getitem_local(self, index) -> MPP:
+        # Rows index of every partition in the clear, as a copy (M-MP-02); _getitem_local with view on gives a library
+        # loop that only reads them views of the partitions (batch)
+        return self._getitem_local(index, False)
+    
+    def _getitem_local(self, index, view: bool) -> MPP:
         if not (self.is_local() and isinstance(index, slice) and not self._transposed):
             raise NotImplementedError()
         
@@ -1690,10 +2132,10 @@ class MPP[S, dtype]:
         return MPP[S, dtype](
             _mpc=self._mpc,
             _ratios=[size for _ in range(len(self._ratios))],
-            _local_data=self._local_data[index])
+            _local_data=self._local_data[index] if view else self._local_data[index].copy())
 
     def actual_itranspose(self) -> MPP[S, dtype]:
-        self.set(self.via_mpc(lambda stensor: stensor.T))
+        self._take(self.via_mpc(lambda stensor: stensor.T))
         return self
     
     def actual_transpose(self) -> MPP[S, dtype]:
@@ -1740,10 +2182,16 @@ class MPP[S, dtype]:
                 _encryption_unified = Ciphertensor[Ciphertext].enc(mpc, _local_data, encoding=ENC_ROW)
                 _local_data = empty_ndarray(dtype, 1)
             partial_sums = mpc.comms.collect_at(_encryption_unified, hub)
-            if mpc.pid == hub and any(bool(partial) for partial in partial_sums):  # (a cohort without rows sums to nothing)
+            if mpc.pid == hub and any(bool(partial) for partial in partial_sums):
                 _encryption_unified = partial_sums.sum(mpc)
             else:
                 _encryption_unified = Ciphertensor[Ciphertext]()
+                if mpc.pid == hub:
+                    # A cohort without rows: its sums are zeros of its width (the width its empty partitions are stored
+                    # with, as cohort_shape reads it), as NumPy's and CP0's placeholder, in the clear (the cohort holds
+                    # nothing). The hub held nothing, so the compute parties read no width beside it where CP0 did
+                    # (review c35-r4-1: two such sums of other widths were refused at CP0 alone)
+                    _local_data = self._local_data.sum_axis(held)
 
         return MPP[Tuple[int], dtype](
             _mpc=mpc,
@@ -1928,7 +2376,7 @@ class MPP[S, dtype]:
         mpc = self._mpc
         assert self.ndim == other.ndim == 2, f"MPP: Invalid dimensions for matmul. {self.ndim} != {other.ndim}"
         if mpc.pid: assert self.cohort_shape[1] == other.cohort_shape[0], f"MPP: Invalid shapes for matmul at CP{mpc.pid}. {self.cohort_shape} x {other.cohort_shape}"
-        else: assert self.shape[1] == other.shape[0], f"MPP: Invalid shapes for matmul at CP0. {self.shape} x {other.shape}"
+        else: assert self.cohort_shape[1] == other.cohort_shape[0], f"MPP: Invalid shapes for matmul at CP0. {self.cohort_shape} x {other.cohort_shape}"
                 
         if isinstance(other, ndarray):
             # Under allow_mpc_switch the product may switch the whole MPP to MPC (H-53). The choice is made once, from
@@ -1978,6 +2426,12 @@ class MPP[S, dtype]:
         return new_mpp
     
     def local_broadcast[S2](self, target_shape: S2) -> MPP[S2, dtype]:
+        # Storage of its own where nothing is broadcast (M-MP-02: the MPP itself was returned); element-wise operations
+        # read _local_broadcast, which returns the operand
+        out = self._local_broadcast(target_shape)
+        return out.copy() if out is self else out
+    
+    def _local_broadcast[S2](self, target_shape: S2) -> MPP[S2, dtype]:
         if self.is_empty():
             return self
         
@@ -2001,8 +2455,6 @@ class MPP[S, dtype]:
         assert self._ratios.sum() == 1, "MPP: only single-row MPPs can be broadcasted"
         
         assert self.ndim == 1, "Not implemented yet: broadcasting n-dimensional MPP"
-        assert self._transposed, "Not implemented yet: broadcasting non-transposed MPP"
-        assert target._transposed, "Not implemented yet: broadcasting to non-transposed MPP"
         assert self.is_full_encrypted() or self.is_empty(), "Not implemented yet: broadcasting a non-encrypted MPP"
         assert target.is_full_encrypted() or target.is_empty(), "Not implemented yet: broadcasting to a non-encrypted MPP"
 
@@ -2162,13 +2614,18 @@ class MPP[S, dtype]:
         _encryption_right = Ciphertensor[Ciphertext]()
         _encryption_unified = Ciphertensor[Ciphertext]()
 
-        if self._transposed:
-            axis ^= 1
+        # A vector reads by its ratios (M-MP-11), and so does its expansion (L-374: it read the flag, which since the
+        # cluster's M-MP-11 no .T flips, so a column split from MPU.partition(...).T expanded across its rows). A column
+        # split keeps its rows at their parties: each partition becomes a column ([r, 1] as held), read transposed for
+        # axis 0 ((1, n)); a held row stays one row ([1, n] as held), read transposed for axis 1 ((n, 1))
+        held_row = _is_held_row(self._ratios)
+        storage_axis = 0 if held_row else 1
+        transposed = (axis == 1) if held_row else (axis == 0)
         
-        if not self._local_data.is_empty(): _local_data = self._local_data.expand_dims(axis=axis)
-        if self._encryption_left: _encryption_left = self._encryption_left.expand_dims(axis=axis)
-        if self._encryption_right: _encryption_right = self._encryption_right.expand_dims(axis=axis)
-        if self._encryption_unified: _encryption_unified = self._encryption_unified.expand_dims(axis=axis)
+        if not self._local_data.is_empty(): _local_data = self._local_data.expand_dims(axis=storage_axis)
+        if self._encryption_left: _encryption_left = _vector_as_matrix(self._encryption_left, storage_axis)
+        if self._encryption_right: _encryption_right = _vector_as_matrix(self._encryption_right, storage_axis)
+        if self._encryption_unified: _encryption_unified = _vector_as_matrix(self._encryption_unified, storage_axis)
 
         return MPP[Tuple[int, int], dtype](
             _mpc=self._mpc,
@@ -2177,10 +2634,19 @@ class MPP[S, dtype]:
             _encryption_left=_encryption_left,
             _encryption_right=_encryption_right,
             _encryption_unified=_encryption_unified,
-            _transposed=self._transposed)
+            _transposed=transposed)
     
     def extend(self, other: MPP[S, dtype]) -> MPP[S, dtype]:
-        assert self._transposed and other._transposed, "Not implemented yet: non-transposed MPP"
+        # X.T.extend(Y.T): the rows of Y.T after X.T's, in place, each compute party extending its partition's columns
+        # by other's. What every party can decide, CP0 included, is refused before CP0 extends its placeholder (L-360):
+        # operands that are not lazily transposed, and other partitioned by other ratios. A partition in the clear
+        # extends its data in the clear, by other's in the clear, and drops the encryption cached beside it; a
+        # semi-encrypted one with its unified encryption extends that and drops the blocks (M-MP-02: only the cache was
+        # extended, and reveal() and reveal_local() disagreed).
+        if not (self._transposed and other._transposed):
+            raise NotImplementedError("MPP: extend is implemented for lazily transposed MPPs only (X.T.extend(Y.T))")
+        if self._ratios != other._ratios:
+            raise ValueError(f"MPP: extend takes an MPP partitioned as this one ({self._ratios}), not as {other._ratios}")
         
         mpc = self._mpc
         if mpc.pid == 0:
@@ -2197,9 +2663,11 @@ class MPP[S, dtype]:
         message = ""
         value = Ciphertensor[Ciphertext]()
         holds = not (self.is_empty() and other.is_empty())
+        in_clear = holds and self.is_local() and other.is_local()
         try:
-            if holds:
-                assert self.has_unified_encryption() and other.is_local(), "Not implemented yet: MPP extend for arbitrary operands"
+            if holds and not in_clear:
+                if not (self.has_unified_encryption() and other.is_local()):
+                    raise NotImplementedError("MPP: extend is implemented for a partition in the clear or encrypted (unified) by one in the clear")
                 # other's partition in the storage of this one's encryption (which holds the partition: row-wise, or
                 # column-wise flagged transposed, as MPP.encrypt leaves it), so that their stored rows concatenate or
                 # their row lists join. Left to Ciphertensor.enc, the layout followed the partition's shape.
@@ -2219,8 +2687,16 @@ class MPP[S, dtype]:
         except AssertionError as e:
             status, message = IDX_VALUE_ERROR, e.message
         _indexing_council(mpc, masked, status, message)
-        if holds:
+        if in_clear:
+            self._local_data = self._local_data.T.concat(other._local_data.T).T
+            self._encryption_unified = Ciphertensor[Ciphertext]()
+        elif holds:
             self._encryption_unified.iconcat(mpc, value, axis=1, refresh=False)
+            # A semi-encrypted partition's blocks and block in the clear, which its unified encryption stood beside,
+            # would be stale: the extended encryption is the partition
+            self._local_data = empty_ndarray(dtype, static.len(S))
+            self._encryption_left = Ciphertensor[Ciphertext]()
+            self._encryption_right = Ciphertensor[Ciphertext]()
 
         return self
     
@@ -2518,14 +2994,25 @@ class MPP[S, dtype]:
         # than the most). V2_T measured faster than TNT for up to about a hundred result columns (X 5 x 3 times 3 x q:
         # 0.28-3.7 s against 1.39-4.74 s for q = 5 to 64), slower beyond (7.5 against 5.9 s at q = 128).
         # Diagonal-encoded partitions are switched to row-wise ones first and kept (L-348: their product refused at the
-        # compute parties, after the aligner's round, CP0 having returned): decided from the descriptors of that round,
-        # taken here and handed to the aligner, so a cohort without them makes the one round it made before
+        # compute parties, after the aligner's round, CP0 having returned), and so are column-wise ones where the
+        # compute parties hold their partitions encrypted in different layouts (M-MP-36: refused at the compute parties,
+        # CP0 having returned; each layout's kernel takes its own refresh councils, and a party that runs the others'
+        # product on a placeholder needs one layout): decided from the descriptors of that round, the switch counted
+        # (_converted_counted: only the parties that convert do, in one collect among the compute parties), the
+        # descriptors updated alike at every party and handed to the aligner, so a cohort in one layout makes the one
+        # round it made before
         descriptors = mpc.comms.collect(_partition_descriptor(first))
-        if _any_diagonal_descriptor(descriptors):
+        _, _, agreed = _encrypted_layout(descriptors)
+        if not agreed:
+            descriptors = first._row_wise_partitions(descriptors)
+        elif _any_diagonal_descriptor(descriptors):
             descriptors = first._without_diagonal_partitions(descriptors, [True for _ in descriptors])
         with first.partition_aligner(ALIGN_UNIFORM, descriptors) as aligner:
             kind = aligner.own_kind()
-            shadow = MPP._shadow_operand(mpc, aligner.descriptors, max(first._ratios), other.shape[0])
+            # The placeholder only where this party runs the others' product on it
+            shadow = Ciphertensor[Ciphertext]()
+            if kind == MPP_CLEAR or kind == MPP_EMPTY:
+                shadow = MPP._shadow_operand(mpc, aligner.descriptors, max(first._ratios), other.shape[0])
             allow_mpc_switch = mpc.default_allow_mpc_switch
             allow_diagonal = mpc.default_allow_diagonal_results
             mpc.default_allow_mpc_switch = False
@@ -2597,6 +3084,12 @@ class MPP[S, dtype]:
     def _matmul_case_tnt(mpc, first: MPP[S, dtype], other: MPP[S, dtype], split_in_he: bool = True) -> MPP[S, dtype]:
         if DEBUG: print(f"CP{mpc.pid}:\tMPP matmul case transposed x non-transposed. Local shapes: {first.shape} x {other.shape}")
         
+        # Each compute party multiplies its partitions of the two factors, so they must hold the same rows: decided from
+        # the ratios at every party, CP0 included, before its early return (M-MP-36: a party holding one factor's
+        # partition only raised at the compute parties alone, after the round below; other differing splits failed an
+        # assertion there after the aligner's padding, or would pair rows that do not belong together)
+        if first._ratios != other._ratios:
+            raise ValueError(f"MPP: X.T @ Y multiplies each compute party's partitions of X and Y, which must hold the same rows: X is partitioned as {first._ratios}, Y as {other._ratios}")
         if mpc.pid == 0:
             return MPP[S, dtype](
                 _mpc=first._mpc,
@@ -2975,15 +3468,62 @@ class MPP[S, dtype]:
         return self._autocast(array([other]) if isinstance(other, ByVal) and not isinstance(other, ndarray) else other)
 
     @staticmethod
+    def _check_transposed_operand_shape(own: List[int], other: List[int]):
+        # An element-wise operation of operands held in different orientations (the other one goes through MPC into
+        # this one's): their shapes in the orientation the first one holds its partitions, which must be the same (no
+        # broadcast on this path: shapes NumPy broadcasts raise NotImplementedError, others ValueError, review c35-r4-5).
+        # A first operand without rows has no columns any party can read: rows only
+        if own[0] == 0:
+            if other[0] == 0:
+                return
+            broadcasts = other[0] == 1
+        else:
+            if own == other:
+                return
+            broadcasts = all(own[i] == other[i] or own[i] == 1 or other[i] == 1 for i in range(2))
+        if broadcasts:
+            raise NotImplementedError(f"MPP: broadcasting operands held in different orientations (shapes {_shape_text(own)} {_shape_text(other)} as the first operand holds its partitions) is not implemented yet")
+        raise ValueError(f"MPP: operands could not be broadcast together with shapes {_shape_text(own)} {_shape_text(other)} (as the first operand holds its partitions)")
+
+    @staticmethod
+    def _check_alike_shapes(own: List[int], other: List[int], transposed: bool):
+        # Two MPPs of the same rows as held (the same ratios, or ratios of one sum), held in the same orientation, whose
+        # widths as held (a matrix's columns, a held row's length) differ. The other one of width 1 broadcasts, as NumPy
+        # does (_local_broadcast replicates it, as at the parent: review c35-r3-1); this one of width 1 beside a wider
+        # other would broadcast the first operand, which is not implemented (it asserted at the compute parties); other
+        # widths NumPy refuses. Without rows (every partition empty) no party but CP0 can read a width, so none is
+        # compared (review c35-r3-2). The shapes as held, printed as the program sees them
+        if own == other or (len(own) == 2 and own[0] == 0):
+            return
+        if own[:-1] == other[:-1] and other[-1] == 1:
+            return
+        a = own[::-1] if transposed and len(own) == 2 else own
+        b = other[::-1] if transposed and len(other) == 2 else other
+        if own[:-1] == other[:-1] and own[-1] == 1:
+            raise NotImplementedError(f"MPP: broadcasting the first operand of an element-wise operation (shape {_shape_text(a)}) to the second's shape {_shape_text(b)} is not implemented yet")
+        raise ValueError(f"MPP: operands could not be broadcast together with shapes {_shape_text(a)} {_shape_text(b)}")
+
+    @staticmethod
+    def _held_shape_of(ratios: List[int], width: int, ndim: int) -> List[int]:
+        # An MPP's shape as held, from its ratios and a width as the descriptors give it: a held row's length is its
+        # width, a column split's the ratios' sum
+        if ndim == 1:
+            return [width] if ratios.sum() == 1 else [ratios.sum()]
+        return [ratios.sum(), width]
+
+    @staticmethod
     def _check_broadcast(operand, target):
-        # An operand whose ratios sum to 1 goes to MPP.broadcast, which spreads a column of length 1 (1-dim, transposed)
-        # over a transposed MPP, encrypted at every compute party, replicating it to each partition's length (more than 1),
-        # and does nothing else yet. Anything else raises here at every party alike, CP0 included (it asserted at the
-        # compute parties only, L-103): a held row (a column sum, X[i]) or a target in other layouts or lengths, from
-        # public metadata; an operand or a target held in the clear somewhere, from one round with every party, CP0
-        # included, which cannot see it
-        if operand.ndim != 1 or not operand._transposed or not target._transposed:
-            raise NotImplementedError("MPP: broadcasting an operand held by one party (a held row, such as a column sum) is not implemented yet: only a transposed vector of length 1 broadcasts, over a transposed MPP")
+        # An operand whose ratios sum to 1 beside a target of other ratios goes to MPP.broadcast, which spreads a vector
+        # of length 1 over a vector split over the parties (_is_held_row), encrypted at every compute party,
+        # replicating it to each partition's length (more than 1), and does nothing else yet. Anything else raises here
+        # at every party alike, CP0 included (it asserted at the compute parties only, L-103): a matrix, or a target held
+        # by one party, from public metadata; an operand longer than 1 (a held row, whose length only its holder and CP0
+        # know) or one held in the clear somewhere, from one round with every party, CP0 included. The vectors' flags
+        # decide nothing (M-MP-11: a held row of length 1 was refused unless flagged transposed)
+        if operand.ndim != 1:
+            raise NotImplementedError("MPP: broadcasting an MPP held by one party over another is not implemented yet: only a vector of length 1 broadcasts, over a vector split over the parties")
+        if _is_held_row(target._ratios):
+            raise NotImplementedError("MPP: broadcasting a vector held by one party over a vector held by another is not implemented yet")
         if any(r < 2 for r in target._ratios):
             raise NotImplementedError("MPP: broadcasting a vector of length 1 over an MPP with a partition of fewer than two elements is not implemented yet")
         mpc = target._mpc
@@ -2994,31 +3534,29 @@ class MPP[S, dtype]:
         if any(whole) and not all(whole):
             raise NotImplementedError("MPP: broadcasting a vector of length 1 over partitions some of whose lengths are multiples of the slots and others not is not implemented yet")
         encrypted = mpc.pid == 0 or ((operand.is_full_encrypted() or operand.is_empty()) and target.is_full_encrypted())
-        if not all(mpc.comms.collect(encrypted, include_trusted_dealer=True)[1:]):
+        # The operand's length as this party knows it: CP0's placeholder's, its holder's part's (-1 at the others)
+        length = operand._local_data.shape[0] if mpc.pid == 0 else (operand._held_width() if not operand.is_empty() else -1)
+        facts = mpc.comms.collect([int(encrypted), length], include_trusted_dealer=True)
+        length = max([f[1] for f in facts])
+        n = target._ratios.sum()
+        if length != 1 and length != n:
+            raise ValueError(f"MPP: operands could not be broadcast together with shapes ({n},) ({length},)")
+        if length != 1:
+            raise NotImplementedError(f"MPP: an element-wise operation of a vector split over the parties and a vector of the same length ({n}) held by one party is not implemented yet")
+        if not all(f[0] == 1 for f in facts[1:]):
             raise NotImplementedError("MPP: broadcasting a vector of length 1 needs it and the MPP it spreads over encrypted at every compute party (in the clear: not implemented yet)")
     
-    def _do_elem_wise_op_public(self, other_data: ndarray, elem_wise_op) -> Tuple[ndarray, Ciphertensor[Ciphertext], Ciphertensor[Ciphertext], Ciphertensor[Ciphertext]]:
+    def _do_elem_wise_op_held(self, other_data: ndarray, elem_wise_op) -> Tuple[ndarray, Ciphertensor[Ciphertext], Ciphertensor[Ciphertext], Ciphertensor[Ciphertext]]:
+        # This compute party's partition op other_data, data in the clear of the partition's shape as held (rows of the
+        # matrix as held, padded where the aligner padded the partition): a public operand's part (_public_part), or
+        # this party's partition in the clear of another MPP of the same orientation. The data is taken as it is: it
+        # was transposed again here for a transposed MPP, which a partition as held is not (M-MP-04)
         mpc = self._mpc
-        assert self.shape[-1] == other_data.shape[-1], f"MPP: shapes missmatch in public elem-wise operation: {self.shape} vs {other_data.shape}"
         _local_data = empty_ndarray(dtype, static.len(S))
         _encryption_left = Ciphertensor[Ciphertext]()
         _encryption_right = Ciphertensor[Ciphertext]()
         _encryption_unified = Ciphertensor[Ciphertext]()
 
-        if mpc.pid == 0:
-            return (self._local_data, _encryption_left, _encryption_right, _encryption_unified)
-
-        other_data = other_data.T if self._transposed else other_data
-
-        if static.len(S) == 2:
-            if other_data.shape[0] == self._ratios.sum() and self.shape[0] == self._ratios[mpc.pid - 1]:
-                start, end = self.get_relative_indices()
-                other_data = other_data[start:end]
-            else:
-                other_data_size = other_data.shape[1] if self._transposed else other_data.shape[0]
-                if not other_data_size == self.shape[0]:
-                    raise ValueError("MPP: shapes missmatch in public elem-wise operation")
-        
         col_end = 0
         if self.is_local():
             _local_data = elem_wise_op(mpc, self._local_data, other_data)
@@ -3057,27 +3595,48 @@ class MPP[S, dtype]:
                 return self._do_elem_wise_op(other, lambda mpc, x, y: MPP._mul_by_small_int(mpc, x, factor))
         
         _self, _other = self._check_binary_operands(other)
+        if isinstance(_other, ndarray):
+            # A public operand (a number comes as an array of one)
+            return _self._do_elem_wise_op_with_public(_other, elem_wise_op, MUL=MUL)
         ac_type = _self.dtype
 
-        if isinstance(_other, MPP):
-            if _self._ratios != _other._ratios and _other._ratios.sum() == 1:
-                MPP._check_broadcast(_other, _self)
+        if _self._ratios != _other._ratios and _other._ratios.sum() == 1:
+            MPP._check_broadcast(_other, _self)
+        elif (static.len(S) == 1 or _self._transposed == _other._transposed) and _self._ratios.sum() != _other._ratios.sum():
+            # Operands of different row counts as held (a vector's lengths, for column splits), held in the same
+            # orientation (else the other goes through MPC into this one's): refused at every party, CP0 included, from
+            # the ratios (M-MP-36: align_ratios asserted at the compute parties alone, CP0 having returned). One row (a
+            # held row, or a matrix of one row) against more is NumPy's broadcast, not done here
+            if _self._ratios.sum() == 1:
+                raise NotImplementedError(f"MPP: broadcasting a partition of one row (ratios {_self._ratios}) over the other operand's {_other._ratios.sum()} rows (ratios {_other._ratios}) is not implemented yet")
+            raise ValueError(f"MPP: operands could not be broadcast together: their partitions hold {_self._ratios.sum()} and {_other._ratios.sum()} rows as held (ratios {_self._ratios} and {_other._ratios})")
 
+        # A vector has no orientation to mismatch: its flag does not decide its reading (M-MP-11), and two vectors of the
+        # same ratios hold the same positions at each party
+        transposition_mismatch = static.len(S) == 2 and (_self._transposed ^ _other._transposed)
+
+        broadcast_case = _self._ratios != _other._ratios and _other._ratios.sum() == 1
         if mpc.pid == 0:
+            if transposition_mismatch:
+                # From CP0's placeholders, as the compute parties check it below: the other one's read across
+                MPP._check_transposed_operand_shape(list(_self._local_data.shape), list(_other._local_data.shape)[::-1])
+            elif not broadcast_case:
+                # Widths that differ, from CP0's placeholders, as the compute parties check them below (review c35-r2-4)
+                MPP._check_alike_shapes(list(_self._local_data.shape), list(_other._local_data.shape), static.len(S) == 2 and _self._transposed)
             return MPP[S, ac_type](
                 _mpc=_self._mpc,
                 _ratios=_self._ratios.copy(),
                 _local_data=_self._local_data.zeros(),
                 _transposed=self._transposed)
 
-        transposition_mismatch = False
-        if isinstance(_other, MPP):
-            if _self._ratios != _other._ratios and _other._ratios.sum() == 1:
-                _other = _other.broadcast(_self)
-            elif _self._ratios != _other._ratios:
-                _other = _other.align_ratios(_self._ratios, False)
-            transposition_mismatch = _self._transposed ^ _other._transposed
-        
+        if broadcast_case:
+            _other = _other.broadcast(_self)
+        elif _self._ratios != _other._ratios and not transposition_mismatch:
+            # An operand held in the other orientation is not realigned: it goes whole through MPC below, partitioned
+            # by this one's ratios (review c35-r1-4: realigned first, a pair of other row counts as held, X + Y.T with X
+            # 6 x 4 and Y 4 x 6, asserted at the compute parties, CP0 having returned)
+            _other = _other.align_ratios(_self._ratios, False)
+
         # A product refreshes its encrypted operands, and each refresh is a council among the compute parties. So for a
         # product the compute parties first agree on their partitions, in one round (MPPAligner's descriptors), and each
         # of them then runs every HE step some party runs: its own on its partition, the others on placeholders
@@ -3086,23 +3645,35 @@ class MPP[S, dtype]:
         descriptors = List[List[int]]()
         other_descriptors = List[List[int]]()
         transpose_encryption = False
-        if isinstance(_other, MPP):
-            if transposition_mismatch:
-                # The operand goes whole, before anything is padded, through MPC into this one's orientation, and comes
-                # back in the layout of this one's encrypted partitions, which every party passes alike (M-MP-05)
-                descriptors = mpc.comms.collect(_partition_descriptor(_self))
-                transpose_encryption, _, _ = _encrypted_layout(descriptors)
-                other_stensor = _other.to_sharetensor()
-                other_stensor_t = other_stensor if _other._transposed else other_stensor.T
-                _other = other_stensor_t.to_mpp(mpc, _self._ratios, transpose_encryption=transpose_encryption, dtype=ac_type)
-                if MUL == 1:
-                    other_descriptors = mpc.comms.collect(_partition_descriptor(_other))
-            elif MUL == 1 or not _self.cohort_is_aligned():
-                # A sum at unequal ratios: the two aligners below took a round each, and this one serves both
-                descriptors, other_descriptors = _agree_on_partitions(_self, _other)
-        elif MUL == 1:
+        if transposition_mismatch:
+            # The operand goes whole, before anything is padded, through MPC into this one's orientation, and comes
+            # back in the layout of this one's encrypted partitions, which every party passes alike (M-MP-05)
             descriptors = mpc.comms.collect(_partition_descriptor(_self))
-        
+            transpose_encryption, _, _ = _encrypted_layout(descriptors)
+            other_stensor = _other.to_sharetensor()
+            other_stensor_t = other_stensor if _other._transposed else other_stensor.T
+            # The shapes as held, from what every compute party holds alike (the descriptors, the shares' shape), as CP0
+            # checked them from its placeholders
+            width = max([_full_width(d) for d in descriptors if d[D_KIND] != MPP_EMPTY] + [0])
+            MPP._check_transposed_operand_shape([_self._ratios.sum(), width], other_stensor_t.shape)
+            _other = other_stensor_t.to_mpp(mpc, _self._ratios, transpose_encryption=transpose_encryption, dtype=ac_type)
+            if MUL == 1:
+                other_descriptors = mpc.comms.collect(_partition_descriptor(_other))
+        elif MUL == 1 or not _self.cohort_is_aligned():
+            # A sum at unequal ratios: the two aligners below took a round each, and this one serves both
+            descriptors, other_descriptors = _agree_on_partitions(_self, _other)
+        if not transposition_mismatch and not broadcast_case:
+            # Widths that differ (a held row's length, a matrix's columns): from the agreed descriptors, or where none
+            # were agreed (a sum at equal ratios: every compute party holds rows) from each party's own partitions, alike
+            # at every compute party before the operation's own switches and HE work, as CP0 decided from its
+            # placeholders (review c35-r2-4: the compute parties asserted inside the operation, CP0 having returned). At
+            # other ratios of one sum align_ratios has moved the other operand's rows by then (its widths are agreed
+            # only after it), as at the parent, which asserted there (review c35-r3-3)
+            own_width = _described_width(descriptors) if descriptors else _self._held_width()
+            other_width = _described_width(other_descriptors) if other_descriptors else _other._held_width()
+            if own_width >= 0 and other_width >= 0:
+                MPP._check_alike_shapes(MPP._held_shape_of(_self._ratios, own_width, static.len(S)), MPP._held_shape_of(_self._ratios, other_width, static.len(S)), static.len(S) == 2 and _self._transposed)
+
         # A party whose two operands are encrypted in different layouts converts one of them through MPC inside the
         # Ciphertensor operation (_check_other_operand_elem_wise), a round among the compute parties that only the
         # parties that convert would enter. Where the descriptors are agreed, every compute party can tell what each of
@@ -3111,78 +3682,68 @@ class MPP[S, dtype]:
         # then meet operands in the same layout (M-MHE-21). A sum at equal ratios agrees on nothing: no round on its
         # path, and its operands must be in the same layouts wherever some party would convert (logged).
         plans = _NO_PLANS
-        if isinstance(_other, MPP):
-            if static.len(S) == 2 and descriptors:
-                plans = MPP._conversion_plans(descriptors, other_descriptors, transposition_mismatch, transpose_encryption, not _self.cohort_is_aligned())
+        if static.len(S) == 2 and descriptors:
+            plans = MPP._conversion_plans(descriptors, other_descriptors, transposition_mismatch, transpose_encryption, not _self.cohort_is_aligned())
         
         # Unequal partitions are padded (MPPAligner, with the descriptors already agreed, else one round): an empty
         # partition takes the cohort's representations and runs the same code path as the others, which matters beyond
-        # the product itself (the broadcast of an encrypted operand replicates it, and its masks refresh). A public
-        # operand with the cohort's rows is cut to this party's rows and padded alike.
-        if isinstance(_other, ndarray):
-            _other = _self._rows_of_public(_other)
-        
+        # the product itself (the broadcast of an encrypted operand replicates it, and its masks refresh).
         _local_data = empty_ndarray(ac_type, static.len(S))
         _encryption_left = Ciphertensor[Ciphertext]()
         _encryption_right = Ciphertensor[Ciphertext]()
         _encryption_unified = Ciphertensor[Ciphertext]()
         
-        with _self.partition_aligner(ALIGN_ROWS, descriptors) as aligner, (_other.partition_aligner(ALIGN_ROWS, other_descriptors) if isinstance(_other, MPP) else EmptyWith()):
+        with _self.partition_aligner(ALIGN_ROWS, descriptors) as aligner, _other.partition_aligner(ALIGN_ROWS, other_descriptors):
             if _self.is_empty() and plans:
                 MPP._converted_counted(mpc, List[Ciphertensor[Ciphertext]](), plans)
             if not _self.is_empty():
-                other_broadcast = _other.local_broadcast(_self.shape)
+                other_broadcast = _other._local_broadcast(_self.shape)
                 # The operands' encryptions as converted for the counted switch (empty where not converted; none
                 # allocated without a plan: a sum in the clear stays as cheap as before, mp.mpu.add_local)
                 conv = _NO_CONVERSIONS
-                if isinstance(other_broadcast, MPP):
-                    if plans:
-                        conv = MPP._counted_conversions(mpc, plans, _self, other_broadcast)
+                if plans:
+                    conv = MPP._counted_conversions(mpc, plans, _self, other_broadcast)
 
-                if isinstance(other_broadcast, ndarray):
-                    _local_data, _encryption_left, _encryption_right, _encryption_unified = _self._do_elem_wise_op_public(other_broadcast, elem_wise_op)
-                elif isinstance(other_broadcast, MPP):
-                    assert not other_broadcast.is_empty(), "MPP: cannot do elem-wise operation with an empty partition"
+                assert not other_broadcast.is_empty(), "MPP: cannot do elem-wise operation with an empty partition"
 
-                    if static.len(S) == 1:
-                        assert _self.shape == other_broadcast.shape, f"MPP: Shapes mismatch in elem-wise operation. {_self.shape} != {other_broadcast.shape}"
+                if static.len(S) == 1:
+                    assert _self.shape == other_broadcast.shape, f"MPP: Shapes mismatch in elem-wise operation. {_self.shape} != {other_broadcast.shape}"
 
-                    if transposition_mismatch:
-                        other_encryption_unified = _converted_or(conv, CONV_OTHER_UNIFIED, other_broadcast._encryption_unified)
-                        if _self.is_local():
-                            _encryption_unified = elem_wise_op(mpc, _self._local_data, other_encryption_unified)
-                        else:
-                            _self.unify_encryption()
-                            _encryption_unified = elem_wise_op(mpc, _converted_or(conv, CONV_SELF_UNIFIED, _self._encryption_unified), other_encryption_unified)
-                    elif _self.is_local() and other_broadcast.is_local():
-                        _local_data = elem_wise_op(mpc, _self._local_data, other_broadcast._local_data)
-                    elif other_broadcast.is_local():
-                        _local_data, _encryption_left, _encryption_right, _encryption_unified = _self._do_elem_wise_op_public(other_broadcast._local_data, elem_wise_op)
-                    elif _self.is_local():
-                        _local_data, _encryption_left, _encryption_right, _encryption_unified = _self._local_data._do_elem_wise_op_public(other_broadcast, elem_wise_op)
-                    elif _self.has_unified_encryption() and not other_broadcast.has_unified_encryption():
-                        assert other_broadcast.is_semi_encrypted(), "MPP: Operand expected to be semi-encrypted"
-                        other_broadcast.unify_encryption()
-                        _encryption_unified = elem_wise_op(mpc, _converted_or(conv, CONV_SELF_UNIFIED, _self._encryption_unified), _converted_or(conv, CONV_OTHER_UNIFIED, other_broadcast._encryption_unified))
-                    elif not _self.has_unified_encryption() and other_broadcast.has_unified_encryption():
-                        assert _self.is_semi_encrypted(), "MPP: Operand expected to be semi-encrypted"
-                        _self.unify_encryption()
-                        _encryption_unified = elem_wise_op(mpc, _converted_or(conv, CONV_SELF_UNIFIED, _self._encryption_unified), _converted_or(conv, CONV_OTHER_UNIFIED, other_broadcast._encryption_unified))
+                if transposition_mismatch:
+                    other_encryption_unified = _converted_or(conv, CONV_OTHER_UNIFIED, other_broadcast._encryption_unified)
+                    if _self.is_local():
+                        _encryption_unified = elem_wise_op(mpc, _self._local_data, other_encryption_unified)
                     else:
-                        if _self.has_local_data() and other_broadcast.has_local_data():
-                            _local_data = elem_wise_op(mpc, _self._local_data, other_broadcast._local_data)
-                        if _self._encryption_left and other_broadcast._encryption_left:
-                            _encryption_left = elem_wise_op(mpc, _converted_or(conv, CONV_SELF_LEFT, _self._encryption_left), _converted_or(conv, CONV_OTHER_LEFT, other_broadcast._encryption_left))
-                        if _self._encryption_right and other_broadcast._encryption_right:
-                            _encryption_right = elem_wise_op(mpc, _converted_or(conv, CONV_SELF_RIGHT, _self._encryption_right), _converted_or(conv, CONV_OTHER_RIGHT, other_broadcast._encryption_right))
-                        if _self.has_unified_encryption() and other_broadcast.has_unified_encryption():
-                            _encryption_unified = elem_wise_op(mpc, _converted_or(conv, CONV_SELF_UNIFIED, _self._encryption_unified), _converted_or(conv, CONV_OTHER_UNIFIED, other_broadcast._encryption_unified))
+                        _self.unify_encryption()
+                        _encryption_unified = elem_wise_op(mpc, _converted_or(conv, CONV_SELF_UNIFIED, _self._encryption_unified), other_encryption_unified)
+                elif _self.is_local() and other_broadcast.is_local():
+                    _local_data = elem_wise_op(mpc, _self._local_data, other_broadcast._local_data)
+                elif other_broadcast.is_local():
+                    # Its partition in the clear, as held, as this one holds its own: taken as it is (M-MP-04: it
+                    # went through the public operand's path, which transposed it again for transposed MPPs)
+                    _local_data, _encryption_left, _encryption_right, _encryption_unified = _self._do_elem_wise_op_held(other_broadcast._local_data, elem_wise_op)
+                elif _self.is_local():
+                    _local_data, _encryption_left, _encryption_right, _encryption_unified = _self._local_data._do_elem_wise_op_public(other_broadcast, elem_wise_op)
+                elif _self.has_unified_encryption() and not other_broadcast.has_unified_encryption():
+                    assert other_broadcast.is_semi_encrypted(), "MPP: Operand expected to be semi-encrypted"
+                    other_broadcast.unify_encryption()
+                    _encryption_unified = elem_wise_op(mpc, _converted_or(conv, CONV_SELF_UNIFIED, _self._encryption_unified), _converted_or(conv, CONV_OTHER_UNIFIED, other_broadcast._encryption_unified))
+                elif not _self.has_unified_encryption() and other_broadcast.has_unified_encryption():
+                    assert _self.is_semi_encrypted(), "MPP: Operand expected to be semi-encrypted"
+                    _self.unify_encryption()
+                    _encryption_unified = elem_wise_op(mpc, _converted_or(conv, CONV_SELF_UNIFIED, _self._encryption_unified), _converted_or(conv, CONV_OTHER_UNIFIED, other_broadcast._encryption_unified))
                 else:
-                    compile_error("Invalid operand type for MPP elem-wise operation")
-        
-        
+                    if _self.has_local_data() and other_broadcast.has_local_data():
+                        _local_data = elem_wise_op(mpc, _self._local_data, other_broadcast._local_data)
+                    if _self._encryption_left and other_broadcast._encryption_left:
+                        _encryption_left = elem_wise_op(mpc, _converted_or(conv, CONV_SELF_LEFT, _self._encryption_left), _converted_or(conv, CONV_OTHER_LEFT, other_broadcast._encryption_left))
+                    if _self._encryption_right and other_broadcast._encryption_right:
+                        _encryption_right = elem_wise_op(mpc, _converted_or(conv, CONV_SELF_RIGHT, _self._encryption_right), _converted_or(conv, CONV_OTHER_RIGHT, other_broadcast._encryption_right))
+                    if _self.has_unified_encryption() and other_broadcast.has_unified_encryption():
+                        _encryption_unified = elem_wise_op(mpc, _converted_or(conv, CONV_SELF_UNIFIED, _self._encryption_unified), _converted_or(conv, CONV_OTHER_UNIFIED, other_broadcast._encryption_unified))
+    
             if MUL == 1:
-                MPP._run_elem_wise_shadows(mpc, descriptors, other_descriptors, isinstance(_other, ndarray), transposition_mismatch, not _self.cohort_is_aligned())
+                MPP._run_elem_wise_shadows(mpc, descriptors, other_descriptors, False, transposition_mismatch, not _self.cohort_is_aligned())
             
             return aligner.new_mpp(
                 _local_data=_local_data,
@@ -3190,19 +3751,132 @@ class MPP[S, dtype]:
                 _encryption_right=_encryption_right,
                 _encryption_unified=_encryption_unified)
 
-    def _rows_of_public[T2, ndim: Literal[int]](self, data: ndarray[T2, ndim]):
-        S2 = type(data.shape)
-        # A public operand with the cohort's rows: this party's rows of it, padded with zero rows to the most rows when
-        # the partitions are unequal, as the aligner pads the partition; anything else as is (a row to broadcast, an
-        # operand of the partition's shape). Untransposed 2-dim MPPs only: transposed ones with public operands are M-MP-04.
-        if static.len(S2) != 2 or self._transposed or data.shape[0] != self._ratios.sum():
-            return data
-        start, end = self.get_relative_indices()
-        rows = max(self._ratios) if not self.cohort_is_aligned() else end - start
-        if end == start:
-            return zeros((rows, data.shape[1]), dtype=T2)
-        own = data[start:end]
-        return own.pad(rows - (end - start), axis=0) if rows > end - start else own
+    def _do_elem_wise_op_with_public[T2, nd: Literal[int]](self, data: ndarray[T2, nd], elem_wise_op, MUL: Static[int] = 0, left: bool = False) -> MPP[S, dtype]:
+        # self op data for a public operand (a number comes as an array of one), by NumPy's broadcasting against the
+        # MPP's logical shape, transposition included (M-MP-04). The rule is applied at every party before any HE work
+        # (_check_public_broadcast): at CP0 from its placeholder, at a compute party from its partition, before CP0's
+        # early return; where the partitions are unequal, at every compute party after the descriptor round that the
+        # aligner makes there anyway, from which a party without rows learns the width (its rows are the ratios').
+        # Each compute party then takes its part of the operand, as its partition holds its rows (_public_part). No
+        # round of its own: a product agrees on the partitions as before, a sum at equal ratios on nothing.
+        if static.len(data.shape) > static.len(S):
+            compile_error("MPP: an element-wise operation with an operand of more dimensions than the MPP is not implemented yet (an MPP keeps its rank)")
+        mpc = self._mpc
+        aligned = self.cohort_is_aligned()
+        # A sum or difference at unequal ratios runs on each party's own rows, unpadded: adding a public operand is no
+        # collective step. Its one round (the descriptors, from which a party without rows learns the width the rule
+        # needs) is taken only where some compute party holds no rows, and only for X op nd (the parent's aligner took
+        # it there); a party with rows applies the rule from its own partition, whose width is the cohort's. nd + X and
+        # nd - X (left, run here since M-MP-37) take no round, as their own path at the parent did: an operand NumPy
+        # refuses raises there at CP0 and at the parties with rows only (the user, 2026-12-15, review c35-r2-3: "Each
+        # side its parent's cost"; the aligner's round and padding were taken on both sides at unequal ratios)
+        unpadded = MUL == 0 and not aligned
+        take_round = MUL == 1 or (unpadded and not left and any(r == 0 for r in self._ratios))
+        own_rule = aligned or not take_round
+        operand = [d for d in data.shape]
+        if mpc.pid == 0 or own_rule:
+            _check_public_broadcast(self._logical_shape_for_rule(List[List[int]]()), operand)
+        if mpc.pid == 0:
+            return MPP[S, dtype](
+                _mpc=mpc,
+                _ratios=self._ratios.copy(),
+                _local_data=self._local_data.zeros(),
+                _transposed=self._transposed)
+
+        # A product refreshes its encrypted operand: the compute parties agree on their partitions (one round) and run
+        # every HE step some party runs (_run_elem_wise_shadows). Unequal partitions are padded (MPPAligner, with these
+        # descriptors: the round it made for a sum)
+        descriptors = List[List[int]]()
+        if take_round:
+            descriptors = mpc.comms.collect(_partition_descriptor(self))
+        if not own_rule:
+            _check_public_broadcast(self._logical_shape_for_rule(descriptors), operand)
+
+        _local_data = empty_ndarray(dtype, static.len(S))
+        _encryption_left = Ciphertensor[Ciphertext]()
+        _encryption_right = Ciphertensor[Ciphertext]()
+        _encryption_unified = Ciphertensor[Ciphertext]()
+        if unpadded:
+            if self.is_empty():
+                _local_data = self._local_data.copy()
+            else:
+                _local_data, _encryption_left, _encryption_right, _encryption_unified = self._do_elem_wise_op_held(self._public_part(data, False), elem_wise_op)
+            return MPP[S, dtype](
+                _mpc=mpc,
+                _ratios=self._ratios.copy(),
+                _local_data=_local_data,
+                _encryption_left=_encryption_left,
+                _encryption_right=_encryption_right,
+                _encryption_unified=_encryption_unified,
+                _transposed=self._transposed)
+        with self.partition_aligner(ALIGN_ROWS, descriptors) as aligner:
+            if not self.is_empty():
+                _local_data, _encryption_left, _encryption_right, _encryption_unified = self._do_elem_wise_op_held(self._public_part(data), elem_wise_op)
+            if MUL == 1:
+                MPP._run_elem_wise_shadows(mpc, descriptors, List[List[int]](), True, False, not aligned)
+            return aligner.new_mpp(
+                _local_data=_local_data,
+                _encryption_left=_encryption_left,
+                _encryption_right=_encryption_right,
+                _encryption_unified=_encryption_unified)
+
+    def _logical_shape_for_rule(self, descriptors: List[List[int]]) -> List[int]:
+        # The MPP's logical shape as this party can know it without a round (-1 for a size it cannot): a 2-dim MPP's
+        # rows as held are the ratios' sum, its columns CP0's placeholder's, a compute party's own partition's, or, for a
+        # party without rows, those of the agreed descriptors (unknown where every partition is empty, at every party
+        # alike); a column split over the parties is as long as the ratios' sum, a held row as its holder's part
+        mpc = self._mpc
+        if static.len(S) == 1:
+            if self._ratios.sum() != 1:
+                return [self._ratios.sum()]
+            if mpc.pid == 0:
+                return [self._local_data.shape[0]]
+            if not self.is_empty():
+                return [self._held_width()]
+            return [_described_width(descriptors)]
+        rows = self._ratios.sum()
+        cols = -1
+        if rows > 0:
+            if mpc.pid == 0:
+                cols = self._local_data.shape[1]
+            elif not self.is_empty():
+                cols = self._held_width()
+            else:
+                cols = _described_width(descriptors)
+        return [cols, rows] if self._transposed else [rows, cols]
+
+    def _public_part[T2, nd: Literal[int]](self, data: ndarray[T2, nd], padded: bool = True):
+        # This compute party's part of a public operand that broadcasts against the MPP (checked before), as the
+        # partition holds its rows and of its shape as held, the aligner's padding included (rows past a party's own
+        # are zeros, which the aligner cuts away): a 2-dim operand, or a 1-dim one as a row of the logical shape, is
+        # read in the partition's orientation (transposed for a transposed MPP) and cut to this party's rows unless it
+        # broadcasts along them; a vector's part is a held row's whole operand or a column's segment. The operand
+        # itself where it already has that shape (it is only read). Unpadded (padded False): this party's own rows only
+        if static.len(S) == 1:
+            length = self._held_width()
+            part = data
+            if data.shape[0] != 1 and self._ratios.sum() != 1:
+                start, end = self.get_relative_indices()
+                part = data[start:end]
+            if part.shape[0] == length:
+                return part
+            if part.shape[0] == 1:
+                return zeros((length,), dtype=T2) + part[0]
+            return part.pad(length - part.shape[0], axis=0)
+        else:
+            start, end = self.get_relative_indices()
+            rows = (end - start) if self.cohort_is_aligned() or not padded else max(self._ratios)
+            width = self._held_width()
+            held = _as_matrix(data)
+            if self._transposed:
+                held = held.T
+            if held.shape[0] != 1:
+                held = held[start:end]
+                if rows > end - start:
+                    held = held.pad(rows - (end - start), axis=0)
+            if held.shape[0] == rows and held.shape[1] == width:
+                return held
+            return zeros((rows, width), dtype=T2) + held
 
     @staticmethod
     def _mul_by_small_int(mpc, x, factor: int):
@@ -3425,7 +4099,6 @@ class MPP[S, dtype]:
         # agree on with them), so every compute party takes the same switches; no CP0, no round with it. Returns the
         # descriptors as they read after the switch, updated alike at every party from the switched shapes, which the
         # operation's aligner then takes in place of its own round.
-        mpc = self._mpc
         fields = [D_UNIFIED, D_LEFT, D_RIGHT]
         parts = [CONV_SELF_UNIFIED, CONV_SELF_LEFT, CONV_SELF_RIGHT]
         plans = List[List[int]]()
@@ -3437,6 +4110,29 @@ class MPP[S, dtype]:
                         column_wise = keep_orientation and bool(descriptors[q][fields[i] + 2])
                         plan.append(parts[i] * 4 + (LAYOUT_COL if column_wise else LAYOUT_ROW))
             plans.append(plan)
+        return self._partitions_switched(descriptors, plans)
+
+    def _row_wise_partitions(self, descriptors: List[List[int]]) -> List[List[int]]:
+        # Every encrypted partition (a unified encryption, or a semi-encrypted one's blocks) that is not row-wise switched
+        # to row-wise storage and kept, as _without_diagonal_partitions switches diagonal ones: for an operation whose
+        # per-party kernels must meet one layout (_matmul_public). Returns the descriptors as they read after the switch
+        fields = [D_UNIFIED, D_LEFT, D_RIGHT]
+        parts = [CONV_SELF_UNIFIED, CONV_SELF_LEFT, CONV_SELF_RIGHT]
+        plans = List[List[int]]()
+        for q in range(len(descriptors)):
+            plan = List[int]()
+            # A partition in the clear is read as such: an encryption cached beside it is no operand (review c35-r1)
+            for i in range(3):
+                if descriptors[q][D_KIND] != MPP_CLEAR and descriptors[q][fields[i]] and (descriptors[q][fields[i] + 2] or descriptors[q][fields[i] + 3]):
+                    plan.append(parts[i] * 4 + LAYOUT_ROW)
+            plans.append(plan)
+        return self._partitions_switched(descriptors, plans)
+
+    def _partitions_switched(self, descriptors: List[List[int]], plans: List[List[int]]) -> List[List[int]]:
+        # The switches plans name (by party, codes CONV_SELF_* * 4 + LAYOUT_*) made in one counted switch and kept by
+        # the MPP; the descriptors updated alike at every party from the switched shapes
+        mpc = self._mpc
+        fields = [D_UNIFIED, D_LEFT, D_RIGHT]
         agreed = [d.copy() for d in descriptors]
         if not any(bool(plan) for plan in plans):
             return agreed
@@ -3585,17 +4281,18 @@ class MPP[S, dtype]:
 
     def _element(self, k: int, ratios: List[int]) -> MPP[S, dtype]:
         # Element k of this party's 1-dim partition, in the representation of the block that holds it (the ciphertexts
-        # _element_masked lists were refreshed in the indexing council)
+        # _element_masked lists were refreshed in the indexing council); in the clear a copy (M-MP-02, review c35-r1-1:
+        # a write into the element reached the vector)
         mpc = self._mpc
         if self.is_local():
-            return MPP[S, dtype](_mpc=mpc, _ratios=ratios, _local_data=self._local_data[k:k + 1], _transposed=self._transposed)
+            return MPP[S, dtype](_mpc=mpc, _ratios=ratios, _local_data=self._local_data[k:k + 1].copy(), _transposed=self._transposed)
         if not self.is_semi_encrypted():
             return MPP[S, dtype](_mpc=mpc, _ratios=ratios, _encryption_unified=_vector_element(mpc, self._encryption_unified, k), _transposed=self._transposed)
         wl, wc, _ = self._block_widths()
         if k < wl:
             return MPP[S, dtype](_mpc=mpc, _ratios=ratios, _encryption_unified=_vector_element(mpc, self._encryption_left, k), _transposed=self._transposed)
         if k < wl + wc:
-            return MPP[S, dtype](_mpc=mpc, _ratios=ratios, _local_data=self._local_data[k - wl:k - wl + 1], _transposed=self._transposed)
+            return MPP[S, dtype](_mpc=mpc, _ratios=ratios, _local_data=self._local_data[k - wl:k - wl + 1].copy(), _transposed=self._transposed)
         return MPP[S, dtype](_mpc=mpc, _ratios=ratios, _encryption_unified=_vector_element(mpc, self._encryption_right, k - wl - wc), _transposed=self._transposed)
 
     def _getitem_1_dim(self, indices) -> MPP[S, dtype]:
@@ -3604,36 +4301,35 @@ class MPP[S, dtype]:
         if isinstance(indices, tuple):
             compile_error("MPP: cannot slice 1-dim MPP --- too many indices")
         if static.len(S) != 1: compile_error("MPP: cannot do 1-dim getitem from non-1-dim MPP")
-        if self._transposed:
-            return self._get_column_element(indices)
-        return self._get_row_element(indices)
+        if _is_held_row(self._ratios):
+            return self._get_row_element(indices)
+        return self._get_column_element(indices)
 
     def _get_column_element(self, index: int) -> MPP[S, dtype]:
-        # Element index of a column split over the parties (a transposed 1-dim MPP): its holder's, with one-hot ratios
+        # Element index of a column split over the parties (a 1-dim MPP whose ratios are not one-hot): its holder's,
+        # with one-hot ratios
         mpc = self._mpc
         i = _normalized_index(index, self._ratios.sum(), "elements")
         q = _holder_of(self._ratios, i)
         _ratios = one_hot_vector(idx=q, size=len(self._ratios), TP=int)
         if mpc.pid == 0:
-            return MPP[S, dtype](_mpc=mpc, _ratios=_ratios, _local_data=self._local_data[i:i + 1], _transposed=True)
+            return MPP[S, dtype](_mpc=mpc, _ratios=_ratios, _local_data=self._local_data[i:i + 1].copy(), _transposed=self._transposed)
         holder = mpc.pid == q + 1
         k = i - self._ratios[:q].sum()
         masked, status, message = _plan_indexing(lambda: self._element_masked(k) if holder else List[Ciphertext]())
         _indexing_council(mpc, masked, status, message)
         if not holder:
-            return self._empty_part(_ratios, True, S1=S)
+            return self._empty_part(_ratios, self._transposed, S1=S)
         return self._element(k, _ratios)
 
     def _get_row_element(self, index: int) -> MPP[S, dtype]:
-        # Element index of a row held by one compute party (a 1-dim MPP, not transposed, with one-hot ratios): its
-        # holder's. The holder knows the row's length, so an index out of range raises through the council.
+        # Element index of a row held by one compute party (a 1-dim MPP with one-hot ratios): its holder's. The holder
+        # knows the row's length, so an index out of range raises through the council.
         mpc = self._mpc
-        if self._ratios.sum() != 1:
-            raise NotImplementedError(f"MPP: an element of a 1-dimensional MPP comes from a row held by one party or from a column (transposed); ratios {self._ratios} are neither")
         _ratios = self._ratios.copy()
         if mpc.pid == 0:
             i = _normalized_index(index, self._local_data.shape[0], "elements")
-            return MPP[S, dtype](_mpc=mpc, _ratios=_ratios, _local_data=self._local_data[i:i + 1])
+            return MPP[S, dtype](_mpc=mpc, _ratios=_ratios, _local_data=self._local_data[i:i + 1].copy(), _transposed=self._transposed)
         holder = mpc.pid == argmax(self._ratios) + 1
         k = 0
         masked = List[Ciphertext]()
@@ -3649,7 +4345,7 @@ class MPP[S, dtype]:
                 masked, status, message = _plan_indexing(lambda: self._element_masked(k))
         _indexing_council(mpc, masked, status, message)
         if not holder:
-            return self._empty_part(_ratios, False, S1=S)
+            return self._empty_part(_ratios, self._transposed, S1=S)
         return self._element(k, _ratios)
 
     def _part_masked[TR](self, ri: TR, c_lo: int, c_hi: int) -> List[Ciphertext]:
@@ -3659,14 +4355,14 @@ class MPP[S, dtype]:
         if self.is_empty() or self.is_local():
             return List[Ciphertext]()
         if not self.is_semi_encrypted():
-            return self._encryption_unified._getitem_masked(mpc, (ri, slice(c_lo, c_hi, 1)))
+            return _row_masked(mpc, self._encryption_unified, ri, c_lo, c_hi)
         wl, wc, wr = self._block_widths()
         ranges = _block_ranges(c_lo, c_hi, wl, wc, wr)
         out = List[Ciphertext]()
         if ranges[0][1] > ranges[0][0]:
-            out.extend(self._encryption_left._getitem_masked(mpc, (ri, slice(ranges[0][0], ranges[0][1], 1))))
+            out.extend(_row_masked(mpc, self._encryption_left, ri, ranges[0][0], ranges[0][1]))
         if ranges[2][1] > ranges[2][0]:
-            out.extend(self._encryption_right._getitem_masked(mpc, (ri, slice(ranges[2][0], ranges[2][1], 1))))
+            out.extend(_row_masked(mpc, self._encryption_right, ri, ranges[2][0], ranges[2][1]))
         return out
 
     def _part_get[S1, TR](self, ri: TR, c_lo: int, c_hi: int, ratios: List[int]) -> MPP[S1, dtype]:
@@ -3675,28 +4371,24 @@ class MPP[S, dtype]:
         # that misses its block in the clear lies in one encrypted block, which becomes the unified encryption.
         mpc = self._mpc
         if self.is_local():
-            # Rows of a slice: a copy (a NumPy view would share this partition, which setitems write in place); a row
-            # stays a view
-            if isinstance(TR, slice):
-                return MPP[S1, dtype](_mpc=mpc, _ratios=ratios, _local_data=self._local_data[ri, c_lo:c_hi].copy())
-            return MPP[S1, dtype](_mpc=mpc, _ratios=ratios, _local_data=self._local_data[ri, c_lo:c_hi])
+            # A copy, a row's too (a NumPy view would share this partition, which setitems write in place, and a write
+            # into the row reached the partition beside its cached encryption: M-MP-02)
+            return MPP[S1, dtype](_mpc=mpc, _ratios=ratios, _local_data=self._local_data[ri, c_lo:c_hi].copy())
         if not self.is_semi_encrypted():
             return MPP[S1, dtype](
                 _mpc=mpc, _ratios=ratios,
-                _encryption_unified=self._encryption_unified._getitem(mpc, (ri, slice(c_lo, c_hi, 1)), refresh=False))
+                _encryption_unified=_row_get(mpc, self._encryption_unified, ri, c_lo, c_hi))
         wl, wc, wr = self._block_widths()
         ranges = _block_ranges(c_lo, c_hi, wl, wc, wr)
         left = Ciphertensor[Ciphertext]()
         right = Ciphertensor[Ciphertext]()
         if ranges[0][1] > ranges[0][0]:
-            left = self._encryption_left._getitem(mpc, (ri, slice(ranges[0][0], ranges[0][1], 1)), refresh=False)
+            left = _row_get(mpc, self._encryption_left, ri, ranges[0][0], ranges[0][1])
         if ranges[2][1] > ranges[2][0]:
-            right = self._encryption_right._getitem(mpc, (ri, slice(ranges[2][0], ranges[2][1], 1)), refresh=False)
+            right = _row_get(mpc, self._encryption_right, ri, ranges[2][0], ranges[2][1])
         if ranges[1][1] == ranges[1][0]:
             return MPP[S1, dtype](_mpc=mpc, _ratios=ratios, _encryption_unified=left if left else right)
-        local_part = self._local_data[ri, ranges[1][0]:ranges[1][1]]
-        if isinstance(TR, slice):
-            local_part = local_part.copy()  # a copy, as above
+        local_part = self._local_data[ri, ranges[1][0]:ranges[1][1]].copy()  # a copy, as above
         return MPP[S1, dtype](
             _mpc=mpc,
             _ratios=ratios,
@@ -3760,36 +4452,34 @@ class MPP[S, dtype]:
     def _column_masked(self, j: int) -> List[Ciphertext]:
         # The ciphertexts _column(j) masks
         mpc = self._mpc
-        whole = slice(None, None, 1)
         if self.is_local():
             return List[Ciphertext]()
         if not self.is_semi_encrypted():
-            return self._encryption_unified._getitem_masked(mpc, (whole, j))
+            return _column_of_masked(mpc, self._encryption_unified, j)
         wl, wc, _ = self._block_widths()
         if j < wl:
-            return self._encryption_left._getitem_masked(mpc, (whole, j))
+            return _column_of_masked(mpc, self._encryption_left, j)
         if j < wl + wc:
             return List[Ciphertext]()
-        return self._encryption_right._getitem_masked(mpc, (whole, j - wl - wc))
+        return _column_of_masked(mpc, self._encryption_right, j - wl - wc)
 
     def _column(self, j: int) -> MPP[Tuple[int], dtype]:
         # Column j of this party's 2-dim partition as held, in the representation of the block that holds it
         mpc = self._mpc
-        whole = slice(None, None, 1)
         ratios = self._ratios.copy()
         enc = Ciphertensor[Ciphertext]()
         if self.is_local():
             return MPP[Tuple[int], dtype](_mpc=mpc, _ratios=ratios, _local_data=self._local_data[:, j], _transposed=True)
         if not self.is_semi_encrypted():
-            enc = self._encryption_unified._getitem(mpc, (whole, j), refresh=False)
+            enc = _column_of(mpc, self._encryption_unified, j)
         else:
             wl, wc, _ = self._block_widths()
             if j < wl:
-                enc = self._encryption_left._getitem(mpc, (whole, j), refresh=False)
+                enc = _column_of(mpc, self._encryption_left, j)
             elif j < wl + wc:
                 return MPP[Tuple[int], dtype](_mpc=mpc, _ratios=ratios, _local_data=self._local_data[:, j - wl], _transposed=True)
             else:
-                enc = self._encryption_right._getitem(mpc, (whole, j - wl - wc), refresh=False)
+                enc = _column_of(mpc, self._encryption_right, j - wl - wc)
         return MPP[Tuple[int], dtype](_mpc=mpc, _ratios=ratios, _encryption_unified=enc, _transposed=True)
 
     def _get_column(self, idx: int) -> MPP[Tuple[int], dtype]:
@@ -3869,22 +4559,22 @@ class MPP[S, dtype]:
             compile_error("MPP: 1-dim setitem expects 1-dim operands")
         mpc = self._mpc
         i = 0
-        if self._transposed:
+        # The element's holder, by the vector's ratios (M-MP-11): a column split's at its position, a held row's holder
+        column = not _is_held_row(self._ratios)
+        if column:
             i = _normalized_index(indices, self._ratios.sum(), "elements")
             q = _holder_of(self._ratios, i)
         else:
-            if self._ratios.sum() != 1:
-                raise NotImplementedError(f"MPP: an element of a 1-dimensional MPP is set in a row held by one party or in a column (transposed); ratios {self._ratios} are neither")
             q = argmax(self._ratios)
         if value._ratios.sum() != 1 or argmax(value._ratios) != q:
             raise ValueError(f"MPP: a 1-dim setitem takes one element held by the party that holds the target element (CP{q + 1}), not one partitioned as {value._ratios}")
         if mpc.pid == 0:
-            j = i if self._transposed else _normalized_index(indices, self._local_data.shape[0], "elements")
+            j = i if column else _normalized_index(indices, self._local_data.shape[0], "elements")
             self._local_data[j] = value._local_data[0]
             return
 
         holder = mpc.pid == q + 1
-        k = i - self._ratios[:q].sum() if self._transposed else 0
+        k = i - self._ratios[:q].sum() if column else 0
         masked = List[Ciphertext]()
         status = IDX_OK
         message = ""
@@ -3899,7 +4589,7 @@ class MPP[S, dtype]:
         item = Ciphertensor[Ciphertext]()
         if holder:
             try:
-                if not self._transposed:
+                if not column:
                     k = _normalized_index(indices, self._held_width(), "elements")
                 if value._held_width() != 1:
                     raise ValueError(f"MPP: a 1-dim setitem takes one element, not {value._held_width()}")
@@ -3970,11 +4660,9 @@ class MPP[S, dtype]:
         if static.len(S) != 1:
             compile_error("MPP: 1-dim setitem expects 1-dim operands")
         mpc = self._mpc
-        if self._transposed:
+        if not _is_held_row(self._ratios):
             q = _holder_of(self._ratios, _normalized_index(indices, self._ratios.sum(), "elements"))
         else:
-            if self._ratios.sum() != 1:
-                raise NotImplementedError(f"MPP: an element of a 1-dimensional MPP is set in a row held by one party or in a column (transposed); ratios {self._ratios} are neither")
             q = argmax(self._ratios)
         has = mpc.pid == 0 or mpc.pid == q + 1
         item = MPP[S, dtype](
@@ -4007,7 +4695,9 @@ class MPP[S, dtype]:
                 vl, vc, vr = value._block_widths()
                 if (vl, vc, vr) != (wl, wc, wr):
                     raise NotImplementedError(f"MPP: setting a semi-encrypted value of blocks {(vl, vc, vr)} into a semi-encrypted partition of blocks {(wl, wc, wr)} is not implemented yet")
-                return False, empty, empty, value._encryption_left.copy(), value._encryption_right.copy(), value._local_data, False
+                left_item = _row_in_storage_of(mpc, value._encryption_left.copy(), self._encryption_left) if wl else empty
+                right_item = _row_in_storage_of(mpc, value._encryption_right.copy(), self._encryption_right) if wr else empty
+                return False, empty, empty, left_item, right_item, value._local_data, False
             if not value.is_local():
                 raise NotImplementedError("MPP: setting an encrypted value into a semi-encrypted partition is not implemented yet")
             data = value._local_data
@@ -4047,6 +4737,9 @@ class MPP[S, dtype]:
             elif static.len(SV) == 1 and item.ndim == 1 and not (target.ndim == 2 and target._transposed):
                 # A vector's flag (a column's, as encrypt() leaves it) is no layout: a row-wise target takes it as a row
                 item._transposed = False
+            elif static.len(SV) == 1 and item.ndim == 1:
+                # A vector into column-wise storage: one value per stored row
+                item = _row_in_storage_of(mpc, item, target)
         return False, target, item, empty, empty, empty_ndarray(dtype, static.len(SV)), to_unified
 
     def _set_block[T1, T2](self, rs: T1, cs: T2, value: MPP, converted: bool = False):
@@ -4533,7 +5226,19 @@ class MPPAligner[S, dtype]:
         rows = max(mpp._ratios)
         if padded[D_KIND] == MPP_UNIFIED:
             transposed = bool(padded[D_UNIFIED + 2])
-            placeholder = Ciphertensor[Ciphertext].placeholder([width, rows] if transposed else [rows, width], mpc.mhe.crypto_params.params.slots())
+            slots = mpc.mhe.crypto_params.params.slots()
+            if padded[D_UNIFIED + 3]:
+                # Diagonal storage, as the holders' (the aligner refuses a diagonal cohort whose holders would be padded,
+                # so they hold the most rows): the diagonals of the matrix it stores ([rows, width], or [width, rows]
+                # read transposed), stored [min, max] and flagged skinny when tall. This party then takes the holders'
+                # code paths in the Ciphertensor operations: a row-wise placeholder met a transposed one through MPC
+                # here alone, where the holders' diagonal operands met by rotations (M-MP-47)
+                r, c = (width, rows) if transposed else (rows, width)
+                placeholder = Ciphertensor[Ciphertext].placeholder([min(r, c), max(r, c)], slots)
+                placeholder._diagonal_contiguous = True
+                placeholder._skinny = c < r
+            else:
+                placeholder = Ciphertensor[Ciphertext].placeholder([width, rows] if transposed else [rows, width], slots)
             placeholder._transposed = transposed
             mpp._encryption_unified = placeholder
         else:
@@ -4750,57 +5455,25 @@ class MPP:
 
 @extend
 class ndarray:
+    # A public operand on the left goes through the MPP's own operators, as the MPU's does: v + X as X + v, v - X as
+    # -X + v, v * X as X * v (a product, with its agreement round: it did not compile, M-MP-37), so NumPy's rule and
+    # CP0's result are the MPP's (CP0's result dropped the lazy transpose, M-MP-06). A sum or a difference keeps the
+    # left side's own cost at the parent (no round: _add_on_left)
     def __add__[S, T](self, other: MPP[S, T]) -> MPP[S, T]:
-        return self._do_elem_wise_op(other, secure_operator.add)
+        return other._add_on_left(self)
     
     def __sub__[S, T](self, other: MPP[S, T]) -> MPP[S, T]:
-        return self._do_elem_wise_op(-other, secure_operator.add)
+        return (-other)._add_on_left(self)
     
     def __mul__[S, T](self, other: MPP[S, T]) -> MPP[S, T]:
-        return self._do_elem_wise_op(other, secure_operator.mul, MUL=1)
+        return other * self
+
+    def __truediv__[S, T](self, other: MPP[S, T]) -> MPP[S, T]:
+        raise NotImplementedError("MPPs cannot be divided by secure value yet")
     
     def __matmul__[S, T](self, other: MPP[S, T]) -> MPP[S, T]:
         # Views of the operand and of the fresh result, not copies (M-MHE-17)
         return (other._transposed_view() @ self.T)._transposed_view()
-    
-    def _do_elem_wise_op[S, T](self, other: MPP[S, T], elem_wise_op) -> MPP[S, T]:
-        mpc = other._mpc
-        
-        _other, _self = other._check_binary_operands(self)
-        ac_type = _other.dtype
-        _self = _self.T if _other._transposed else _self
-
-        if mpc.pid == 0:
-            return MPP[S, ac_type](
-                _mpc=mpc,
-                _ratios=_other._ratios.copy(),
-                _local_data=_other._local_data)
-
-        _local_data = empty_ndarray(ac_type, static.len(S))
-        _encryption_left = Ciphertensor[Ciphertext]()
-        _encryption_right = Ciphertensor[Ciphertext]()
-        _encryption_unified = Ciphertensor[Ciphertext]()
-
-        if static.len(S) == 2:
-            if _self.shape[0] == _other._ratios.sum():
-                start, end = _other.get_relative_indices()
-                _self = _self[start:end]
-            elif not _self.shape[0] == _other.shape[0]:
-                raise ValueError(f"ndarray: shapes missmatch in public elem-wise MPP operation {_self.shape} vs {_other.shape} at CP{mpc.pid}")
-        
-        # A sum or a difference (a product of an ndarray by an MPP does not compile yet: L-095), which never refreshes:
-        # each compute party computes on its own partition, nothing padded, no round
-        if not _other.is_empty():
-            _local_data, _encryption_left, _encryption_right, _encryption_unified = _self._do_elem_wise_op_public(_other, elem_wise_op)
-
-        return MPP[S, ac_type](
-            _mpc=mpc,
-            _ratios=_other._ratios.copy(),
-            _local_data=_local_data,
-            _encryption_left=_encryption_left,
-            _encryption_right=_encryption_right,
-            _encryption_unified=_encryption_unified,
-            _transposed=_other._transposed)
 
     def _do_elem_wise_op_public[S, T](self, other_mpp: MPP[S, T], elem_wise_op) -> Tuple[ndarray, Ciphertensor[Ciphertext], Ciphertensor[Ciphertext], Ciphertensor[Ciphertext]]:
         last_dim = self.shape[0] if other_mpp._transposed else self.shape[-1]
@@ -4853,3 +5526,20 @@ class int:
 
     def __truediv__[S, dtype](self, other: MPP[S, dtype]) -> MPP[S, dtype]:
         raise NotImplementedError("Cannot divide by secure value without IR passes enabled.")
+
+
+@extend
+class float:
+    # As int's: a float on the left goes through the MPP's own operators (it found no operator, M-MP-37), a sum or a
+    # difference with the left side's cost, as an ndarray's
+    def __add__[S, dtype](self, other: MPP[S, dtype]) -> MPP[S, dtype]:
+        return other._add_on_left(self)
+
+    def __sub__[S, dtype](self, other: MPP[S, dtype]) -> MPP[S, dtype]:
+        return (-other)._add_on_left(self)
+
+    def __mul__[S, dtype](self, other: MPP[S, dtype]) -> MPP[S, dtype]:
+        return other * self
+
+    def __truediv__[S, dtype](self, other: MPP[S, dtype]) -> MPP[S, dtype]:
+        raise NotImplementedError("MPPs cannot be divided by secure value yet")

@@ -32,15 +32,15 @@ The compute parties' partitions may differ in size, and a party may hold no rows
 - Sums across the partitions give a row the hub holds encrypted (see below).
 - Products of two secret MPPs (`A.T @ B`, `A @ B.T`) encrypt the partitions in the clear of a mixed factor for the product, by public-key encryption; their results are encrypted.
 - A product refreshes its encrypted operands, and each refresh is a council among the compute parties, so operations that may refresh (multiplications, powers, products) first agree on how every party holds its partition, in one round among the compute parties; a party that holds no encryption then runs the others' HE steps on placeholders.
-- Element-wise sums and differences (`+`, `-`) of partitions of equal size need no round.
+- Element-wise sums and differences (`+`, `-`) of partitions of equal size need no round. They need every compute party to hold its two partitions in the same layouts as the other compute parties: library calls made alike at every party keep that, and a program's own per-party code (an encoding, a transpose, a partition built differently at some parties) must keep it too.
 - A diagonal-encoded partition is stored by its diagonals, not by rows, so an operation that would pad it to the most rows or cut it back at unequal ratios raises `NotImplementedError` at every compute party instead.
 
 ## One-dimensional MPPs and sums
 
-A 1-dim MPP is one of two things, told apart by its lazy transpose:
+A 1-dim MPP is one of two things, told apart by its ratios:
 
-- **Not transposed: a row held by one compute party** (the holder). Its ratios are one-hot at the holder, whose partition is the row; the other compute parties hold nothing, and CP0 a placeholder of the row's length. `X[i]` gives one.
-- **Transposed: a column split over the compute parties.** Its ratios are each party's length (0 for an empty partition), and CP0 holds a placeholder of the total length. `X.T[j]` gives one.
+- **One-hot ratios that sum to 1: a row held by one compute party** (the holder). Its ratios are one-hot at the holder, whose partition is the row; the other compute parties hold nothing, and CP0 a placeholder of the row's length. `X[i]` gives one.
+- **Any other ratios: a column split over the compute parties.** Its ratios are each party's length (0 for an empty partition), and CP0 holds a placeholder of the total length. `X.T[j]` gives one.
 
 A vector of length 1 held by one party with one-hot ratios reads the same either way. `MPP(mpc, vector)`, which takes each party's vector, builds an untransposed 1-dim MPP whose ratios are the lengths: sums read it as a column, as `Sharetensor.to_mpp` reads ratios that sum to more than 1.
 
@@ -77,7 +77,7 @@ The compute parties agree on how they hold their partitions in one round, and ea
 | `.ndim` | `int` | Number of dimensions |
 | `.T` | `MPP` | Lazy transpose |
 | `.I` | `MPP` | Identity matrix partition |
-| `.local` | `ndarray` | Local plaintext data (requires `is_local`) |
+| `.local` | `ndarray` | A copy of the local plaintext data (requires `is_local`) |
 | `.modulus` | `mpc_uint` | MPC modulus |
 | `.ratios` | `list[int]` | Partition size ratios |
 | `.has_partial_encryption()` | `bool` | Left/right encrypted portions exist? |
@@ -156,8 +156,8 @@ The compute parties agree on how they hold their partitions in one round, and ea
 
 ### Broadcasting
 
-- Spread a transposed vector of length 1, encrypted (such as a column's sum), over a transposed MPP encrypted at every compute party whose partitions all hold more than one element, their lengths all multiples of the slots or none.
-- An element-wise operand whose ratios sum to 1 goes here; one it cannot take (a held row, such as a column sum; a non-transposed target, a partition of fewer than two elements, lengths that are multiples of the slots at some partitions only; either of them held in the clear at some party) raises `NotImplementedError` at every party (the state takes one round with every party, CP0 included), and an element-wise operation between a 2-dim and a 1-dim MPP does not compile
+- Spread a vector of length 1 held by one party, encrypted (such as a column's sum), over a column split encrypted at every compute party whose partitions all hold more than one element, their lengths all multiples of the slots or none.
+- An element-wise operand whose ratios sum to 1 goes here; one it cannot take (a held row of the column's length; a target held by one party, a partition of fewer than two elements, lengths that are multiples of the slots at some partitions only; either of them held in the clear at some party) raises `NotImplementedError` at every party, a held row of another length `ValueError` (the state takes one round with every party, CP0 included), and an element-wise operation between a 2-dim and a 1-dim MPP does not compile
 
 ### Aligning ratios
 

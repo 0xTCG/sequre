@@ -45,8 +45,9 @@ Every party makes the same call. Each compute party reads its own file, and the 
 - **`collective_type`** is `"partition"` when each party brings its own records, or `"additive"` when each file holds
   one share of a matrix and the value is the sum of the files.
 
-The parties tell one another only their row counts, so that all know the layout of the whole matrix. The rows
-themselves stay with their owner. The dealer makes the call too, reads nothing, and holds zeros.
+The parties tell one another only their row and column counts and whether their file loaded, so that all know the
+layout of the whole matrix. The rows themselves stay with their owner. The dealer makes the call too, reads nothing,
+and holds zeros.
 
 ## Load into shares
 

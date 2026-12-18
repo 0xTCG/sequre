@@ -4,7 +4,7 @@ from sequre.utils.arrays import empty_ndarray
 
 from sequre.attributes import sequre
 from sequre.mpc.env import MPCEnv
-from sequre.constants import ENC_ROW, ENC_DIAG, HE_ENC_COST_ESTIMATE
+from sequre.constants import ENC_ROW, ENC_COL, ENC_DIAG, HE_ENC_COST_ESTIMATE
 from sequre.types.internal import Internal as sq
 from sequre.lattiseq.ckks import Ciphertext
 from sequre.types.ciphertensor import Ciphertensor
@@ -18,7 +18,7 @@ import math
 
 import sequre.stdlib.nonlinear as nl
 from sequre.stdlib.learn.lin_reg import LinReg
-from sequre.stdlib.builtin import clip as nl_clip
+from sequre.stdlib.builtin import clip as nl_clip, maximum_axis
 from sequre.stdlib.lin_alg import householder
 
 from multiparty_testing import (
@@ -2404,6 +2404,167 @@ def test_mpu_u_at_dm_converts(mpc):
         assert_eq(f"CP{mpc.pid}:\tMPU U @ Dm, Dm 8 x 8 shares in the clear, U in the clear: as many bytes under ENC_DIAG as without ({sent_by[1]} B, {sent_by[0]} B)", sent_by[1], sent_by[0])
 
 
+def _u_laid_out(mpc, matrix, ratios: List[int], layouts: List[str]) -> MPU:
+    # Each compute party's rows of matrix as a partitioned MPU, as layouts[pid - 1] says: P in the clear, R encrypted
+    # row-wise, C column-wise, D diagonal-wise; an empty partition where it holds no rows. CP0 keeps a placeholder
+    start, stop = own_rows(mpc, ratios)
+    x = MPP(mpc, matrix[start:stop] if mpc.pid else matrix, ratios)
+    lay = layouts[mpc.pid - 1] if mpc.pid else "P"
+    if mpc.pid and stop > start:
+        if lay == "R":
+            x.encrypt()
+        elif lay == "C":
+            t = x.T
+            t.encrypt()
+            x = t.T
+        elif lay == "D":
+            x = MPP[Tuple[int, int], float](_mpc=mpc, _ratios=ratios.copy(), _encryption_unified=Ciphertensor[Ciphertext].enc(mpc, matrix[start:stop].copy(), encoding=ENC_DIAG))
+    return MPU(_mpp=x, _mpa=MPA[Tuple[int, int], float](mpc))
+
+
+def _u_layout(mpc, x: MPU) -> int:
+    # This compute party's partition's layout: 0 row-wise, 1 diagonal, 2 column-wise, 3 diagonal flagged transposed;
+    # -1 in the clear or empty
+    p = x._mpp
+    if mpc.pid == 0 or p.is_empty() or not p.has_unified_encryption():
+        return -1
+    return 2 * int(p._encryption_unified._transposed) + int(p._encryption_unified._diagonal_contiguous)
+
+
+def test_mpu_u_at_dm_layouts(mpc):
+    """M-MP-49, M-MP-50: U @ Dm, Dm a diagonal aggregate. U's partitions encrypted in layouts that differ between the
+    compute parties (row-wise at CP1, column-wise or diagonal-wise at the others) are first brought to row-wise storage
+    through the counted switch, then take cluster 34's route for a cohort encrypted row-wise, and keep it: a second
+    product switches nothing and sends what the product of a cohort encrypted row-wise from the start sends (it hung:
+    CP1 took the row-wise route and the others another). A party without rows beside partitions encrypted diagonal-wise
+    (all of them, or CP1's alone with the others in the clear) pads with a diagonal placeholder and repeats the
+    holders' steps (it padded a row-wise one and hung), with no switch."""
+    n_cp = mpc.comms.number_of_parties - 1
+    fours = [4 for _ in range(n_cp)]
+    empty_last = fours.copy()
+    empty_last[-1] = 0
+    a = cohort_matrix(mpc, 8, 8) * 0.25
+    # The bytes and sends of a product of a cohort encrypted row-wise at every party, at equal ratios
+    u = cohort_matrix(mpc, fours.sum(), 8) * 0.25
+    m = _diagonal_additive(mpc, a, 0)
+    row_wise = _u_laid_out(mpc, u, fours, ["R" for _ in range(n_cp)])
+    row_wise @ m
+    sent, requests = mpc.stats.bytes_sent, mpc.stats.send_requests
+    row_wise @ m
+    row_wise_cost = [mpc.stats.bytes_sent - sent, mpc.stats.send_requests - requests]
+    cases = [(["R"] + ["C" for _ in range(n_cp - 1)], fours, True), (["R"] + ["D" for _ in range(n_cp - 1)], fours, True),
+             (["D" for _ in range(n_cp)], empty_last, False), (["D"] + ["P" for _ in range(n_cp - 1)], empty_last, False)]
+    for case in cases:
+        layouts, ratios, switched = case
+        label = f"MPU U @ Dm, Dm a diagonal aggregate, U {''.join(layouts)} at {ratios}"
+        u = cohort_matrix(mpc, ratios.sum(), 8) * 0.25
+        m = _diagonal_additive(mpc, a, 0)
+        x = _u_laid_out(mpc, u, ratios, layouts)
+        switches = mpc.stats.secure_mhe_mpc_switch_count
+        first = x @ m
+        moved = mpc.stats.secure_mhe_mpc_switch_count - switches
+        switches = mpc.stats.secure_mhe_mpc_switch_count
+        sent, requests = mpc.stats.bytes_sent, mpc.stats.send_requests
+        second = x @ m
+        cost = [mpc.stats.bytes_sent - sent, mpc.stats.send_requests - requests]
+        moved_again = mpc.stats.secure_mhe_mpc_switch_count - switches
+        got = first.reveal()
+        got_again = second.reveal()
+        codes = [c for c in mpc.comms.collect(_u_layout(mpc, x)) if c >= 0] if mpc.pid else List[int]()
+        assert_parties_in_step(mpc, label)
+        if mpc.pid:
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}", got, u @ a, error=0.05)
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}, again", got_again, u @ a, error=0.05)
+            assert_eq(f"CP{mpc.pid}:\t{label}: {'switched to row-wise storage' if switched else 'no switch'}", moved > 0, switched)
+            assert_eq(f"CP{mpc.pid}:\t{label}: a second product switching nothing", moved_again, 0)
+            if switched:
+                assert_eq(f"CP{mpc.pid}:\t{label}: U row-wise at every compute party afterwards", codes, [0 for _ in codes])
+                assert_eq(f"CP{mpc.pid}:\t{label}: the second product's bytes and sends those of a cohort encrypted row-wise", cost, row_wise_cost)
+
+
+def test_mpu_vectors_in_matrix_storage(mpc):
+    """M-MP-52: a 1-dim additive MPU whose MPA holds its vector in 2-dim storage (a row of an MPA encrypted
+    column-wise, Mcw[2], M-MP-40), with a row of a partitioned MPU (X[1], held by one party), summed and multiplied in
+    either order. The additive vector is brought to vector storage before it meets the partition's row (sums raised at
+    the compute parties only, CP0 having returned; products asserted there). Encrypted shares and an aggregate alone,
+    the partition in the clear and encrypted."""
+    n_cp = mpc.comms.number_of_parties - 1
+    rows = [2 for _ in range(n_cp)]
+    xv = cohort_matrix(mpc, rows.sum(), 4)
+    t = cohort_matrix(mpc, 8, 4) * 0.5
+    want_row = array([t[2, j] for j in range(4)])
+    x_row = array([xv[1, j] for j in range(4)])
+    for state in (2, 4):
+        for encrypted in (False, True):
+            for op in range(4):
+                share = t if mpc.pid <= 1 else t.zeros()
+                if mpc.pid == 0:
+                    mcw = MPA(mpc, share)
+                else:
+                    ct = Ciphertensor[Ciphertext].enc(mpc, share, encoding=ENC_COL)
+                    mcw = MPA[Tuple[int, int], float](mpc, ct.aggregate(mpc), aggregate=True) if state == 4 else MPA[Tuple[int, int], float](mpc, ct)
+                v = MPU(_mpp=MPP[Tuple[int], float](mpc), _mpa=mcw[2])
+                x = _partitions(mpc, xv, rows, encrypted)
+                xr = x[1]
+                label = f"MPU Mcw[2] ({'encrypted shares' if state == 2 else 'an aggregate'}) {['+', '*', 'r+', 'r*'][op]} X[1] ({'encrypted' if encrypted else 'in the clear'})"
+                if op == 0:
+                    r = v + xr
+                elif op == 1:
+                    r = v * xr
+                elif op == 2:
+                    r = xr + v
+                else:
+                    r = xr * v
+                got = r.reveal()
+                assert_parties_in_step(mpc, label)
+                if mpc.pid:
+                    assert_eq_approx(f"CP{mpc.pid}:\t{label}", got, want_row + x_row if op % 2 == 0 else want_row * x_row, error=1e-3)
+
+
+def test_mpu_partitioned_vectors(mpc):
+    """M-MP-53 and the partition MPU's vectors (M-MP-11): a partitioned MPU's vectors read by their ratios. maximum_axis
+    of a partitioned MPU along axis 1 (its last step the transpose of a column split, which flipped the vector into a
+    held row and asserted) is right; a column split and a row a party holds summed with an additive vector of the
+    same length, in either order, and so is MPU.partition of a vector (D-4 of cluster 34's probe d)."""
+    n_cp = mpc.comms.number_of_parties - 1
+    for ratios in ([2 for _ in range(n_cp)], unequal_ratios(n_cp)):
+        total = ratios.sum()
+        xv = cohort_matrix(mpc, total, 4)
+        for encrypted in (False, True):
+            label = f"MPU partitioned {'encrypted' if encrypted else 'in the clear'} at {ratios}"
+            x = _partitions(mpc, xv, ratios, encrypted)
+            got_rows = maximum_axis(mpc, x, 1).reveal()
+            want_rows = array([max([xv[i, j] for j in range(4)]) for i in range(total)])
+            assert_parties_in_step(mpc, f"{label}: maximum_axis")
+            if mpc.pid:
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: maximum_axis(X, 1)", got_rows, want_rows, error=0.05)
+            col = x.T[1]
+            row = x[total - 1]
+            col_values = column(xv, 1)
+            row_values = array([xv[total - 1, j] for j in range(4)])
+            add_col = additive_vector_as(mpc, col_values * 0.5, 2)
+            add_row = additive_vector_as(mpc, row_values * 0.5, 2)
+            sums = [(col + add_col).reveal(), (add_col + col).reveal(), (row + add_row).reveal(), (add_row - row).reveal()]
+            assert_parties_in_step(mpc, f"{label}: vectors")
+            if mpc.pid:
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: X.T[1] + additive", sums[0], col_values * 1.5, error=1e-3)
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: additive + X.T[1]", sums[1], col_values * 1.5, error=1e-3)
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: X[-1] + additive", sums[2], row_values * 1.5, error=1e-3)
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: additive - X[-1]", sums[3], row_values * -0.5, error=1e-3)
+    # MPU.partition of a vector splits it over the compute parties (it read as a held row at the compute parties and as
+    # the whole at CP0: P + A raised at the compute parties only, CP0 having returned)
+    values = array([0.5, -1.0, 1.5, 2.0, -0.5, 0.25, 1.25])
+    p = MPU.partition(mpc, values)
+    add_values = additive_vector_as(mpc, values * 0.5, 2)
+    assert_eq(f"CP{mpc.pid}:\tMPU.partition of a vector: shape at every party", list(p.shape), [7])
+    sums = [(p + add_values).reveal(), (add_values + p).reveal(), (p - add_values).reveal()]
+    assert_parties_in_step(mpc, "MPU.partition of a vector with an additive vector")
+    if mpc.pid:
+        assert_eq_approx(f"CP{mpc.pid}:\tMPU.partition(v) + additive", sums[0], values * 1.5, error=1e-3)
+        assert_eq_approx(f"CP{mpc.pid}:\tadditive + MPU.partition(v)", sums[1], values * 1.5, error=1e-3)
+        assert_eq_approx(f"CP{mpc.pid}:\tMPU.partition(v) - additive", sums[2], values * 0.5, error=1e-3)
+
+
 def test_mpu[TP](mpc: MPCEnv[TP], modulus: TP):
     mpc.comms.sync_parties()
     alg_struct = "ring" if modulus.popcnt() == 1 else "field"
@@ -2473,5 +2634,8 @@ def test_mpu[TP](mpc: MPCEnv[TP], modulus: TP):
     test_mpu_householder(mpc)
     test_mpu_results_held_alike(mpc)
     test_mpu_u_at_dm_converts(mpc)
+    test_mpu_u_at_dm_layouts(mpc)
+    test_mpu_vectors_in_matrix_storage(mpc)
+    test_mpu_partitioned_vectors(mpc)
 
     print(f'CP{mpc.pid}:\tSequre MHE MPU tests on {alg_struct} passed.\n')

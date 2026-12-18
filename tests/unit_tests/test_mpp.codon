@@ -18,6 +18,7 @@ from sequre.utils.utils import random_ints, one_hot_vector
 
 import math
 import sequre.stdlib.nonlinear as nl
+from sequre.stdlib.builtin import maximum_axis
 from sequre.stdlib.learn.lin_reg import LinReg
 
 from multiparty_testing import (
@@ -1567,6 +1568,21 @@ def test_mpp_semi_indexing(mpc):
             assert_eq_approx(f"CP{mpc.pid}:\t{label}: K[:, {r1 - 1}:{r1 + 1}]", revealed_two, rows_copy(k, 0, total, r1 - 1, r1 + 1), error=1e-3)
         assert_parties_in_step(mpc, f"{label}: reveals")
 
+        # A row into another row of the same party (CP1's first two, the last party's last two): the rows' encrypted
+        # blocks are vectors (gathered from the blocks' column-wise storage since M-MP-46), which the blocks take back
+        # as one value per stored row
+        k2 = partition(mpc, a, ratios) @ partition(mpc, b, ratios).T
+        k2[1] = k2[0]
+        k2[total - 2] = k2[total - 1]
+        assert_parties_in_step(mpc, f"{label}: rows into rows")
+        revealed_k2 = k2.reveal()
+        if mpc.pid:
+            expected_k2 = k.copy()
+            for j in range(total):
+                expected_k2[1, j] = k[0, j]
+                expected_k2[total - 2, j] = k[total - 1, j]
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}: K[1] = K[0], K[{total - 2}] = K[{total - 1}]", revealed_k2, expected_k2, error=1e-3)
+
         # Setitems into the semi-encrypted partitions: an element of a row's encrypted block after a reveal cached the
         # row's unified encryption, which must not stay stale (review c19-cr2-1); whole rows from values in the clear
         # (each partition's blocks take the value's columns, encrypted in their layout)
@@ -1649,7 +1665,9 @@ def test_mpp_setitem_kinds(mpc):
     """H-34 and M-MP-25: X[i] = v at the row's holder on partitions in the clear, encrypted row-wise and column-wise
     (the value in the clear, encrypted in the target's layout there), X[i] = X[j] within one party, a column block of a
     mixed cohort at equal ratios, X[i, j] = 0.5 on each (it wrote into the empty data of an encrypted partition before the
-    fix); a value encrypted in the other layout raises NotImplementedError at every compute party."""
+    fix); a row of row-wise storage (a vector) into column-wise storage is taken as one value per stored row (cluster
+    35: it raised NotImplementedError at every compute party, but a row of column-wise storage is a vector since M-MP-46,
+    which X[i] = X[j] there must take)."""
     n_cp = mpc.comms.number_of_parties - 1
     ratios = [3 for _ in range(n_cp)]
     total = ratios.sum()
@@ -1681,12 +1699,15 @@ def test_mpp_setitem_kinds(mpc):
         assert_parties_in_step(mpc, f"{label}: setitems: reveal")
     x = held_as(mpc, a, ratios, 2)
     row = held_as(mpc, a, ratios, 1)[1]
-    raised = False
-    try:
-        x[0] = row
-    except NotImplementedError:
-        raised = True
-    raised_alike(mpc, "MPP column-wise X[0] = a row encrypted row-wise", raised)
+    x[0] = row
+    assert_parties_in_step(mpc, "MPP column-wise X[0] = a row encrypted row-wise")
+    revealed = x.reveal()
+    if mpc.pid:
+        expected = a.copy()
+        for j in range(4):
+            expected[0, j] = a[1, j]
+        assert_eq_approx(f"CP{mpc.pid}:\tMPP column-wise X[0] = a row encrypted row-wise", revealed, expected, error=1e-3)
+    assert_parties_in_step(mpc, "MPP column-wise X[0] = a row encrypted row-wise: reveal")
 
 
 def test_mpp_vector_elements(mpc):
@@ -2525,6 +2546,895 @@ def test_mpp_empty_reveal(mpc):
               (3 * (mpc.comms.number_of_parties - 1), 0))
 
 
+def public_result(mpc, label: str, got, want, transposed: bool):
+    # A result of an element-wise operation with a public operand: its value at the compute parties, and at every party,
+    # CP0 included, the shape and lazy transpose the compute parties hold (CP0 returned the operand's orientation, its
+    # shape unbroadcast)
+    revealed = got.reveal()
+    shape = got.cohort_shape
+    if mpc.pid:
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, want, error=1e-3)
+    assert_eq(f"CP{mpc.pid}:\t{label}: shape at every party", list(shape), list(want.shape))
+    assert_eq(f"CP{mpc.pid}:\t{label}: lazily transposed at every party", got._transposed, transposed)
+
+
+def test_mpp_public_operands(mpc):
+    """M-MP-04, M-MP-06, M-MP-37, L-363: an element-wise operation of an MPP with a public array follows NumPy's
+    broadcasting at every party, on X and on its lazy transpose X.T, in the clear, encrypted row-wise and column-wise,
+    and in a mixed cohort, at equal and unequal ratios and with an empty partition. The operand is cut to each party's
+    part as the MPP reads, not as the partition is stored (X.T op v asserted at the compute parties, CP0 having
+    returned, or came back wrong); ndarray op X and float op X take X op ndarray's route (ndarray * X did not compile,
+    float op X raised); what NumPy refuses raises ValueError at every party, CP0 included, a vector of the partition's
+    row count among it (L-363: read as a column); a division by an MPP NotImplementedError at every party."""
+    n_cp = mpc.comms.number_of_parties - 1
+    for ratios in ([2 for _ in range(n_cp)], unequal_ratios(n_cp), ratios_with_empty(n_cp)):
+        total = ratios.sum()
+        a = cohort_matrix(mpc, total, 3)
+        row = array([0.5, -1.5, 2.5])
+        row2 = array([[0.25, -0.75, 1.25]])
+        col2 = zeros((total, 1))
+        full_t = zeros((3, total))
+        col_t = array([[1.5], [-0.5], [2.0]])
+        vec_t = zeros((total,))
+        for i in range(total):
+            col2[i, 0] = float(i % 3) - 0.75
+            vec_t[i] = float(i % 4) * 0.5 - 1.0
+            for j in range(3):
+                full_t[j, i] = float((i + 2 * j) % 5) * 0.25 - 0.5
+        for kind in range(4):
+            x = held_as(mpc, a, ratios, kind)
+            label = f"MPP {KIND_NAMES[kind]}, ratios {ratios}"
+            public_result(mpc, f"{label}: X + v", x + row, a + row, False)
+            public_result(mpc, f"{label}: X * r2", x * row2, a * row2, False)
+            public_result(mpc, f"{label}: X - c2", x - col2, a - col2, False)
+            public_result(mpc, f"{label}: v - X", row - x, row - a, False)
+            public_result(mpc, f"{label}: c2 * X", col2 * x, col2 * a, False)
+            public_result(mpc, f"{label}: f + X", 1.5 + x, a + 1.5, False)
+            public_result(mpc, f"{label}: f - X", 1.5 - x, 1.5 - a, False)
+            public_result(mpc, f"{label}: f * X", 2.0 * x, a * 2.0, False)
+            public_result(mpc, f"{label}: X.T + m", x.T + full_t, a.T + full_t, True)
+            public_result(mpc, f"{label}: X.T * c", x.T * col_t, a.T * col_t, True)
+            public_result(mpc, f"{label}: v + X.T", vec_t + x.T, a.T + vec_t, True)
+            public_result(mpc, f"{label}: m * X.T", full_t * x.T, a.T * full_t, True)
+            public_result(mpc, f"{label}: f - X.T", 0.5 - x.T, 0.5 - a.T, True)
+            if total != 3:
+                raised = False
+                try:
+                    x + vec_t
+                except ValueError:
+                    raised = True
+                raised_alike(mpc, f"{label}: X + a vector of the row count ({total},)", raised, compute_parties_only=False)
+            raised = False
+            try:
+                row2 / x
+            except NotImplementedError:
+                raised = True
+            raised_alike(mpc, f"{label}: ndarray / X", raised, compute_parties_only=False)
+            raised = False
+            try:
+                1.5 / x
+            except NotImplementedError:
+                raised = True
+            raised_alike(mpc, f"{label}: float / X", raised, compute_parties_only=False)
+            assert_parties_in_step(mpc, f"{label}: public operands")
+
+
+def row_sums(matrix):
+    out = zeros((matrix.shape[0],))
+    for i in range(matrix.shape[0]):
+        for j in range(matrix.shape[1]):
+            out[i] += matrix[i, j]
+    return out
+
+
+def vector_reads(mpc, label: str, v, want):
+    # A 1-dim MPP as NumPy reads its vector, at every party, CP0 included: len and shape (no round for a column split),
+    # its first and last elements, its .T (the vector itself), and sums with itself and with a public vector on either side
+    n = want.shape[0]
+    assert_eq(f"CP{mpc.pid}:\t{label}: len at every party", len(v), n)
+    assert_eq(f"CP{mpc.pid}:\t{label}: shape at every party", list(v.cohort_shape), [n])
+    first = v[0].reveal()
+    last = v[-1].reveal()
+    vt = v.T
+    assert_eq(f"CP{mpc.pid}:\t{label}: len of .T at every party", len(vt), n)
+    revealed_t = vt.reveal()
+    pub = zeros((n,))
+    for i in range(n):
+        pub[i] = float(i % 3) - 0.5
+    doubled = (v + v).reveal()
+    right = (v + pub).reveal()
+    left = (pub - v).reveal()
+    if mpc.pid:
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}: v[0]", first, array([want[0]]), error=1e-3)
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}: v[-1]", last, array([want[n - 1]]), error=1e-3)
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}: v.T", revealed_t, want, error=1e-3)
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}: v + v", doubled, want * 2.0, error=1e-3)
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}: v + public", right, want + pub, error=1e-3)
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}: public - v", left, pub - want, error=1e-3)
+    assert_parties_in_step(mpc, f"{label}: vector reads")
+
+
+def test_mpp_vectors_by_ratios(mpc):
+    """M-MP-11, M-MP-46, L-364: a 1-dim MPP is a row held by one party (one-hot ratios) or a column split over the
+    compute parties (any other ratios), whatever its lazy transpose says, and every party reads it so, CP0 included:
+    the constructors' vectors and the rows and columns of 2-dim MPPs alike (the constructors' column splits were read
+    as held rows: len and v[i] differed between parties, v.T flipped them, sums with public vectors raised at the
+    compute parties). A part of a column of an encrypted MPP is a vector (it came out as an [r, 1] matrix of one
+    ciphertext per value, and its sum hung beside an empty partition). An encryption given to the constructor may be
+    empty at a party (an empty partition: it asserted there alone)."""
+    n_cp = mpc.comms.number_of_parties - 1
+    for ratios in ([2 for _ in range(n_cp)], unequal_ratios(n_cp), ratios_with_empty(n_cp)):
+        n = ratios.sum()
+        a = cohort_matrix(mpc, n, 3)
+        w = column(a, 2) + 0.25
+        start, stop = own_rows(mpc, ratios)
+        own = w[start:stop].copy()
+        x = held_as(mpc, a, ratios, 1)
+        label = f"ratios {ratios}"
+        vector_reads(mpc, f"{label}: MPP(mpc, own)", MPP(mpc, own), w)
+        vector_reads(mpc, f"{label}: MPP(mpc, own, ratios)", MPP(mpc, own, ratios), w)
+        vector_reads(mpc, f"{label}: MPP.enc(mpc, w, ratios)", MPP.enc(mpc, w, ratios), w)
+        vector_reads(mpc, f"{label}: MPP(mpc, encryption)", MPP[Tuple[int], float](mpc, Ciphertensor[Ciphertext].enc(mpc, own)), w)
+        vector_reads(mpc, f"{label}: X.T[1]", x.T[1], column(a, 1))
+        vector_reads(mpc, f"{label}: X.sum(1)", x.sum(1), row_sums(a))
+        vector_reads(mpc, f"{label}: X[-1]", x[-1], row_copy(a, n - 1, 0, 3))
+        vector_reads(mpc, f"{label}: X[-1].T", x[-1].T, row_copy(a, n - 1, 0, 3))
+        # A column's parts are vectors, and its sum runs beside an empty partition (M-MP-46)
+        col = x.T[1]
+        if mpc.pid and col.has_unified_encryption():
+            assert_eq(f"CP{mpc.pid}:\t{label}: X.T[1]'s part is a vector", col._encryption_unified.ndim, 1)
+        total = col.sum(0).reveal()
+        if mpc.pid:
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}: X.T[1].sum(0)", total, array([column(a, 1).sum()]), error=1e-3)
+        # The constructor of an encryption: an empty one is an empty partition (L-364)
+        own_rows_enc = MPP[Tuple[int, int], float](mpc, Ciphertensor[Ciphertext].enc(mpc, a[start:stop].copy()))
+        revealed = own_rows_enc.reveal()
+        if mpc.pid:
+            assert_eq(f"CP{mpc.pid}:\t{label}: MPP(mpc, encryption) ratios", own_rows_enc._ratios, ratios)
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}: MPP(mpc, encryption)", revealed, a, error=1e-3)
+        assert_parties_in_step(mpc, f"{label}: vectors")
+    # Partitions of different widths raise at every party, CP0 included (L-364)
+    raised = False
+    try:
+        cols = 3 if mpc.pid < 2 else 4
+        MPP[Tuple[int, int], float](mpc, Ciphertensor[Ciphertext].enc(mpc, zeros((2, cols)) + 0.5))
+    except ValueError:
+        raised = True
+    raised_alike(mpc, "MPP(mpc, encryption) of different widths", raised, compute_parties_only=False)
+
+
+def expansion_reads(mpc, label: str, e, want):
+    # An expanded vector as NumPy reads want (2-dim): its shape at every party, CP0 included, and its values
+    assert_eq(f"CP{mpc.pid}:\t{label}: shape at every party", list(e.cohort_shape), list(want.shape))
+    revealed = e.reveal()
+    if mpc.pid:
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, want, error=1e-3)
+    assert_parties_in_step(mpc, label)
+
+
+def test_mpp_vector_expansions(mpc):
+    """L-374: a vector's expand_dims reads it by its ratios, as every other operation does since M-MP-11 (it read the
+    lazy-transpose flag, which .T of a vector no longer flips: MPU.partition(pheno).T.expand_dims(), the first step of
+    the GWAS Cochran-Armitage test, expanded a column split across its rows). An encrypted vector's partition is stored
+    as one row, read transposed for a column (an encrypted column split expanded along axis 1 held its rows in one
+    ciphertext, and the reveal asserted at the compute parties). With it, maximum_axis(X, 1, keepdims=True) and LogReg's
+    shift X - maximum_axis(X, 1, keepdims=True) of encrypted cohorts (at the parent the maximum itself raised)."""
+    n_cp = mpc.comms.number_of_parties - 1
+    for ratios in ([2 for _ in range(n_cp)], unequal_ratios(n_cp), ratios_with_empty(n_cp)):
+        n = ratios.sum()
+        a = cohort_matrix(mpc, n, 3)
+        w = column(a, 2) + 0.25
+        start, stop = own_rows(mpc, ratios)
+        own = w[start:stop].copy()
+        label = f"ratios {ratios}"
+        for axis in range(2):
+            expansion_reads(mpc, f"{label}: MPP(mpc, own).expand_dims({axis})", MPP(mpc, own).expand_dims(axis), w.expand_dims(axis))
+            expansion_reads(mpc, f"{label}: MPP(mpc, own).T.expand_dims({axis})", MPP(mpc, own).T.expand_dims(axis), w.expand_dims(axis))
+        for kind in range(3):
+            x = held_as(mpc, a, ratios, kind)
+            for axis in range(2):
+                expansion_reads(mpc, f"{label}, kind {kind}: X.T[1].expand_dims({axis})", x.T[1].expand_dims(axis), column(a, 1).expand_dims(axis))
+                expansion_reads(mpc, f"{label}, kind {kind}: X[-1].expand_dims({axis})", x[-1].expand_dims(axis), row_copy(a, n - 1, 0, 3).expand_dims(axis))
+            maxima = row_maxima(a)
+            m = maximum_axis(mpc, x, 1, keepdims=True)
+            expansion_reads(mpc, f"{label}, kind {kind}: maximum_axis(X, 1, keepdims=True)", m, maxima)
+            shifted = (x - m).reveal()
+            if mpc.pid:
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}, kind {kind}: X - maximum_axis(X, 1, keepdims=True)", shifted, a - maxima, error=1e-3)
+            assert_parties_in_step(mpc, f"{label}, kind {kind}: maxima")
+
+
+def laid_out(mpc, matrix, ratios: List[int], layouts: List[str]) -> MPP[Tuple[int, int], float]:
+    # Each compute party's rows of matrix as layouts[pid - 1] says: P in the clear, R encrypted row-wise, C column-wise,
+    # D diagonal-wise, T the diagonals of its transpose flagged transposed; an empty partition where it holds no rows.
+    # CP0 keeps a placeholder
+    start, stop = own_rows(mpc, ratios)
+    if mpc.pid == 0:
+        return MPP[Tuple[int, int], float](_mpc=mpc, _ratios=ratios, _local_data=matrix.zeros())
+    own = matrix[start:stop].copy()
+    lay = layouts[mpc.pid - 1]
+    if stop == start or lay == "P":
+        return MPP[Tuple[int, int], float](_mpc=mpc, _ratios=ratios, _local_data=own)
+    encryption = Ciphertensor[Ciphertext]()
+    if lay == "R":
+        encryption = Ciphertensor[Ciphertext].enc(mpc, own, encoding=ENC_ROW)
+    elif lay == "C":
+        encryption = Ciphertensor[Ciphertext].enc(mpc, own, encoding=ENC_COL)
+    elif lay == "D":
+        encryption = Ciphertensor[Ciphertext].enc(mpc, own, encoding=ENC_DIAG)
+    else:
+        encryption = Ciphertensor[Ciphertext].enc(mpc, own.T.copy(), encoding=ENC_DIAG).T
+    return MPP[Tuple[int, int], float](_mpc=mpc, _ratios=ratios, _encryption_unified=encryption)
+
+
+def layout_code(mpp) -> int:
+    # This compute party's unified encryption's layout: 0 row-wise, 1 diagonal, 2 column-wise, 3 diagonal flagged
+    # transposed; -1 for none
+    if mpp.is_empty() or not mpp.has_unified_encryption():
+        return -1
+    return 2 * int(mpp._encryption_unified._transposed) + int(mpp._encryption_unified._diagonal_contiguous)
+
+
+def test_mpp_alike_layouts(mpc):
+    """M-MP-41's rule (the user's decision, 2026-12-15): an element-wise sum or difference of two MPPs at equal ratios
+    holds no round, so it needs every compute party to hold its two partitions in the same layouts as the others do.
+    Library calls made alike at every party keep that: equal-ratio sums and differences of cohorts whose layouts are
+    alike at every party (row-wise, column-wise, diagonal and its transpose, a mixed cohort) are right, and the
+    results of library products and encryptions hold one layout at every compute party."""
+    n_cp = mpc.comms.number_of_parties - 1
+    ratios = [4 for _ in range(n_cp)]
+    a = cohort_matrix(mpc, ratios.sum(), 4)
+    b = cohort_matrix(mpc, ratios.sum(), 4) * 0.5
+    for pair in (("R", "R"), ("C", "C"), ("D", "D"), ("T", "T"), ("D", "T"), ("R", "C"), ("P", "R")):
+        x = laid_out(mpc, a, ratios, [pair[0] for _ in range(n_cp)])
+        y = laid_out(mpc, b, ratios, [pair[1] for _ in range(n_cp)])
+        total = (x + y).reveal()
+        difference = (x - y).reveal()
+        if mpc.pid:
+            assert_eq_approx(f"CP{mpc.pid}:\tMPP {pair[0]} + {pair[1]} at every party", total, a + b, error=1e-3)
+            assert_eq_approx(f"CP{mpc.pid}:\tMPP {pair[0]} - {pair[1]} at every party", difference, a - b, error=1e-3)
+        assert_parties_in_step(mpc, f"MPP {pair[0]} op {pair[1]} at every party")
+    # A mixed cohort: CP1 encrypted row-wise, the others in the clear, both operands alike
+    mixed = ["R"] + ["P" for _ in range(n_cp - 1)]
+    total = (laid_out(mpc, a, ratios, mixed) + laid_out(mpc, b, ratios, mixed)).reveal()
+    if mpc.pid:
+        assert_eq_approx(f"CP{mpc.pid}:\tMPP mixed + mixed", total, a + b, error=1e-3)
+    # Library calls give one layout at every compute party
+    w = cohort_matrix(mpc, 4, 3)
+    x = held_as(mpc, a, ratios, 1)
+    one_layout(mpc, "MPP X @ W", x @ w)
+    one_layout(mpc, "MPP X.T @ Y", x.T @ held_as(mpc, b, ratios, 1))
+    one_layout(mpc, "MPP X @ Y.T", x @ held_as(mpc, b, ratios, 0).T)
+    one_layout(mpc, "MPP encrypt()", held_as(mpc, a, ratios, 1))
+    one_layout(mpc, "MPP X.T.encrypt().T", held_as(mpc, a, ratios, 2))
+    assert_parties_in_step(mpc, "MPP alike layouts")
+
+
+def test_mpp_empty_party_diagonal(mpc):
+    """M-MP-47: with an empty partition, element-wise sums and products of diagonal-encoded partitions that the holders
+    convert inside their own Ciphertensor operations (the rotations of a diagonal transpose, which refresh in councils)
+    are right: the party without rows pads with a diagonal placeholder and repeats the holders' steps on it (it padded a
+    row-wise one, converted it through MPC alone and crashed). Pairs alike at every holder, and pairs that differ
+    between holders (which the counted switch plans)."""
+    n_cp = mpc.comms.number_of_parties - 1
+    ratios = [4 for _ in range(n_cp)]
+    ratios[-1 if n_cp > 2 else 1] = 0
+    a = cohort_matrix(mpc, ratios.sum(), 4)
+    b = cohort_matrix(mpc, ratios.sum(), 4) * 0.5
+    first = [("D" if q == 0 else "T") for q in range(n_cp)]
+    second = [("T" if q == 0 else "D") for q in range(n_cp)]
+    for xs, ys in (
+            (["D" for _ in range(n_cp)], ["T" for _ in range(n_cp)]),
+            (first, second),
+            (["P"] + ["D" for _ in range(n_cp - 1)], ["P"] + ["T" for _ in range(n_cp - 1)])):
+        label = f"MPP {''.join(xs)} op {''.join(ys)} at ratios {ratios}"
+        x = laid_out(mpc, a, ratios, xs)
+        y = laid_out(mpc, b, ratios, ys)
+        total = (x + y).reveal()
+        product = (x * y).reveal()
+        if mpc.pid:
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}: +", total, a + b, error=1e-3)
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}: *", product, a * b, error=1e-3)
+        assert_parties_in_step(mpc, label)
+
+
+def test_mpp_public_product_layouts(mpc):
+    """M-MP-36: X @ W (W public) with partitions encrypted in different layouts at different compute parties (row-wise
+    at CP1 and column-wise at the others; diagonal at CP1) switches them to row-wise storage first, through the counted
+    switch, and keeps it (it raised at the compute parties only, CP0 having returned). The refusals that CP0 can decide
+    raise at every party before CP0 returns: X.T @ Y partitioned differently, X op Y of different row counts."""
+    n_cp = mpc.comms.number_of_parties - 1
+    ratios = [4 for _ in range(n_cp)]
+    a = cohort_matrix(mpc, ratios.sum(), 3)
+    w = cohort_matrix(mpc, 3, 2)
+    for layouts in (["R"] + ["C" for _ in range(n_cp - 1)], ["D"] + ["C" for _ in range(n_cp - 1)],
+                    ["D" for _ in range(n_cp)], ["C" for _ in range(n_cp)]):
+        label = f"MPP {''.join(layouts)} @ W"
+        x = laid_out(mpc, a, ratios, layouts)
+        product = (x @ w).reveal()
+        if mpc.pid:
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}", product, a @ w, error=1e-3)
+        codes = mpc.comms.collect(layout_code(x)) if mpc.pid else List[int]()
+        if mpc.pid:
+            agreed = all(c == codes[0] for c in codes)
+            assert_eq(f"CP{mpc.pid}:\t{label}: X held in one layout afterwards", agreed, True)
+        assert_parties_in_step(mpc, label)
+    raised = False
+    try:
+        held_as(mpc, a, ratios, 1).T @ held_as(mpc, cohort_matrix(mpc, ratios.sum(), 2), [ratios.sum()] + [0 for _ in range(n_cp - 1)], 0)
+    except ValueError:
+        raised = True
+    raised_alike(mpc, "MPP X.T @ Y partitioned differently", raised, compute_parties_only=False)
+    raised = False
+    try:
+        held_as(mpc, a, ratios, 1) + held_as(mpc, cohort_matrix(mpc, ratios.sum() + n_cp, 3), [r + 1 for r in ratios], 1)
+    except ValueError:
+        raised = True
+    raised_alike(mpc, "MPP X + Y of different row counts", raised, compute_parties_only=False)
+
+
+def load_outcome(mpc, label: str, path: str, rows: int, cols: int, binary: bool, want_error: str, want=empty_ndarray(float, 2)):
+    # MPP.collective_load at every party: either it returns the cohort (want) at every party, CP0 included, or it raises
+    # the same error (want_error, a substring of its message) at every party
+    message = ""
+    try:
+        x = MPP.collective_load(mpc, path, rows=rows, cols=cols, binary=binary, dtype=float)
+        revealed = x.reveal()
+        if mpc.pid:
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, want, error=1e-6)
+        assert_eq(f"CP{mpc.pid}:\t{label}: columns at every party", x.cohort_shape[1], want.shape[1])
+    except OSError as e:
+        message = e.message
+    except ValueError as e:
+        message = e.message
+    if want_error:
+        assert_eq(f"CP{mpc.pid}:\t{label}: raised at every party ({message})", want_error in message, True)
+    else:
+        assert_eq(f"CP{mpc.pid}:\t{label}: returned at every party ({message})", message, "")
+    assert_parties_in_step(mpc, label)
+
+
+def test_mpp_collective_load(mpc):
+    """M-MP-07: MPP.collective_load reaches the same outcome at every party, CP0 included. Each compute party reads its
+    file first, the compute parties agree on rows, columns and status in one collect, and the hub passes them to CP0 in
+    its one message; a missing or short file (text files included: they loaded zeros with a warning) and different
+    column counts raise at every party with one message; a party of no rows holds an empty partition."""
+    n_cp = mpc.comms.number_of_parties - 1
+    ratios = [q + 2 for q in range(n_cp)]
+    a = cohort_matrix(mpc, ratios.sum(), 4)
+    start, stop = own_rows(mpc, ratios)
+    base = f"tests/data/mhe/load_partition_{mpc.pid}"
+    if mpc.pid:
+        with open(f"{base}.bin", "wb") as f:
+            write_ndarray(f, a[start:stop].copy(), binary=True)
+        with open(f"{base}.txt", "w") as f:
+            write_ndarray(f, a[start:stop].copy(), binary=False)
+        with open(f"{base}_short.txt", "w") as f:
+            write_ndarray(f, a[start:stop - 1].copy(), binary=False)
+    mpc.comms.sync_parties()
+    rows = stop - start if mpc.pid else 3
+    load_outcome(mpc, "MPP load (binary)", f"{base}.bin", rows, 4, True, "", a)
+    load_outcome(mpc, "MPP load (text)", f"{base}.txt", rows, 4, False, "", a)
+    # CP2 holds no rows: an empty partition, and it reads no file
+    empty_ratios = ratios.copy()
+    empty_ratios[1] = 0
+    kept = zeros((ratios.sum() - ratios[1], 4))
+    k = 0
+    for i in range(ratios.sum()):
+        if not (ratios[0] <= i < ratios[0] + ratios[1]):
+            for j in range(4):
+                kept[k, j] = a[i, j]
+            k += 1
+    load_outcome(mpc, "MPP load with an empty partition", f"{base}.bin", 0 if mpc.pid == 2 else rows, 4, True, "", kept)
+    load_outcome(mpc, "MPP load of a short text file", f"{base}_short.txt" if mpc.pid == 2 else f"{base}.txt", rows, 4, False, "collective_load failed at CP2")
+    load_outcome(mpc, "MPP load of a missing file", f"{base}_missing.bin" if mpc.pid == 1 else f"{base}.bin", rows, 4, True, "collective_load failed at CP1")
+    load_outcome(mpc, "MPP load of different columns", f"{base}.bin", rows, 4 if mpc.pid != 2 else 2, True, "different numbers of columns")
+
+
+def test_mpp_filter(mpc):
+    """M-MP-01: MPP.filter takes the same steps at every party: a mask of the cohort's rows or of the party's own, an
+    empty partition (which filters to an empty one), and the refusal of encrypted partitions, agreed in the one round
+    with every party that agrees on the new ratios (the empty party raised alone and the others hung, CP0 included)."""
+    n_cp = mpc.comms.number_of_parties - 1
+    for ratios in (unequal_ratios(n_cp), ratios_with_empty(n_cp)):
+        total = ratios.sum()
+        a = cohort_matrix(mpc, total, 3)
+        mask = [i % 3 != 1 for i in range(total)]
+        kept_rows = [i for i in range(total) if mask[i]]
+        want = array([[a[i, j] for j in range(3)] for i in kept_rows])
+        want_ratios = [0 for _ in range(n_cp)]
+        offset = 0
+        for q in range(n_cp):
+            for i in range(offset, offset + ratios[q]):
+                want_ratios[q] += int(mask[i])
+            offset += ratios[q]
+        label = f"MPP filter, ratios {ratios}"
+        x = partition(mpc, a.copy(), ratios)
+        f = x.filter(mask)
+        revealed = f.reveal()
+        assert_eq(f"CP{mpc.pid}:\t{label}: ratios at every party", f._ratios, want_ratios)
+        if mpc.pid:
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, want, error=1e-9)
+        start, stop = own_rows(mpc, ratios)
+        own_mask = mask[start:stop] if mpc.pid else mask
+        g = x.filter(own_mask)
+        revealed = g.reveal()
+        assert_eq(f"CP{mpc.pid}:\t{label} by own masks: ratios at every party", g._ratios, want_ratios)
+        if mpc.pid:
+            assert_eq_approx(f"CP{mpc.pid}:\t{label} by own masks", revealed, want, error=1e-9)
+        raised = False
+        try:
+            encrypted_at(mpc, x, [holders(ratios)[0]]).filter(mask)
+        except NotImplementedError:
+            raised = True
+        raised_alike(mpc, f"{label}: an encrypted partition", raised, compute_parties_only=False)
+
+
+def cohort_filter_case(mpc, label: str, x, a, ratios: List[int], mask):
+    # X.cohort_filter(mask) against NumPy: the same ratios at every party, CP0 included, the values, the row sums and a
+    # product with a public matrix, the parties in step
+    n_cp = len(ratios)
+    total = ratios.sum()
+    kept_rows = [i for i in range(total) if bool(mask[i])]
+    want_ratios = [0 for _ in range(n_cp)]
+    offset = 0
+    for q in range(n_cp):
+        for i in range(offset, offset + ratios[q]):
+            want_ratios[q] += int(bool(mask[i]))
+        offset += ratios[q]
+    want = zeros((len(kept_rows), a.shape[1]))
+    for k in range(len(kept_rows)):
+        for j in range(a.shape[1]):
+            want[k, j] = a[kept_rows[k], j]
+    f = x.cohort_filter(mask)
+    assert_eq(f"CP{mpc.pid}:\t{label}: ratios at every party", f._ratios, want_ratios)
+    assert_eq(f"CP{mpc.pid}:\t{label}: shape at every party", list(f.cohort_shape), [len(kept_rows), a.shape[1]])
+    revealed = f.reveal()
+    if mpc.pid and kept_rows:
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, want, error=1e-3)
+    elif mpc.pid:
+        assert_eq(f"CP{mpc.pid}:\t{label}: reveal's shape", list(revealed.shape), [0, a.shape[1]])
+    if kept_rows:
+        w = cohort_matrix(mpc, a.shape[1], 2)
+        product = (f @ w).reveal()
+        sums = f.sum(1).reveal()
+        if mpc.pid:
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}: @ W", product, want @ w, error=1e-3)
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}: sum(1)", sums, row_sums(want), error=1e-3)
+    assert_parties_in_step(mpc, label)
+
+
+def test_mpp_cohort_filter(mpc):
+    """M-MP-16: cohort_filter compiles (its semi-encrypted branch called a constructor that no longer existed), and
+    every party, CP0 and an empty one included, ends with the same ratios (an empty party kept stale ones, and an
+    encrypted cohort's next product killed it). Partitions in the clear, encrypted row-wise and column-wise (by their
+    stored columns, in one council), diagonal (switched to row-wise storage first), mixed and semi-encrypted (the block
+    in the clear kept) are filtered; a mask that drops every row keeps the columns."""
+    n_cp = mpc.comms.number_of_parties - 1
+    for ratios in ([3 for _ in range(n_cp)], unequal_ratios(n_cp), ratios_with_empty(n_cp)):
+        total = ratios.sum()
+        a = cohort_matrix(mpc, total, 4)
+        alt = zeros((total,), dtype=int)
+        first_party = zeros((total,), dtype=int)
+        for i in range(total):
+            alt[i] = int(i % 3 != 1)
+            first_party[i] = int(i >= ratios[0])
+        for kind in range(4):
+            label = f"MPP {KIND_NAMES[kind]}, ratios {ratios}: cohort_filter"
+            cohort_filter_case(mpc, f"{label} (every third row dropped)", held_as(mpc, a, ratios, kind), a, ratios, alt)
+            cohort_filter_case(mpc, f"{label} (CP1's rows dropped)", held_as(mpc, a, ratios, kind), a, ratios, first_party)
+        cohort_filter_case(mpc, f"MPP diagonal, ratios {ratios}: cohort_filter", laid_out(mpc, a, ratios, ["D" for _ in range(n_cp)]), a, ratios, alt)
+        cohort_filter_case(mpc, f"MPP in the clear, ratios {ratios}: cohort_filter of no rows", held_as(mpc, a, ratios, 0), a, ratios, zeros((total,), dtype=int))
+        cohort_filter_case(mpc, f"MPP encrypted, ratios {ratios}: cohort_filter of no rows", held_as(mpc, a, ratios, 1), a, ratios, zeros((total,), dtype=int))
+    # Semi-encrypted partitions (A @ B.T in the clear): the block in the clear and the encrypted blocks, by their rows
+    ratios = [2 for _ in range(n_cp)]
+    total = ratios.sum()
+    a = cohort_matrix(mpc, total, 3)
+    b = cohort_matrix(mpc, total, 3)
+    k = partition(mpc, a, ratios) @ partition(mpc, b, ratios).T
+    alt = zeros((total,), dtype=int)
+    for i in range(total):
+        alt[i] = int(i % 3 != 1)
+    cohort_filter_case(mpc, f"MPP semi-encrypted, ratios {ratios}: cohort_filter", k, a @ b.T, ratios, alt)
+    raised = False
+    try:
+        held_as(mpc, a, ratios, 1).cohort_filter(zeros((total + 1,), dtype=int))
+    except ValueError:
+        raised = True
+    raised_alike(mpc, "MPP cohort_filter with a mask of another length", raised, compute_parties_only=False)
+
+
+def aggregate_case(mpc, label: str, x, ratios: List[int], parts):
+    # X.aggregate(): the element-wise sum of the partitions, padded to the most rows, split by its logical rows with the
+    # same ratios at every party, CP0 included
+    most = max(ratios)
+    want = zeros((most, parts[0].shape[1]))
+    for p in parts:
+        for i in range(p.shape[0]):
+            for j in range(p.shape[1]):
+                want[i, j] += p[i, j]
+    g = x.aggregate()
+    assert_eq(f"CP{mpc.pid}:\t{label}: aggregate() ratios at every party", g._ratios, MPP.apply_ratios(ratios, most))
+    revealed = g.reveal()
+    if mpc.pid:
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}: aggregate()", revealed, want, error=1e-3)
+    assert_parties_in_step(mpc, f"{label}: aggregate()")
+    for target in range(1, mpc.comms.number_of_parties):
+        t = x.aggregate_at(target)
+        target_ratios = [most if q + 1 == target else 0 for q in range(len(ratios))]
+        assert_eq(f"CP{mpc.pid}:\t{label}: aggregate_at({target}) ratios at every party", t._ratios, target_ratios)
+        revealed = t.reveal()
+        if mpc.pid:
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}: aggregate_at({target})", revealed, want, error=1e-3)
+        assert_parties_in_step(mpc, f"{label}: aggregate_at({target})")
+
+
+def test_mpp_aggregate(mpc):
+    """M-MP-30: aggregate() and aggregate_at(target), each repaired at every party. The sum of the partitions, aligned
+    to the most rows at unequal ratios (it raised at the compute parties after the round), split by its logical rows
+    (a column-wise sum was split by its stored rows), with the same ratios at every party, CP0 included; aggregate_at
+    compiles, and every party takes the target's ratios from public values; an empty partition takes part. A column
+    split's aggregate() sums its parts. Partitions in different layouts at the target (review c35-r1-2: a mixed cohort
+    encrypted column-wise or diagonal-wise, row-wise beside column-wise; the target alone converted inside its sum
+    and died) and a cohort encrypted diagonal-wise (review c35-r1-3: aggregate() refused at the compute parties, CP0
+    having returned; at unequal ratios the aligner refused it)."""
+    n_cp = mpc.comms.number_of_parties - 1
+    for ratios in ([3 for _ in range(n_cp)], unequal_ratios(n_cp), ratios_with_empty(n_cp)):
+        total = ratios.sum()
+        a = cohort_matrix(mpc, total, 4)
+        parts = List[ndarray[float, 2]]()
+        offset = 0
+        for r in ratios:
+            parts.append(a[offset:offset + r].copy())
+            offset += r
+        for kind in range(5):
+            aggregate_case(mpc, f"MPP {KIND_NAMES[kind]}, ratios {ratios}", held_as(mpc, a, ratios, kind), ratios, parts)
+        rest = [q for q in range(n_cp - 1)]
+        for layouts in (["D"] + ["P" for _ in rest], ["R"] + ["C" for _ in rest], ["C"] + ["R" for _ in rest],
+                        ["D" for _ in range(n_cp)]):
+            aggregate_case(mpc, f"MPP layouts {''.join(layouts)}, ratios {ratios}", laid_out(mpc, a, ratios, layouts), ratios, parts)
+        # A column split's parts summed, aligned to the most entries
+        c = column(a, 1)
+        most = max(ratios)
+        want = zeros((most,))
+        offset = 0
+        for r in ratios:
+            for i in range(r):
+                want[i] += c[offset + i]
+            offset += r
+        v = held_as(mpc, a, ratios, 1).T[1]
+        g = v.aggregate()
+        assert_eq(f"CP{mpc.pid}:\tMPP column split, ratios {ratios}: aggregate() ratios at every party", g._ratios, MPP.apply_ratios(ratios, most))
+        revealed = g.reveal()
+        if mpc.pid:
+            assert_eq_approx(f"CP{mpc.pid}:\tMPP column split, ratios {ratios}: aggregate()", revealed, want, error=1e-3)
+        assert_parties_in_step(mpc, f"MPP column split, ratios {ratios}: aggregate()")
+
+
+def agree(mpc, label: str, x, want):
+    # reveal() (the data, or the encryption where a partition holds no data) and reveal_local() (the cache beside data in
+    # the clear) give want: an in-place change left neither stale
+    revealed = x.reveal()
+    own = x.reveal_local()
+    start, stop = own_rows(mpc, x._ratios)
+    if mpc.pid:
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}: reveal()", revealed, want, error=1e-3)
+        assert_eq_approx(f"CP{mpc.pid}:\t{label}: reveal_local()", own, want[start:stop], error=1e-3)
+
+
+def test_mpp_own_storage(mpc):
+    """M-MP-02, the MPP half: what the MPP returns to a program shares no storage with it (X[i], X[i, a:b], set(),
+    align_ratios at equal ratios, a column split's aggregate(), reveal_local(), .local, getitem_local), so a write into
+    the result leaves the MPP as it was; and the library's own in-place changes keep a partition's data and the
+    encryption cached beside it together (extend extended only the cache, MI's writes only the data), so reveal() and
+    reveal_local() agree after them."""
+    n_cp = mpc.comms.number_of_parties - 1
+    ratios = [2 for _ in range(n_cp)]
+    total = ratios.sum()
+    a = cohort_matrix(mpc, total, 3)
+    x = partition(mpc, a.copy(), ratios)
+    x.unify_encryption()
+    label = "MPP in the clear with a cache"
+    r = x[0]
+    e = x[0, 0:2]
+    y = MPP(mpc, zeros((2, 3)))
+    y.set(x)
+    o = x.reveal_local()
+    z = x.align_ratios(x._ratios.copy(), False)
+    if mpc.pid == 1:
+        r._local_data[1] = 9.0
+        e._local_data[0] = 9.0
+        y._local_data[0, 0] = 5.0
+        l = x.local
+        l[0, 0] = 7.0
+        o[0, 0] = 6.0
+        g = x.getitem_local(slice(0, 1, 1))
+        g._local_data[0, 0] = 8.0
+        z._local_data[0, 0] = 4.0
+    agree(mpc, f"{label}: after writes into what it returned", x, a)
+    # An element of a column split in the clear (review c35-r1-1: a view of the split's partition)
+    c = held_as(mpc, a, ratios, 0).T[1]
+    el = c[0]
+    if mpc.pid == 1:
+        el._local_data[0] = 9.0
+    revealed_c = c.reveal()
+    if mpc.pid:
+        assert_eq_approx(f"CP{mpc.pid}:\tMPP column split in the clear: after a write into v[0]", revealed_c, column(a, 1), error=1e-3)
+    v = held_as(mpc, a, ratios, 1).T[1]
+    s = v.aggregate()
+    if mpc.pid and s.has_unified_encryption() and v.has_unified_encryption():
+        assert_eq(f"CP{mpc.pid}:\tMPP column split: aggregate() holds its own ciphertexts", common_ciphertexts(s._encryption_unified, v._encryption_unified), 0)
+    # extend with a cache beside the data in the clear: data and cache both extended, or the cache dropped
+    b = cohort_matrix(mpc, total, 2)
+    t = partition(mpc, a.copy(), ratios).T
+    t.unify_encryption()
+    t.extend(partition(mpc, b.copy(), ratios).T)
+    agree(mpc, "MPP X.T.extend(Y.T) with a cache", t.T, a.hstack(b))
+    # extend in the clear, and encrypted
+    t = partition(mpc, a.copy(), ratios).T
+    t.extend(partition(mpc, b.copy(), ratios).T)
+    agree(mpc, "MPP X.T.extend(Y.T) in the clear", t.T, a.hstack(b))
+    t = held_as(mpc, a, ratios, 1).T
+    t.extend(partition(mpc, b.copy(), ratios).T)
+    agree(mpc, "MPP X.T.extend(Y.T) encrypted", t.T, a.hstack(b))
+    # What every party can decide is refused before CP0 extends its placeholder (L-360)
+    t = partition(mpc, a.copy(), ratios).T
+    raised = False
+    try:
+        t.extend(partition(mpc, cohort_matrix(mpc, total, 2), [total] + [0 for _ in range(n_cp - 1)]).T)
+    except ValueError:
+        raised = True
+    raised_alike(mpc, "MPP extend partitioned differently", raised, compute_parties_only=False)
+    assert_eq(f"CP{mpc.pid}:\tMPP a refused extend leaves the shape at every party", list(t.cohort_shape), [3, total])
+    assert_parties_in_step(mpc, "MPP own storage")
+
+
+def test_mpp_transposed_operands(mpc):
+    """Review c35-r1-4: X op Y.T with Y held in the other orientation and partitioned by other row counts as held (X
+    6 x 4 at [3, 3], Y 4 x 6 at [2, 2]): Y.T goes whole through MPC into X's orientation, so the pair is NumPy's; it was
+    realigned first and asserted at the compute parties, CP0 having returned. Operands whose shapes differ raise
+    ValueError at every party, CP0 included, and shapes NumPy broadcasts NotImplementedError (review c35-r4-5). Review c35-r1, S1: MPP(mpc, encryption, ratios) of a column-wise
+    encryption gives CP0 a placeholder of the matrix's columns (it took the stored shape's), so CP0's checks of public
+    operands agree with the compute parties'."""
+    n_cp = mpc.comms.number_of_parties - 1
+    ratios = [3 for _ in range(n_cp)]
+    total = ratios.sum()
+    cols = 2 * n_cp
+    a = cohort_matrix(mpc, total, cols)
+    b = cohort_matrix(mpc, cols, total) * 0.5
+    for kind in range(2):
+        label = f"MPP {KIND_NAMES[kind]} X + Y.T, ratios {ratios} and {[2 for _ in range(n_cp)]}"
+        x = held_as(mpc, a, ratios, kind)
+        y = held_as(mpc, b, [2 for _ in range(n_cp)], kind)
+        added = (x + y.T).reveal()
+        multiplied = (x * y.T).reveal()
+        if mpc.pid:
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}: X + Y.T", added, a + b.T, error=1e-3)
+            assert_eq_approx(f"CP{mpc.pid}:\t{label}: X * Y.T", multiplied, a * b.T, error=1e-3)
+        assert_parties_in_step(mpc, label)
+    x = held_as(mpc, a, ratios, 0)
+    longer = held_as(mpc, cohort_matrix(mpc, cols, total + 1), [2 for _ in range(n_cp)], 0)
+    raised = False
+    try:
+        z = x + longer.T
+    except ValueError:
+        raised = True
+    raised_alike(mpc, "MPP X + Y.T of other row counts", raised, compute_parties_only=False)
+    wider = held_as(mpc, cohort_matrix(mpc, cols + 1, total), [2 for _ in range(n_cp - 1)] + [3], 0)
+    raised = False
+    try:
+        z = x + wider.T
+    except ValueError:
+        raised = True
+    raised_alike(mpc, "MPP X + Y.T of other column counts", raised, compute_parties_only=False)
+    # Shapes NumPy broadcasts, held in different orientations: not implemented on this path (review c35-r4-5: it raised
+    # ValueError, NumPy's refusal)
+    d = held_as(mpc, cohort_matrix(mpc, cols, 1), [2 for _ in range(n_cp)], 0)
+    raised = False
+    try:
+        z = x + d.T
+    except NotImplementedError:
+        raised = True
+    raised_alike(mpc, "MPP X + D.T, D of one column (a row of X's width)", raised, compute_parties_only=False)
+    # A column-wise encryption with ratios: CP0's placeholder takes the matrix's columns
+    start, stop = own_rows(mpc, ratios)
+    own = a[start:stop].copy() if mpc.pid else a.copy()
+    e = MPP[Tuple[int, int], float](mpc, Ciphertensor[Ciphertext].enc(mpc, own, encoding=ENC_COL), ratios)
+    assert_eq(f"CP{mpc.pid}:\tMPP(mpc, column-wise encryption, ratios): shape at every party", list(e.cohort_shape), [total, cols])
+    row = array([float(j) * 0.5 for j in range(cols)])
+    summed = (e + row).reveal()
+    if mpc.pid:
+        want = a.copy()
+        for i in range(total):
+            for j in range(cols):
+                want[i, j] += row[j]
+        assert_eq_approx(f"CP{mpc.pid}:\tMPP(mpc, column-wise encryption, ratios) + row", summed, want, error=1e-3)
+    assert_parties_in_step(mpc, "MPP transposed operands")
+
+
+def public_sum_sends(mpc, label: str, got, want, sends_before: int, bytes_before: int, transposed: bool = False):
+    # A sum or difference with a public operand that takes no round: no message from any party (counted before the
+    # reveal), and right
+    sends = mpc.stats.send_requests - sends_before
+    sent = mpc.stats.bytes_sent - bytes_before
+    assert_eq(f"CP{mpc.pid}:\t{label}: no message", [sends, sent], [0, 0])
+    public_result(mpc, label, got, want, transposed)
+
+
+def test_mpp_public_sums_no_round(mpc):
+    """Review c35-r2-3: a sum or difference of an MPP and a public array or number at unequal ratios runs on each party's
+    own rows, unpadded. Where every compute party holds rows it takes no round on either side; `nd + X`, `nd - X`,
+    `f + X` and `f - X` take none where a party holds no rows either (an empty partition, a held row), as their own path
+    at the parent (the user, 2026-12-15: "Each side its parent's cost"; since M-MP-37 they ran as `X + nd`, which took
+    the aligner's round and padding), while `X + nd` keeps its round there; in the clear, encrypted row-wise and
+    column-wise, in a mixed cohort, and for a column split and a held row."""
+    n_cp = mpc.comms.number_of_parties - 1
+    for ratios in (unequal_ratios(n_cp), ratios_with_empty(n_cp)):
+        every_party_rows = all(r > 0 for r in ratios)
+        total = ratios.sum()
+        a = cohort_matrix(mpc, total, 3)
+        full = cohort_matrix(mpc, total, 3) * 0.5
+        row = array([0.5, -1.5, 2.5])
+        for kind in range(4):
+            x = held_as(mpc, a, ratios, kind)
+            label = f"MPP {KIND_NAMES[kind]}, ratios {ratios}"
+            sends, sent = mpc.stats.send_requests, mpc.stats.bytes_sent
+            y = full + x
+            public_sum_sends(mpc, f"{label}: full + X", y, full + a, sends, sent)
+            sends, sent = mpc.stats.send_requests, mpc.stats.bytes_sent
+            y = full - x
+            public_sum_sends(mpc, f"{label}: full - X", y, full - a, sends, sent)
+            sends, sent = mpc.stats.send_requests, mpc.stats.bytes_sent
+            y = 1.5 - x
+            public_sum_sends(mpc, f"{label}: 1.5 - X", y, 1.5 - a, sends, sent)
+            if every_party_rows:
+                sends, sent = mpc.stats.send_requests, mpc.stats.bytes_sent
+                y = x + row
+                public_sum_sends(mpc, f"{label}: X + row", y, a + row, sends, sent)
+                sends, sent = mpc.stats.send_requests, mpc.stats.bytes_sent
+                y = x - 1.5
+                public_sum_sends(mpc, f"{label}: X - 1.5", y, a - 1.5, sends, sent)
+            else:
+                public_result(mpc, f"{label}: X + row", x + row, a + row, False)
+            # A held row: the last party's
+            h = x[total - 1]
+            want_h = row_copy(a, total - 1, 0, 3)
+            sends, sent = mpc.stats.send_requests, mpc.stats.bytes_sent
+            g = row - h
+            public_sum_sends(mpc, f"{label}: row - X[-1]", g, row - want_h, sends, sent)
+            assert_parties_in_step(mpc, label)
+        v = held_as(mpc, a, ratios, 1).T[1]
+        c = column(a, 1)
+        pub = array([float(i) * 0.25 for i in range(total)])
+        sends, sent = mpc.stats.send_requests, mpc.stats.bytes_sent
+        w = pub + v
+        # X.T[1] keeps the lazy transpose as storage information, alike at every party
+        public_sum_sends(mpc, f"MPP column split, ratios {ratios}: pub + v", w, pub + c, sends, sent, v._transposed)
+    assert_parties_in_step(mpc, "MPP public sums with no round")
+
+
+def row_maxima(matrix):
+    out = zeros((matrix.shape[0], 1))
+    for i in range(matrix.shape[0]):
+        m = matrix[i, 0]
+        for j in range(1, matrix.shape[1]):
+            if matrix[i, j] > m:
+                m = matrix[i, j]
+        out[i, 0] = m
+    return out
+
+
+def test_mpp_alike_widths(mpc):
+    """Review c35-r2-4: two MPPs of the same rows whose widths differ (two rows held by one party, of lengths 4 and 3;
+    matrices of 4 and 3 columns at equal and at unequal ratios), which NumPy refuses, raise ValueError at every party,
+    CP0 included, before the operation's own HE work: CP0 returned its placeholder and the compute parties asserted
+    inside the operation. Review c35-r3-1: a second operand of width 1 broadcasts, as NumPy and the parent do (an n x 1
+    MPP over an n x 4 one, its lazy transpose, a held row's sum over the row, LogReg's `dot - maximum_axis(dot, 1,
+    keepdims=True)`); a first operand of width 1 beside a wider one raises NotImplementedError at every party (it
+    asserted at the compute parties). Review c35-r3-2: two cohorts without rows, of other widths, return at every party
+    (CP0 alone refused them). Review c35-r4-1: their sums are zeros of their widths at every party (the hub held
+    nothing, and CP0 alone refused sums of other widths)."""
+    n_cp = mpc.comms.number_of_parties - 1
+    for ratios in ([2 for _ in range(n_cp)], unequal_ratios(n_cp), ratios_with_empty(n_cp)):
+        total = ratios.sum()
+        a = cohort_matrix(mpc, total, 4)
+        b = cohort_matrix(mpc, total, 3)
+        for kind in range(2):
+            label = f"MPP {KIND_NAMES[kind]}, ratios {ratios}"
+            x = held_as(mpc, a, ratios, kind)
+            y = held_as(mpc, b, ratios, kind)
+            raised = False
+            try:
+                z = x + y
+            except ValueError:
+                raised = True
+            raised_alike(mpc, f"{label}: X + Y of 4 and 3 columns", raised, compute_parties_only=False)
+            raised = False
+            try:
+                z = x * y
+            except ValueError:
+                raised = True
+            raised_alike(mpc, f"{label}: X * Y of 4 and 3 columns", raised, compute_parties_only=False)
+            v = x[total - 1]
+            w = y[total - 1]
+            raised = False
+            try:
+                z = v + w
+            except ValueError:
+                raised = True
+            raised_alike(mpc, f"{label}: two rows held by one party, of lengths 4 and 3", raised, compute_parties_only=False)
+            # Rows of one length still add
+            u = held_as(mpc, a * 0.5, ratios, kind)[total - 1]
+            summed = (v + u).reveal()
+            if mpc.pid:
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: two rows held by one party, of one length", summed, row_copy(a, total - 1, 0, 4) * 1.5, error=1e-3)
+            # A second operand of width 1 broadcasts
+            cm = cohort_matrix(mpc, total, 1) * 0.5
+            c = held_as(mpc, cm, ratios, kind)
+            added = (x + c).reveal()
+            subtracted = (x - c).reveal()
+            multiplied = (x * c).reveal()
+            # Lazily transposed: in the clear only (encrypted, it asserts at the compute parties, as at the parent: L-383)
+            added_t = (x.T + c.T).reveal() if kind == 0 else (x + c).T.reveal()
+            s1 = v.sum(0)
+            centred = (v - s1).reveal()
+            scaled = (v * s1).reveal()
+            if mpc.pid:
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: X + C, C of one column", added, a + cm, error=1e-3)
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: X - C, C of one column", subtracted, a - cm, error=1e-3)
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: X * C, C of one column", multiplied, a * cm, error=1e-3)
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: {'X.T + C.T' if kind == 0 else '(X + C).T'}", added_t, a.T + cm.T, error=1e-3)
+                last = row_copy(a, total - 1, 0, 4)
+                total_last = last.sum()
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: X[-1] - X[-1].sum(0)", centred, last - total_last, error=1e-3)
+                assert_eq_approx(f"CP{mpc.pid}:\t{label}: X[-1] * X[-1].sum(0)", scaled, last * total_last, error=1e-2)
+            raised = False
+            try:
+                z = c + x
+            except NotImplementedError:
+                raised = True
+            raised_alike(mpc, f"{label}: C + X, C of one column first", raised, compute_parties_only=False)
+            if kind == 0:
+                # LogReg's heuristic-multinomial shift, in the clear
+                shifted = (x - maximum_axis(mpc, x, 1, keepdims=True)).reveal()
+                if mpc.pid:
+                    assert_eq_approx(f"CP{mpc.pid}:\t{label}: X - maximum_axis(X, 1, keepdims=True)", shifted, a - row_maxima(a), error=1e-3)
+            assert_parties_in_step(mpc, label)
+    # Cohorts without rows, of other widths: no party can read the compute parties' widths, so every party returns
+    raised = False
+    try:
+        z = MPP(mpc, zeros((0, 4))) + MPP(mpc, zeros((0, 3)))
+    except ValueError:
+        raised = True
+    assert_eq(f"CP{mpc.pid}:\tMPP without rows, 4 and 3 columns: X + Y returns at every party", raised, False)
+    # Their sums (review c35-r4-1): zeros of their widths at the hub, as NumPy's and CP0's, so their widths are compared
+    # at every party (the hub held nothing, and CP0 alone refused)
+    sx = MPP(mpc, zeros((0, 4))).sum(0)
+    sy = MPP(mpc, zeros((0, 3))).sum(0)
+    sc = MPP(mpc, zeros((0, 1))).sum(0)
+    revealed = sx.reveal()
+    if mpc.pid:
+        assert_eq_approx(f"CP{mpc.pid}:\tMPP without rows, 4 columns: X.sum(0)", revealed, zeros(4))
+    assert_eq(f"CP{mpc.pid}:\tMPP without rows, 4 columns: X.sum(0) shape", list(sx.cohort_shape), [4])
+    for k in range(2):
+        raised = False
+        try:
+            z = sx + sy if k == 0 else sx * sy
+        except ValueError:
+            raised = True
+        raised_alike(mpc, f"MPP without rows: X.sum(0) {['+', '*'][k]} Y.sum(0) of 4 and 3 columns", raised, compute_parties_only=False)
+    raised = False
+    try:
+        z = sc + sx
+    except NotImplementedError:
+        raised = True
+    raised_alike(mpc, "MPP without rows: C.sum(0) + X.sum(0), C of one column first", raised, compute_parties_only=False)
+    broadcast = (sx + sc).reveal()
+    if mpc.pid:
+        assert_eq_approx(f"CP{mpc.pid}:\tMPP without rows: X.sum(0) + C.sum(0)", broadcast, zeros(4))
+    assert_parties_in_step(mpc, "MPP alike widths")
+
+
 def test_mpp[TP](mpc: MPCEnv[TP], modulus: TP):
     mpc.comms.sync_parties()
     alg_struct = "ring" if modulus.popcnt() == 1 else "field"
@@ -2605,5 +3515,19 @@ def test_mpp[TP](mpc: MPCEnv[TP], modulus: TP):
     test_mpp_transposed_views(mpc)
     test_mpp_ntt_routes(mpc)
     test_mpp_setitem_other_layout(mpc)
+    test_mpp_public_operands(mpc)
+    test_mpp_vectors_by_ratios(mpc)
+    test_mpp_vector_expansions(mpc)
+    test_mpp_alike_layouts(mpc)
+    test_mpp_empty_party_diagonal(mpc)
+    test_mpp_public_product_layouts(mpc)
+    test_mpp_collective_load(mpc)
+    test_mpp_filter(mpc)
+    test_mpp_cohort_filter(mpc)
+    test_mpp_aggregate(mpc)
+    test_mpp_own_storage(mpc)
+    test_mpp_transposed_operands(mpc)
+    test_mpp_public_sums_no_round(mpc)
+    test_mpp_alike_widths(mpc)
 
     print(f'CP{mpc.pid}:\tSequre MHE MPP tests on {alg_struct} passed.\n')

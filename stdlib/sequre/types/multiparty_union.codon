@@ -18,7 +18,7 @@ from sequre.types.multiparty_partition import (
     _indexing_council, _cuts_rows, _any_diagonal, _cut_rows_through_mpc, D_KIND, D_SIZE, D_UNIFIED, D_LEFT, D_RIGHT,
     MPP_EMPTY, MPP_CLEAR, MPP_UNIFIED, MPP_SEMI, ROW_T_V1, ROW_T_CONVERTED, ROW_T_V2, _cts, _conversion_switches,
     _row_t_costs, _cheapest, _row_wise_encrypted, _descriptor_columns, _tall, _column_wise_encrypted, ROW_T_V2_RATIO,
-    _estimate_council)
+    _estimate_council, _is_held_row)
 from sequre.types.multiparty_aggregate import MPA
 from sequre.constants import HE_ENC_COST_ESTIMATE, ENC_ROW, ENC_COL, MHE_MPC_SWITCH_COST_ESTIMATE
 
@@ -357,6 +357,10 @@ class MPU[S, dtype]:
         return self._mpp.reveal_local()
     
     def getitem_local(self, index) -> MPU:
+        return self._getitem_local(index, False)
+    
+    def _getitem_local(self, index, view: bool) -> MPU:
+        # view: a partition MPU's rows as views of its partitions, for a library loop that only reads them (batch)
         self.check_valid()
         
         if self.is_mpa():
@@ -365,7 +369,7 @@ class MPU[S, dtype]:
                 _mpp=MPP[item.S, item.dtype](item._mpc),
                 _mpa=item)
         
-        item = self._mpp.getitem_local(index)
+        item = self._mpp._getitem_local(index, view)
         return MPU[item.S, item.dtype](
             _mpp=item,
             _mpa=MPA[item.S, item.dtype](item._mpc))
@@ -948,7 +952,7 @@ class MPU[S, dtype]:
         if mpc.pid == 0:
             return -mpa if negate else mpa.copy()
         transposed = static.len(S) == 2 and mpp._transposed
-        work = MPU[S, dtype]._addend_work(mpa, transposed, negate)
+        work = MPU[S, dtype]._in_vector_storage(MPU[S, dtype]._addend_work(mpa, transposed, negate))
 
         mine = _partition_descriptor(mpp)
         mine.extend([int(work.has_plain()), int(work.has_encryption()), int(work.has_aggregate()), MPU[S, dtype]._layout_code(work._encryption), mpp._held_width()])
@@ -1004,6 +1008,29 @@ class MPU[S, dtype]:
         return result.T if transposed else result
 
     @staticmethod
+    def _in_vector_storage(mpa: MPA[S, dtype]) -> MPA[S, dtype]:
+        # A 1-dim MPA whose encrypted share or aggregate sits in 2-dim storage (M-MP-40: a row of column-wise shares,
+        # stored [n, 1], or one stored row) with both as vectors, for the routes that meet a partition MPP's 1-dim part
+        # with it (M-MP-52: _add_mpa_mpp, _mul_mpa_mpp raised at the compute parties only, after the operation's round).
+        # The MPA is held alike at every compute party (M-MP-28), so every compute party converts the same
+        # representations before the operation's round: one refresh council for encrypted shares stored [n, 1], none
+        # for an aggregate unless a bootstrap is due (MPA._as_vector). Not at CP0, which holds placeholders and has
+        # returned. The MPA itself is left as it is
+        if static.len(S) != 1:
+            return mpa
+        mpc = mpa._mpc
+        encryption = mpa._encryption
+        aggregate = mpa._aggregate
+        moves = (mpa.has_encryption() and encryption.ndim == 2) or (mpa.has_aggregate() and aggregate.ndim == 2)
+        if not moves:
+            return mpa
+        if mpa.has_encryption():
+            encryption = MPA[S, dtype]._as_vector(mpc, encryption)
+        if mpa.has_aggregate():
+            aggregate = MPA[S, dtype]._as_vector(mpc, aggregate)
+        return MPA[S, dtype]._from_parts(mpc, mpa._plain, encryption, aggregate)
+
+    @staticmethod
     def _addend_work(mpa: MPA[S, dtype], transposed: bool, negate: bool) -> MPA[S, dtype]:
         # The MPA as _add_mpa_mpp adds into it: a copy (never a view, M-MP-10), negated with negate, transposed as the
         # partitions hold their rows
@@ -1028,7 +1055,9 @@ class MPU[S, dtype]:
         # the agreed round: a mismatch raises ValueError at every compute party alike, also where a party holds nothing
         shape = work.shape
         n = shape[1] if static.len(S) == 2 else shape[0]
-        whole_vectors = static.len(S) == 1 and not mpp._transposed
+        # A 1-dim MPP is a held row or a column split by its ratios, whatever its flag says (M-MP-11: MPU.partition's
+        # vector, a column split never flagged, was read as a held row at the compute parties, D-4)
+        whole_vectors = static.len(S) == 1 and _is_held_row(mpp._ratios)
         for q in range(len(descriptors)):
             # A column's partitions are its segments: only their total is checked
             if (static.len(S) == 2 or whole_vectors) and descriptors[q][D_KIND] != MPP_EMPTY and states[q][4] != n:
@@ -1086,10 +1115,10 @@ class MPU[S, dtype]:
     @staticmethod
     def _addend_range(mpp: MPP[S, dtype]) -> Tuple[int, int]:
         # This compute party's rows of the MPA (as the partitions hold them) its partition adds into: its rows of the
-        # cohort, a column's segment; a 1-dim MPP that is not transposed adds its whole vector (a held row, as before)
+        # cohort, a column's segment; a held row adds its whole vector (_is_held_row: by the ratios, M-MP-11)
         if mpp.is_empty():
             return 0, 0
-        if static.len(S) == 1 and not mpp._transposed:
+        if static.len(S) == 1 and _is_held_row(mpp._ratios):
             return 0, mpp._held_width()
         return mpp.get_relative_indices()
 
@@ -1110,7 +1139,7 @@ class MPU[S, dtype]:
         masked = List[Ciphertext]()
         offset = 0
         for q in range(len(parts)):
-            start = 0 if static.len(S) == 1 and not mpp._transposed else offset
+            start = 0 if static.len(S) == 1 and _is_held_row(mpp._ratios) else offset
             starts.append(start)
             if parts[q]:
                 parts[q]._is_broadcast = True
@@ -1138,7 +1167,7 @@ class MPU[S, dtype]:
         if static.len(S) == 2 and mpp._transposed:
             mpa_float = (mpa.T * mpp.join()).T
         else:
-            mpa_float = mpa * mpp.join()
+            mpa_float = MPU[S, dtype]._in_vector_storage(mpa) * mpp.join()
         
         return MPA[S, dtype]._from_parts(
             mpa._mpc,
@@ -1387,7 +1416,16 @@ class MPU[S, dtype]:
         # where a party cuts (H-60; the result's columns are the aggregate's)
         may_be_diagonal = False
         cut = False
-        with mpp.partition_aligner(ALIGN_ENCRYPT) as aligner:
+        # The aligner's round, taken here: a cohort whose partitions are encrypted in different layouts at different
+        # compute parties multiplied each by its own layout's kernel, whose collective steps differ, and the parties hung
+        # (M-MP-49). Its partitions that are not row-wise switch to row-wise storage first, in one counted switch among
+        # the compute parties (MPP._row_wise_partitions, kept by U), and the product then takes the route of an
+        # encrypted row-wise cohort. Every such cohort has that plan: no refusal. A cohort in one layout makes the one
+        # round it made before
+        descriptors = mpc.comms.collect(_partition_descriptor(mpp))
+        if not _encrypted_layout(descriptors)[2]:
+            descriptors = mpp._row_wise_partitions(descriptors)
+        with mpp.partition_aligner(ALIGN_ENCRYPT, descriptors) as aligner:
             # A diagonal Dm stays diagonal only where every party that multiplies holds its partition encrypted row-wise
             # for the product (M3 v01, whatever its row count) or diagonal-wise (below); else it is converted once among
             # the compute parties and kept (the user, 2026-12-12: "U @ Dm converts unless all encrypted"). A party in
