@@ -26,13 +26,13 @@ The compute parties' partitions may differ in size, and a party may hold no rows
 
 ## Mixed cohorts
 
-- The compute parties may also hold their partitions differently: some in the clear and others encrypted (a *mixed cohort*, for example after `encrypt()` at some of them only), or some semi-encrypted with different blocks (the result of `A @ B.T` in the clear).
+- The compute parties may also hold their partitions differently: some in the clear and others encrypted (a *mixed cohort*, for example after `encrypt(parties=[1])`), or some semi-encrypted with different blocks (the result of `A @ B.T` in the clear).
 - Element-wise operations, powers, matrix products and sums handle any mix.
 - Element-wise operations, powers, products with a plaintext matrix and sums within the partitions keep each party's own representation: a partition in the clear gives a result in the clear, an encrypted one an encrypted result.
 - Sums across the partitions give a row the hub holds encrypted (see below).
 - Products of two secret MPPs (`A.T @ B`, `A @ B.T`) encrypt the partitions in the clear of a mixed factor for the product, by public-key encryption; their results are encrypted.
 - A product refreshes its encrypted operands, and each refresh is a council among the compute parties, so operations that may refresh (multiplications, powers, products) first agree on how every party holds its partition, in one round among the compute parties; a party that holds no encryption then runs the others' HE steps on placeholders.
-- Element-wise sums and differences (`+`, `-`) of partitions of equal size need no round. They need every compute party to hold its two partitions in the same layouts as the other compute parties: library calls made alike at every party keep that, and a program's own per-party code (an encoding, a transpose, a partition built differently at some parties) must keep it too.
+- Element-wise sums and differences (`+`, `-`) of two MPPs whose partitions are of equal size take that round only where both may be held encrypted, or where the second is a single column that may be. Every party keeps track of which MPPs may be, so construct an MPP from the same kind of value at every compute party, and call `.encrypt()` at every party, the trusted dealer included, with `parties=[...]` where only some compute parties encrypt. An MPP marked differently at different parties makes such a sum hang in a release build and raise `ValueError` in a debug build.
 - A diagonal-encoded partition is stored by its diagonals, not by rows, so an operation that would pad it to the most rows or cut it back at unequal ratios raises `NotImplementedError` at every compute party instead.
 
 ## One-dimensional MPPs and sums
@@ -126,7 +126,7 @@ The compute parties agree on how they hold their partitions in one round, and ea
 
 | Method | Description |
 |---|---|
-| `.encrypt()` | Encrypt local plaintext to ciphertext: row-wise, or column-wise when the MPP is lazily transposed (the same layout at every party, whatever the partitions' shapes) |
+| `.encrypt(parties=None)` | Encrypt local plaintext to ciphertext: row-wise, or column-wise when the MPP is lazily transposed (the same layout at every party, whatever the partitions' shapes). Call it at every party; `parties` lists the compute parties that encrypt (all of them by default) |
 | `.reveal()` | Reveal with secure aggregation to all parties |
 | `.reveal_local()` | This compute party's own partition, decrypted to it alone: no other party learns it. Call it at every compute party, since each takes part in the decryption whatever it holds (in the clear, encrypted, empty). A semi-encrypted partition's blocks (from `A @ B.T`) are its holder's. CP0 gets its placeholder |
 | `.level()` | Minimum encryption level |

@@ -81,7 +81,7 @@ All standard arithmetic and comparison operators are supported. They dispatch to
 |---|---|
 | `.reveal()` | Reveal all data with secure aggregation |
 | `.reveal_local()` | This compute party's own data: its partition (partition mode, as `MPP.reveal_local`) or its share (additive mode, as `MPA.reveal_local`), decrypted to it alone; call it at every compute party |
-| `.encrypt()` | Encrypt plaintext data |
+| `.encrypt(parties=None)` | Encrypt plaintext data. Partition mode: `MPP.encrypt`, `parties` included; additive mode takes no `parties` (`ValueError`) |
 | `.level()` | Current HE noise-growth level |
 | `.sum(axis)` | Sum along an axis; across the partitions the result is in additive mode. See [Sums](#sums) |
 | `.dot(axis)` | Additive mode: `MPA.dot`. Partition mode: `MPP.dot`, `(x * x)` summed as `MPP.sum` sums (across the partitions a row held by the hub, not additive shares) |
