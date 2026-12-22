@@ -4,9 +4,7 @@
 
 ## What is Sequre?
 
-Sequre is a Python-like language and compiler for secure computation. You write an algorithm once, and the parties
-that hold the data run it together without showing one another their inputs. Shechi, Sequre's multiparty homomorphic
-encryption (MHE) layer, takes the same code to large datasets that are spread across those parties.
+Sequre (with Shechi) is a Python-like language and compiler for secure computation that enables rapid development of Secure Multiparty Computation and Multiparty Homomorphic Encryption protocols, letting private data owners build and run secure distributed algorithms without disclosing their inputs.
 
 Programs compile to native machine code via [Codon](https://github.com/exaloop/codon), with no interpreter at run
 time.
@@ -145,20 +143,20 @@ random stream that all parties share. In a real deployment each party loads data
 
 ## Citations
 
-- **Decor** (IEEE S&P 2026):  
-  Smajlović H, Sheng K, Antonopoulos T, Piskac R, Cho H.  
-  [Decor: Delegated Computation on Randomness for Secure Evaluation of Nonlinear Functions.](https://www.computer.org/csdl/proceedings-article/sp/2026/606500d301/2hBEtaZLbXO)  
-  *IEEE Symposium on Security and Privacy*, 2026.
+- **Sequre** (Genome Biology 2023):  
+  Smajlović H, Shajii A, Berger B, Cho H, Numanagić I.  
+  [Sequre: a high-performance framework for secure multiparty computation enables biomedical data sharing.](https://link.springer.com/article/10.1186/s13059-022-02841-5)  
+  *Genome Biology*, 2023.
 
 - **Shechi** (USENIX Security 2025):  
   Smajlović H, Froelicher D, Shajii A, Berger B, Cho H, Numanagić I.  
   [Shechi: a secure distributed computation compiler based on multiparty homomorphic encryption.](https://dl.acm.org/doi/10.5555/3766078.3766473)  
   *34th USENIX Security Symposium*, 2025.
 
-- **Sequre** (Genome Biology 2023):  
-  Smajlović H, Shajii A, Berger B, Cho H, Numanagić I.  
-  [Sequre: a high-performance framework for secure multiparty computation enables biomedical data sharing.](https://link.springer.com/article/10.1186/s13059-022-02841-5)  
-  *Genome Biology*, 2023.
+- **Decor** (IEEE S&P 2026):  
+  Smajlović H, Sheng K, Antonopoulos T, Piskac R, Cho H.  
+  [Decor: Delegated Computation on Randomness for Secure Evaluation of Nonlinear Functions.](https://www.computer.org/csdl/proceedings-article/sp/2026/606500d301/2hBEtaZLbXO)  
+  *IEEE Symposium on Security and Privacy*, 2026.
 
 ## Acknowledgements
 
