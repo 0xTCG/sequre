@@ -9,7 +9,7 @@ from sequre.mpc.env import MPCEnv
 from sequre.types.ciphertensor import Ciphertensor, MATMUL_TNT
 from sequre.types.multiparty_aggregate import MPA
 from sequre.stdlib.builtin import maximum_axis
-from sequre.utils.testing import assert_eq, assert_eq_approx, same_at_every_party
+from sequre.utils.testing import assert_eq, assert_eq_approx, assert_leq, same_at_every_party
 from sequre.utils.utils import random_floats, random_ints
 
 from internal.gc import sizeof
@@ -17,7 +17,7 @@ from internal.gc import sizeof
 from sequre.types.utils import double_to_fp, fp_to_double
 from sequre.constants import MPC_MODULUS_BITS, mpc_uint, ENC_ROW, ENC_COL, ENC_DIAG
 
-from multiparty_testing import cohort_matrix, assert_parties_in_step, column, with_columns
+from multiparty_testing import cohort_matrix, assert_parties_in_step, column, with_columns, errors_to_largest
 
 
 def test_mpa_getitem(mpa_a, raw_a):
@@ -659,6 +659,14 @@ def test_mpa_encrypted_products_layouts(mpc):
             assert_eq(f"CP{mpc.pid}:\t{label}: {'column' if layouts[i][0] else 'row'}-wise", flags, layouts[i])
             assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, pairs[i][1], error=0.02)
             assert_eq(f"CP{mpc.pid}:\t{label}: an aggregate the same at every compute party", same, True)
+            if i == 1 or i == 5 or i == 7:
+                # G's transposed storage (diagonal 0 not moved, the others by masked moves): the rows' products with
+                # the two kinds at one scale (M-LAT-06; at the parent Lattigo's residual, a bias of about 1e-5 of the
+                # values). The wide result's conversion to row-wise adds noise of its own, which the bias leaves out
+                worst, bias = errors_to_largest(revealed, pairs[i][1])
+                if i != 7:
+                    assert_leq(f"CP{mpc.pid}:\t{label}: the largest error within 4e-06 of the largest value", worst, 4e-6)
+                assert_leq(f"CP{mpc.pid}:\t{label}: the mean signed relative error within 3e-06", abs(bias), 3e-6)
     # A diagonal-encoded factor at the bootstrap level: the first product on the transposes refreshes it in its
     # storage, so the next one does not bootstrap it again (review c32-r7-2); its value and copies intact
     low = _aggregate_only(mpc, share_g, ENC_DIAG)
@@ -717,6 +725,53 @@ def test_mpa_encrypted_products_layouts(mpc):
         assert_eq(f"CP{mpc.pid}:\t{label}: the share refreshed in its storage", refreshed, True)
         assert_eq_approx(f"CP{mpc.pid}:\t{label}", revealed, raw_g @ raw_t, error=0.02)
         assert_eq_approx(f"CP{mpc.pid}:\t{label}: the factor's value", revealed_low, raw_g, error=0.02)
+    # A broadcast factor at the bootstrap level @ encrypted shares at other levels at the parties (CP2's alone a level
+    # above the bootstrap level): the parties plan the kernel's moves apart (M-LAT-06), and the factor's refreshes stay
+    # in step (review c37-r2-1: a refreshed copy reused for the moved products bootstrapped it fewer times at one party,
+    # a ValueError in debug builds, a segmentation fault in release builds)
+    tall_g = array([[float((i * 7 + j * 5 + 3) % 11) * 0.25 + 0.125 for j in range(3)] for i in range(6)])
+    tall_e = array([[float((i * 7 + j * 5 + 6) % 11) * 0.25 + 0.125 for j in range(3)] for i in range(6)])
+    # CP1's share the values, the others' zeros: the aggregate is their sum
+    lazy_low = _aggregate_only(mpc, tall_g if mpc.pid <= 1 else zeros((6, 3)), ENC_DIAG).T
+    if mpc.pid:
+        lazy_low._aggregate._data = mpc.mhe.drop_level(lazy_low._aggregate._data, mpc.mhe.bootstrap_min_level)
+    shares_apart = MPA(mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, tall_e if mpc.pid == 1 else zeros((6, 3)), encoding=ENC_DIAG)) if mpc.pid else MPA(mpc, zeros((6, 3)))
+    if mpc.pid == 2:
+        shares_apart._encryption._data = mpc.mhe.drop_level(shares_apart._encryption._data, mpc.mhe.bootstrap_min_level + 1)
+    label = "MPA aggregate 6 x 3 diagonal-encoded at the bootstrap level, lazily transposed, @ encrypted shares 6 x 3 diagonal-encoded, CP2's a level above the bootstrap level"
+    z = lazy_low @ shares_apart
+    revealed = z.reveal()
+    assert_parties_in_step(mpc, label)
+    if mpc.pid:
+        worst, bias = errors_to_largest(revealed, tall_g.T @ tall_e)
+        assert_leq(f"CP{mpc.pid}:\t{label}: the largest error within 4e-06 of the largest value", worst, 4e-6)
+    # A chain of diagonal products, (A @ B) @ C: the first product's diagonals leave at two scales, and the second
+    # moves C's diagonals onto the scales their terms need (M-LAT-06; review c37-r2-2: 3.2e-05 of the largest value,
+    # one sign, with the moves' factor alone, 6.7e-05 at the parent)
+    wide_b = array([[float((i * 7 + j * 5 + 6) % 11) * 0.25 + 0.125 for j in range(6)] for i in range(3)])
+    square_c = array([[float((i * 7 + j * 5 + 9) % 11) * 0.25 + 0.125 for j in range(6)] for i in range(6)])
+    label = "MPA (aggregate 6 x 3 @ aggregate 3 x 6) @ aggregate 6 x 6, all diagonal-encoded"
+    first = _aggregate_only(mpc, tall_g if mpc.pid <= 1 else zeros((6, 3)), ENC_DIAG)
+    second = _aggregate_only(mpc, wide_b if mpc.pid <= 1 else zeros((3, 6)), ENC_DIAG)
+    third = _aggregate_only(mpc, square_c if mpc.pid <= 1 else zeros((6, 6)), ENC_DIAG)
+    chained = (first @ second) @ third
+    revealed = chained.reveal()
+    assert_parties_in_step(mpc, label)
+    if mpc.pid:
+        worst, bias = errors_to_largest(revealed, (tall_g @ wide_b) @ square_c)
+        assert_leq(f"CP{mpc.pid}:\t{label}: the largest error within 4e-06 of the largest value", worst, 4e-6)
+        assert_leq(f"CP{mpc.pid}:\t{label}: the mean signed relative error within 3e-06", abs(bias), 3e-6)
+    # A product's result times its transpose: X's diagonals that end at one level leave at one scale (M-LAT-06; review
+    # c37-r3-2: two scales a rescale's ratio apart, 3.9e-05 of the largest value, 9.6e-05 at the parent)
+    label = "MPA X @ X.T, X = aggregate 6 x 3 @ aggregate 3 x 6, all diagonal-encoded"
+    product = first @ second
+    squared = product @ product.T
+    revealed = squared.reveal()
+    assert_parties_in_step(mpc, label)
+    if mpc.pid:
+        value = tall_g @ wide_b
+        worst, bias = errors_to_largest(revealed, value @ value.T)
+        assert_leq(f"CP{mpc.pid}:\t{label}: the largest error within 4e-06 of the largest value", worst, 4e-6)
     # Each product counted once, at the compute parties, on every route (review c32-r7-3), and a mismatch raising at
     # every party, with the factors' own shapes at the compute parties (c32-r7-4; CP0 multiplies in the clear)
     routes = ("M3 v01 on the transposes", "the conversion", "a column-wise by a row-wise factor", "two diagonal-encoded factors")

@@ -10,7 +10,7 @@ from numpy import array, zeros, identity
 from pickler import pickle, unpickle
 from patch import argmin
 
-from sequre.lattiseq.ckks import Ciphertext, Plaintext, new_plaintext
+from sequre.lattiseq.ckks import Ciphertext, Plaintext, new_plaintext, CKKS_SCALE_REL_TOL, CKKS_MOVE_MIN_FACTOR
 from sequre.utils.utils import one_hot_vector
 from sequre.constants import (
     HE_MUL_COST_ESTIMATE, HE_ROT_COST_ESTIMATE,
@@ -1078,8 +1078,20 @@ class Ciphertensor[ctype]:
             self._irotate_rows(mpc, step)
         return self
 
-    def _irotate_rows(self, mpc, step: int):
-        # Every stored row of n = shape[-1] values rotated left by 0 < step < n
+    def _irotate_onto(self, mpc, step: int, scale: float):
+        # irotate of a vector or row-wise matrix whose rotation is a masked move (Ciphertensor._plan_moves), the masks
+        # encoded so that every ciphertext ends at scale instead of its scale times S (the scale plan's: M-LAT-06,
+        # review c37-r4-5). CP0 holds placeholders and does no HE.
+        if mpc.pid == 0 or not self._data:
+            return self
+        assert not self._diagonal_contiguous and not (self.ndim > 1 and self._transposed), "Ciphertensor: a rotation onto a scale takes a vector or a row-wise matrix"
+        n = self.actual_shape[-1]
+        self._irotate_rows(mpc, ((step % n) + n) % n, scale)
+        return self
+
+    def _irotate_rows(self, mpc, step: int, scale: float = 0.0):
+        # Every stored row of n = shape[-1] values rotated left by 0 < step < n; with scale, a masked move whose masks
+        # leave every ciphertext at it (_irotate_onto)
         if isinstance(ctype, Plaintext):
             compile_error("Not implemented yet: rotating a plaintext tensor")
 
@@ -1088,6 +1100,7 @@ class Ciphertensor[ctype]:
         chunk = (n + slots - 1) // slots
         rows = len(self._data) // chunk
 
+        assert scale == 0.0 or not (n == slots or (n % slots == 0 and step % slots == 0)), "Ciphertensor: a rotation onto a scale must be a masked move"
         if n == slots:
             # One full ciphertext per row: one rotation each
             Ciphertensor._rotate_slots(mpc, self._data, step)
@@ -1104,7 +1117,7 @@ class Ciphertensor[ctype]:
             # the rows
             moves = [(0, step, n, 0), (0, 0, step, n - step)]
             sources = [[self._data[r * chunk:(r + 1) * chunk]] for r in range(rows)]
-            self._data = Ciphertensor._flatten(Ciphertensor._move_rows(mpc, sources, n, moves, chunk, self._is_broadcast))
+            self._data = Ciphertensor._flatten(Ciphertensor._move_rows(mpc, sources, n, moves, chunk, self._is_broadcast, out_scale=scale))
 
     def _irotate_diagonal(self, mpc, step: int):
         # A wide (or square) matrix M is stored by its diagonals d_k[t] = M[(t + k) % rows][t % cols], t < cols (rows <=
@@ -1672,6 +1685,400 @@ class Ciphertensor[ctype]:
         out = self.via_mpc(mpc, foo, mirrored=self._is_broadcast, agree_with_cp0=False, encoding=encoding, S=Tuple[int, int])
         out._is_broadcast = self._is_broadcast
         return out
+
+    # M-LAT-06: the scale plan of a matrix product's terms. The diagonal kernels add products whose operands come from
+    # masked moves (_move_run multiplies by masks at the default scale S, a refresh then divides by one modulus q) and
+    # from no move, and rotate products by masked moves: two terms of one sum can meet at one level with scales apart (a
+    # rescale's ratio S / q; others where pieces came down through other levels, as in a chain of products), where the
+    # evaluator keeps Lattigo's residual (about the ratio minus 1 of the values: 1e-5 to 1e-4;
+    # Evaluator._mm_match_scales, 4.). The plan simulates every term from its operands' levels and scales (their
+    # refresh, the product, a masked rotation of it, the adds in their order) and, where terms would meet at one level
+    # with scales apart, moves an operand that has a level to spare exactly onto the scale its term needs (an integer
+    # constant and one rescale, local: Evaluator._mm_move_onto, the evaluator's own move of an operand in an addition,
+    # 3.), only where the term keeps its level: no sum loses one; a plaintext operand is encoded again at the scale its
+    # term needs (no level). The sums that end at one level then take one scale where every term of a sum can follow, so
+    # that a result's diagonals at one level meet at one scale where they are added to each other (a fold, a later
+    # product). Where neither operand of a term can move, a product rotated by a masked move takes the scale through the
+    # masks (encoded at the scale the term needs instead of S, no level: _irotate_onto; review c37-r4-5). What keeps the
+    # residual: an unrotated term whose operands are both ciphertexts setting its level (inside the row-wise kernel's
+    # sums; in the diagonal kernels', a sum such a term holds at a scale the level's other sums cannot take, met where
+    # the result's diagonals are added to each other), the adds of a fold of the result's tiles, a sum of two products'
+    # results that left at two scales (A @ B + C @ D), and the sum of an MPA's encrypted shares where the parties, their
+    # shares at different levels, planned apart (review c37-r5-4).
+    # Decided from levels and scales alone, with no collective step: a term with a moved operand holds the same two
+    # refreshes, in the same order, as a product (Ciphertensor.mul), and reuses a refreshed copy only where that keeps
+    # the parties in step (_aligned_product): the parties of per-party operands (an MPA's encrypted shares) may plan
+    # differently. CP0 plans nothing.
+
+    @staticmethod
+    def _plan_refreshed(mpc, level: int, scale: float) -> Tuple[int, float]:
+        # The level and scale MPCMHE.refresh leaves a ciphertext at: the rescale to S divides by the moduli while the
+        # scale stays at or above S / 2 (Evaluator.rescale); one then at or below the bootstrap level is bootstrapped to
+        # the top level at S (the refresh protocol resets the scale)
+        params = mpc.mhe.crypto_params.params
+        default_scale = params.default_scale
+        if scale > default_scale:
+            while level > 0 and scale / float(params.ring_q.modulus[level]) >= default_scale / 2:
+                scale /= float(params.ring_q.modulus[level])
+                level -= 1
+        if level <= mpc.mhe.bootstrap_min_level:
+            level, scale = params.max_level(), default_scale
+        return level, scale
+
+    @staticmethod
+    def _plan_moves(mpc, width: int, step: int) -> bool:
+        # Whether a rotation of vectors of width values by step is a masked move (Ciphertensor._irotate_rows: a rotation
+        # within a ciphertext the vector does not fill)
+        return width != mpc.mhe.crypto_params.params.slots() and ((step % width) + width) % width != 0
+
+    @staticmethod
+    def _plan_rotated(mpc, state: Tuple[int, float], width: int, step: int) -> Tuple[int, float]:
+        # A piece's level and scale after a rotation by step: a masked move refreshes it and multiplies it by masks at S
+        if state[0] < 0 or not Ciphertensor._plan_moves(mpc, width, step):
+            return state
+        level, scale = Ciphertensor._plan_refreshed(mpc, state[0], state[1])
+        return level, scale * mpc.mhe.crypto_params.params.default_scale
+
+    @staticmethod
+    def _plan_term(mpc, x: Tuple[int, float], y: Tuple[int, float], width: int, rotation: int) -> Tuple[int, float]:
+        # A term: the product (at the lower level, the scales multiplied), then rotated by rotation
+        return Ciphertensor._plan_rotated(mpc, (min(x[0], y[0]), x[1] * y[1]), width, rotation)
+
+    @staticmethod
+    def _plan_state[C](piece: Ciphertensor[C]) -> Tuple[int, float]:
+        # The level and scale of every ciphertext of a piece; (-1, 0.0) for a placeholder, an empty piece or ciphertexts
+        # at different levels or scales
+        if not piece._data:
+            return -1, 0.0
+        first = piece._data[0]
+        for c in piece._data:
+            if c._nil_ideal or c.level() != first.level() or c.scale != first.scale:
+                return -1, 0.0
+        return first.level(), first.scale
+
+    @staticmethod
+    def _plan_move(mpc, op: Tuple[int, float], other: Tuple[int, float], width: int, rotation: int, level: int, target: float) -> float:
+        # The scale an operand (op, refreshed) moves onto, one level down (Evaluator._mm_move_onto), for its term with
+        # the other operand to be added at level with the scale target; 0.0 where no move does both. The move multiplies
+        # by round(q * ratio) (q its level's modulus) and divides by q: exact to CKKS_SCALE_REL_TOL from 2^29
+        # (CKKS_MOVE_MIN_FACTOR, Evaluator._mm_can_move_onto); the ratio within a factor of 2 of 1, and not 1.
+        if op[0] - 1 <= mpc.mhe.bootstrap_min_level:
+            return 0.0
+        dropped = Ciphertensor._plan_term(mpc, (op[0] - 1, op[1]), other, width, rotation)
+        if dropped[0] != level:
+            return 0.0
+        ratio = target / dropped[1]
+        modulus = float(mpc.mhe.crypto_params.params.ring_q.modulus[op[0]])
+        if not (0.5 < ratio < 2.0) or Ciphertensor._same_scale(ratio, 1.0) or modulus * ratio < CKKS_MOVE_MIN_FACTOR:
+            return 0.0
+        moved = Ciphertensor._plan_term(mpc, (op[0] - 1, op[1] * ratio), other, width, rotation)
+        if moved[0] != level or not Ciphertensor._same_scale(moved[1], target):
+            return 0.0
+        return op[1] * ratio
+
+    @staticmethod
+    def _plan_plain_move(mpc, plain: Tuple[int, float], other: Tuple[int, float], width: int, rotation: int, level: int, target: float) -> float:
+        # The scale a plaintext operand is encoded again at (at its own level: Ciphertensor._reencoded), for its term
+        # with the other operand to be added at level with the scale target; 0.0 where none does both. The ratio
+        # within a factor of 2 of 1, and not 1.
+        term = Ciphertensor._plan_term(mpc, plain, other, width, rotation)
+        if term[0] != level:
+            return 0.0
+        ratio = target / term[1]
+        if not (0.5 < ratio < 2.0) or Ciphertensor._same_scale(ratio, 1.0):
+            return 0.0
+        moved = Ciphertensor._plan_term(mpc, (plain[0], plain[1] * ratio), other, width, rotation)
+        if moved[0] != level or not Ciphertensor._same_scale(moved[1], target):
+            return 0.0
+        return plain[1] * ratio
+
+    @staticmethod
+    def _plan_moves_onto(mpc, xs: List[Tuple[int, float]], ys: List[Tuple[int, float]], y_ciphertext: bool, width: int, term: Tuple[int, int, int, int], level: int, target: float) -> Tuple[float, float]:
+        # The scales a term's x and y move onto (0.0: as they are) to be added at level with the scale target: x moves
+        # where it can, else y (a ciphertext moves, a plaintext is encoded again), else the product's masked rotation
+        # takes the target through its masks ((0.0, -1.0): Ciphertensor._irotate_onto); (0.0, 0.0) where none can
+        xi, yj, rotation, _ = term
+        on_x = Ciphertensor._plan_move(mpc, xs[xi], ys[yj], width, rotation, level, target)
+        if on_x > 0.0:
+            return on_x, 0.0
+        if y_ciphertext:
+            on_y = Ciphertensor._plan_move(mpc, ys[yj], xs[xi], width, rotation, level, target)
+        else:
+            on_y = Ciphertensor._plan_plain_move(mpc, ys[yj], xs[xi], width, rotation, level, target)
+        if on_y > 0.0:
+            return 0.0, on_y
+        if Ciphertensor._plan_moves(mpc, width, rotation):
+            # The masks at target over the refreshed product's scale instead of S (review c37-r4-5)
+            unmoved = Ciphertensor._plan_term(mpc, xs[xi], ys[yj], width, rotation)
+            ratio = target / unmoved[1]
+            if unmoved[0] == level and 0.5 < ratio < 2.0 and not Ciphertensor._same_scale(ratio, 1.0):
+                return 0.0, -1.0
+        return 0.0, 0.0
+
+    @staticmethod
+    def _plan_sum_onto(mpc, xs: List[Tuple[int, float]], ys: List[Tuple[int, float]], y_ciphertext: bool, width: int, terms: List[Tuple[int, int, int, int]], plan: List[Tuple[float, float, int, float]], members: List[int], level: int, target: float) -> List[Tuple[float, float, int, float]]:
+        # The plans of a sum's terms at level (members) with every one at the scale target: as planned, as it is, or
+        # moved onto it; empty where one cannot
+        out = List[Tuple[float, float, int, float]](len(members))
+        for u in members:
+            if Ciphertensor._same_scale(plan[u][3], target):
+                out.append(plan[u])
+                continue
+            xi, yj, rotation, _ = terms[u]
+            plain = Ciphertensor._plan_term(mpc, xs[xi], ys[yj], width, rotation)
+            if plain[0] == level and Ciphertensor._same_scale(plain[1], target):
+                out.append((0.0, 0.0, level, target))
+                continue
+            on = Ciphertensor._plan_moves_onto(mpc, xs, ys, y_ciphertext, width, terms[u], level, target)
+            if on[0] != 0.0 or on[1] != 0.0:
+                out.append((on[0], on[1], level, target))
+            else:
+                return List[Tuple[float, float, int, float]]()
+        return out
+
+    @staticmethod
+    def _plan_products(mpc, x_states: List[Tuple[int, float]], x_ciphertext: bool, y_states: List[Tuple[int, float]], y_ciphertext: bool, width: int, terms: List[Tuple[int, int, int, int]]) -> List[Tuple[float, float, int, float]]:
+        # The plan of a kernel whose x pieces are ciphertexts (their levels and scales as the products meet them, before
+        # their refresh; no plan for plaintext x pieces) and whose y pieces are ciphertexts or, without y_ciphertext,
+        # plaintexts (encoded again at the scale their term needs), all width values wide. terms: (x piece, y piece,
+        # left rotation of the product, sum) in the order they are added; each product refreshes its ciphertext operands
+        # (refreshed pieces stay as they are). Returns for each term the scales its x and its y move onto after their
+        # refresh (0.0: as they are; -1.0 for y: the product's masked rotation takes the scale through its masks) and
+        # the level and scale it is added at (-1, 0.0 where nothing was planned: CP0, a placeholder).
+        #
+        # A term meets its sum at one level when it is at the lowest level of the sum's terms before it (the first there
+        # sets the sum's scale: the sum so far moves onto it exactly, Evaluator._mm_match_scales, 3.; a term above it
+        # moves onto the sum). The terms that meet at one level with scales less than a factor of 2 apart (from 2 an add
+        # multiplies by the nearest integer) take one scale: the one that leaves the fewest off the scale the sum then
+        # declares (an add keeps the larger scale: a term that cannot move above the target sets it), then needs the
+        # fewest masks taking the scale (review c37-r4-5: an operand's move first, it can save a bootstrap), then the
+        # fewest moves, then the one the kernel took at that level first. Last, the sums that end at one level take
+        # the scale the most of them can take with every term (then with the fewest masks and moves), where they can.
+        n = len(terms)
+        plan = [(0.0, 0.0, -1, 0.0) for _ in range(n)]
+        if mpc.pid == 0 or not n or not x_ciphertext:
+            return plan
+        for state in x_states + y_states:
+            if state[0] < 0:
+                return plan
+        xs = [Ciphertensor._plan_refreshed(mpc, state[0], state[1]) for state in x_states]
+        ys = [(Ciphertensor._plan_refreshed(mpc, state[0], state[1]) if y_ciphertext else state) for state in y_states]
+
+        lowest = Dict[int, int]()
+        groups = Dict[Tuple[int, int], List[int]]()
+        keys = List[Tuple[int, int]]()
+        for t in range(n):
+            xi, yj, rotation, s = terms[t]
+            level, scale = Ciphertensor._plan_term(mpc, xs[xi], ys[yj], width, rotation)
+            plan[t] = (0.0, 0.0, level, scale)
+            if s not in lowest or level < lowest[s]:
+                lowest[s] = level
+                groups[(s, level)] = [t]
+                keys.append((s, level))
+            elif level == lowest[s]:
+                groups[(s, level)].append(t)
+
+        level_target = Dict[int, float]()
+        for key in keys:
+            members = groups[key]
+            level = key[1]
+            taken = [False for _ in range(len(members))]
+            for a in range(len(members)):
+                if taken[a]:
+                    continue
+                base = plan[members[a]][3]
+                cluster = List[int]()
+                scales = List[float]()
+                for b in range(a, len(members)):
+                    scale = plan[members[b]][3]
+                    if not taken[b] and max(scale, base) < 2.0 * min(scale, base):
+                        taken[b] = True
+                        cluster.append(members[b])
+                        if all(not Ciphertensor._same_scale(scale, c) for c in scales):
+                            scales.append(scale)
+                if len(scales) < 2:
+                    if level not in level_target:
+                        level_target[level] = base
+                    continue
+                candidates = ([level_target[level]] if level in level_target else List[float]()) + scales
+                best_target, best_apart, best_moves = 0.0, n + 1, (n + 2) * (n + 2)
+                for target in candidates:
+                    # The terms at the target after the moves, and the scales of those that cannot reach it: the sum
+                    # declares the largest, and every term off it is apart (review c37-r3-1)
+                    moves, at_target = 0, 0
+                    left = List[float]()
+                    for u in cluster:
+                        if Ciphertensor._same_scale(plan[u][3], target):
+                            at_target += 1
+                        else:
+                            on = Ciphertensor._plan_moves_onto(mpc, xs, ys, y_ciphertext, width, terms[u], level, target)
+                            if on[0] != 0.0 or on[1] != 0.0:
+                                # a term the masks take counts as more than every move (fewer masks first)
+                                moves += (n + 1) if on[1] < 0.0 else 1
+                                at_target += 1
+                            else:
+                                left.append(plan[u][3])
+                    declared = target
+                    for scale in left:
+                        declared = max(declared, scale)
+                    apart = 0 if Ciphertensor._same_scale(declared, target) else at_target
+                    for scale in left:
+                        if not Ciphertensor._same_scale(scale, declared):
+                            apart += 1
+                    if apart < best_apart or (apart == best_apart and moves < best_moves):
+                        best_target, best_apart, best_moves = target, apart, moves
+                for u in cluster:
+                    if not Ciphertensor._same_scale(plan[u][3], best_target):
+                        on = Ciphertensor._plan_moves_onto(mpc, xs, ys, y_ciphertext, width, terms[u], level, best_target)
+                        if on[0] != 0.0 or on[1] != 0.0:
+                            plan[u] = (on[0], on[1], level, best_target)
+                if level not in level_target:
+                    level_target[level] = best_target
+
+        # One scale per level (review c37-r3-2): the sums that end at one level leave at one scale where every term of
+        # a sum can take it, so that the result's pieces there meet at one scale where they are added to each other (a
+        # fold, a later product, an add). A sum leaves at the largest scale of its terms at its last level.
+        ends = Dict[int, List[int]]()
+        for s in lowest:
+            ends.setdefault(lowest[s], List[int]()).append(s)
+        for level in ends:
+            sums_at = ends[level]
+            if len(sums_at) < 2:
+                continue
+            leaving = List[float]()
+            for s in sums_at:
+                top = 0.0
+                for u in groups[(s, level)]:
+                    top = max(top, plan[u][3])
+                if all(not Ciphertensor._same_scale(top, c) for c in leaving):
+                    leaving.append(top)
+            if len(leaving) < 2:
+                continue
+            best_scale, best_count, best_moves = 0.0, 0, (n + 2) * (n + 2)
+            for target in leaving:
+                count, moves = 0, 0
+                for s in sums_at:
+                    moved = Ciphertensor._plan_sum_onto(mpc, xs, ys, y_ciphertext, width, terms, plan, groups[(s, level)], level, target)
+                    if moved:
+                        count += 1
+                        for entry in moved:
+                            if entry[0] != 0.0 or entry[1] != 0.0:
+                                moves += (n + 1) if entry[1] < 0.0 else 1
+                    else:
+                        # a sum that cannot follow but already leaves at the target counts for it (review c37-r4-1)
+                        top = 0.0
+                        for u in groups[(s, level)]:
+                            top = max(top, plan[u][3])
+                        if Ciphertensor._same_scale(top, target):
+                            count += 1
+                if count > best_count or (count == best_count and moves < best_moves):
+                    best_scale, best_count, best_moves = target, count, moves
+            for s in sums_at:
+                members = groups[(s, level)]
+                moved = Ciphertensor._plan_sum_onto(mpc, xs, ys, y_ciphertext, width, terms, plan, members, level, best_scale)
+                for k in range(len(moved)):
+                    plan[members[k]] = moved[k]
+        return plan
+
+    @staticmethod
+    def _same_scale(a: float, b: float) -> bool:
+        return abs(a / b - 1.0) <= CKKS_SCALE_REL_TOL
+
+    @staticmethod
+    def _move_onto(mpc, x: Ciphertensor[Ciphertext], scale: float):
+        # Local: every ciphertext moved exactly onto scale, one level down (Evaluator._mm_move_onto)
+        evaluator = mpc.mhe.crypto_params.evaluator
+        for i in range(len(x._data)):
+            x._data[i] = evaluator._mm_move_onto(x._data[i], scale)
+        mpc.mhe.stats.secure_rescale_count += len(x._data)
+
+    @staticmethod
+    def _reencoded(mpc, piece: Ciphertensor[Plaintext], scale: float) -> Ciphertensor[Plaintext]:
+        # Local: a copy of a plaintext piece encoded again at scale, at its level (its values decoded): a plaintext
+        # takes any scale without a level
+        params = mpc.mhe.crypto_params.params
+        encoder = mpc.mhe.crypto_params.encoder
+        out = piece.copy(shallow=True)
+        data = List[Plaintext](len(piece._data))
+        for plaintext in piece._data:
+            values = encoder.decode(plaintext, params.log_slots)
+            encoded = new_plaintext(params, plaintext.level(), scale)
+            encoder.encode([complex(v.real, 0.0) for v in values], encoded, params.log_slots)
+            data.append(encoded)
+        out._data = data
+        return out
+
+    @staticmethod
+    def _aligned_product[Y](mpc, x: Ciphertensor[Ciphertext], y: Ciphertensor[Y], moves: Tuple[float, float, int, float], key: int, bases: Dict[int, Ciphertensor[Ciphertext]]) -> Ciphertensor[Ciphertext]:
+        # x.mul(mpc, y) with the plan's moves of x and of y, holding the product's two refreshes in its order (a copy of
+        # x, then y in place). A piece of x that moves keeps its refreshed copy for its next moves: one at the bootstrap
+        # level is bootstrapped once for all of them (each product bootstraps its own copy otherwise). Only where the
+        # plan is the same at every compute party or x's refresh is a council: a broadcast x is bootstrapped without
+        # one, by each party whose copy is due, so with a y that differs between the parties (their plans may too) the
+        # copy would change the number of bootstraps at some parties only.
+        reuse = moves[0] > 0.0 and (not x._is_broadcast or Ciphertensor._operand_broadcast(y))
+        if reuse and key in bases:
+            xo = bases[key].copy()
+        else:
+            xo = x.copy()
+        mpc.mhe.refresh(xo._data, x._is_broadcast)
+        if reuse and key not in bases:
+            bases[key] = xo.copy()
+        if moves[0] > 0.0:
+            Ciphertensor._move_onto(mpc, xo, moves[0])
+        yo = y
+        if isinstance(Y, Ciphertext):
+            mpc.mhe.refresh(y._data, y._is_broadcast)
+            if moves[1] > 0.0:
+                yo = y.copy()
+                Ciphertensor._move_onto(mpc, yo, moves[1])
+        elif isinstance(Y, Plaintext):
+            if moves[1] > 0.0:
+                yo = Ciphertensor._reencoded(mpc, y, moves[1])
+        return xo.imul(mpc, yo, no_refresh=True)
+
+    @staticmethod
+    def _run_products[X, Y](mpc, x_bases: List[Ciphertensor[X]], x_pieces: List[Tuple[int, int]], ys: List[Ciphertensor[Y]], terms: List[Tuple[int, int, int, int]], plan: List[Tuple[float, float, int, float]], n_sums: int):
+        # The terms in their order: each product (with the plan's moves), rotated left (onto the plan's scale where its
+        # masks take it), added into its sum. x piece k is
+        # x_bases[x_pieces[k][0]] rotated left by x_pieces[k][1], made at its first term and dropped after its last (one
+        # rotated piece held at a time where the terms take the pieces in order). Returns the sums.
+        last_use = Dict[int, int]()
+        for t in range(len(terms)):
+            last_use[terms[t][0]] = t
+        rotated = Dict[int, Ciphertensor[X]]()
+        sums = {}
+        if isinstance(X, Ciphertext):
+            bases = Dict[int, Ciphertensor[Ciphertext]]()
+        for t in range(len(terms)):
+            xi, yj, rotation, s = terms[t]
+            b, pre = x_pieces[xi]
+            x = x_bases[b]
+            if pre:
+                if xi not in rotated:
+                    rotated[xi] = x_bases[b].rotate(mpc, pre)
+                x = rotated[xi]
+            if isinstance(X, Ciphertext):
+                if plan[t][0] > 0.0 or plan[t][1] > 0.0:
+                    partial = Ciphertensor._aligned_product(mpc, x, ys[yj], plan[t], xi, bases)
+                else:
+                    partial = x.mul(mpc, ys[yj])
+                if last_use[xi] == t and xi in bases:
+                    bases.pop(xi)
+            else:
+                partial = x.mul(mpc, ys[yj])
+            if last_use[xi] == t and xi in rotated:
+                rotated.pop(xi)
+            if rotation:
+                if plan[t][1] < 0.0:
+                    partial._irotate_onto(mpc, rotation, plan[t][3])
+                else:
+                    partial.irotate(mpc, rotation)
+            if s in sums:
+                sums[s].iadd(mpc, partial)
+            else:
+                sums[s] = partial
+        return [sums[s] for s in range(n_sums)]
 
     def diagonal_transpose(self, mpc):
         assert self._diagonal_contiguous, "Ciphertensor: diagonal transpose should be called only on diagonal-encoded ciphertensors"
@@ -2703,6 +3110,20 @@ class Ciphertensor[ctype]:
         if isinstance(other_diag, Ciphertensor[Ciphertext]):
             mpc.mhe.refresh(other_diag._data, other_diag._is_broadcast)
 
+        # Row i of the result sums row i times each diagonal d (the row rotated left by d, a plain rotation), in order,
+        # with the scale plan's moves (M-LAT-06: a lazily transposed B's diagonals 1.. are masked moves of its storage,
+        # diagonal 0 is not; a replicated A's rows are masked). The pieces are refreshed: their moves are local.
+        rows = [replicate_self._get_rows_raw(i) for i in range(p)]
+        diags = [other_diag.diagonal(d) for d in range(diag_count)]
+        terms = List[Tuple[int, int, int, int]](p * diag_count)
+        for i in range(p):
+            for d in range(diag_count):
+                terms.append((i, d, 0, i))
+        plan = Ciphertensor._plan_products(mpc, [Ciphertensor._plan_state(r) for r in rows], isinstance(ctype, Ciphertext), [Ciphertensor._plan_state(d) for d in diags], isinstance(other_diag, Ciphertensor[Ciphertext]), width, terms)
+        aligned_rows = Dict[float, Ciphertext]()
+        aligned_diags = Dict[Tuple[int, float], Ciphertext]()
+        aligned_plain = Dict[Tuple[int, float], Plaintext]()
+
         evaluator = mpc.mhe.crypto_params.evaluator
         fold_mask = List[Plaintext]()
         if q < width:
@@ -2710,14 +3131,38 @@ class Ciphertensor[ctype]:
         new_data = List[Ciphertext](p)
         for i in range(p):
             if debug: print(f"CP{mpc.pid}:\tCiphertensor M3 matmul v01: {i + 1}/{p} ...")
-            row = replicate_self._data[i]
-            new_row = [row.copy()]
-            mpc.mhe.imul(new_row, other_diag._data[:1], no_refresh=True)
-            for d in range(1, diag_count):
-                rotated_row = [row.copy()]
-                Ciphertensor._rotate_slots(mpc, rotated_row, d)
-                mpc.mhe.imul(rotated_row, other_diag._data[d:d + 1], no_refresh=True)
-                evaluator.add(new_row[0], rotated_row[0], new_row[0])
+            new_row = List[Ciphertext]()
+            aligned_rows.clear()
+            for d in range(diag_count):
+                moves = plan[i * diag_count + d]
+                row = replicate_self._data[i]
+                if moves[0] > 0.0:
+                    if moves[0] not in aligned_rows:
+                        aligned = rows[i].copy()
+                        Ciphertensor._move_onto(mpc, aligned, moves[0])
+                        aligned_rows[moves[0]] = aligned._data[0]
+                    row = aligned_rows[moves[0]]
+                factor = other_diag._data[d:d + 1]
+                if isinstance(other_diag, Ciphertensor[Ciphertext]):
+                    if moves[1] > 0.0:
+                        if (d, moves[1]) not in aligned_diags:
+                            aligned = diags[d].copy()
+                            Ciphertensor._move_onto(mpc, aligned, moves[1])
+                            aligned_diags[(d, moves[1])] = aligned._data[0]
+                        factor = [aligned_diags[(d, moves[1])]]
+                else:
+                    if moves[1] > 0.0:
+                        if (d, moves[1]) not in aligned_plain:
+                            aligned_plain[(d, moves[1])] = Ciphertensor._reencoded(mpc, diags[d], moves[1])._data[0]
+                        factor = [aligned_plain[(d, moves[1])]]
+                term = [row.copy()]
+                if d:
+                    Ciphertensor._rotate_slots(mpc, term, d)
+                mpc.mhe.imul(term, factor, no_refresh=True)
+                if d:
+                    evaluator.add(new_row[0], term[0], new_row[0])
+                else:
+                    new_row = term
             new_data.append(new_row[0])
 
         # The result is left unrescaled (rescaled lazily by the next multiplication): a rescale leaves a scale close to,
@@ -2790,17 +3235,20 @@ class Ciphertensor[ctype]:
             replicate_self._diagonal_contiguous = True
 
         diag_count = self.shape[0]
-        new_diags = [
-            replicate_self.diagonal(i).mul(mpc, other_t.diagonal(0))
-            for i in range(diag_count)]
-
+        n_factors = min(other_t.shape)
+        # Diagonal (i - j) % diag_count of the result sums A's diagonal i times B^T's diagonal j rotated left by j, the
+        # products with j = 0 first, with the scale plan's moves (M-LAT-06: a lazily transposed operand's diagonals
+        # 1.. are masked moves of its storage, a replicated one's are masked, and the rotations are masked moves)
+        xs = [replicate_self.diagonal(i) for i in range(diag_count)]
+        ys = [other_t.diagonal(j) for j in range(n_factors)]
+        terms = [(i, 0, 0, i) for i in range(diag_count)]
         for i in range(diag_count):
-            if debug:
-                print(f"CP{mpc.pid}:\tCiphertensor M3 matmul v11 (wide): {i + 1}/{diag_count} ...")
-            
-            diag = replicate_self.diagonal(i)
-            for j in range(1, min(other_t.shape)):
-                new_diags[(i - j) % diag_count].iadd(mpc, diag.mul(mpc, other_t.diagonal(j)).irotate(mpc, -j))
+            for j in range(1, n_factors):
+                terms.append((i, j, -j, (i - j) % diag_count))
+        if debug:
+            print(f"CP{mpc.pid}:\tCiphertensor M3 matmul v11 (wide): {len(terms)} products ...")
+        plan = Ciphertensor._plan_products(mpc, [Ciphertensor._plan_state(x) for x in xs], isinstance(ctype, Ciphertext), [Ciphertensor._plan_state(y) for y in ys], isinstance(other_t, Ciphertensor[Ciphertext]), replicate_self.shape[-1], terms)
+        new_diags = Ciphertensor._run_products(mpc, xs, [(i, 0) for i in range(diag_count)], ys, terms, plan, diag_count)
         
         new_data = []
         for diag in new_diags:
@@ -2853,43 +3301,41 @@ class Ciphertensor[ctype]:
             other_t._diagonal_contiguous = True
             
         diag_count = min(self_actual_shape[0], other_actual_shape[1])
-        new_diags = {}
+        n_factors = min(other_t.shape)
+        ys = [other_t.diagonal(j) for j in range(n_factors)]
 
         # B's own orientation decides the accumulation (other._skinny describes the stored matrix, B^T for a lazily
-        # transposed other)
+        # transposed other). Every product is added in the order below, with the scale plan's moves (M-LAT-06: a
+        # lazily transposed operand's diagonals 1.. are masked moves of its storage, replicated and rotated diagonals
+        # are masked, and so are the rotations of the products).
+        # x piece k is A's diagonal x_pieces[k][0] rotated left by x_pieces[k][1]
+        xs = [replicate_self.diagonal(i) for i in range(min(self.shape))]
+        x_pieces = List[Tuple[int, int]]()
+        terms = List[Tuple[int, int, int, int]]()
         if other_actual_shape[0] > other_actual_shape[1]:
+            # Diagonal (i - j) % diag_count takes A's diagonal i times B^T's diagonal j, rotated by that index - i
             for i in range(min(self.shape)):
-                if debug:
-                    print(f"CP{mpc.pid}:\tCiphertensor M3 matmul v11 (tall): {i + 1}/{min(self.shape)} ...")
-                
-                diag = replicate_self.diagonal(i)
-                for j in range(min(other_t.shape)):
+                x_pieces.append((i, 0))
+                for j in range(n_factors):
                     diagonal_idx = (i - j) % diag_count
-                    partial_diag = diag.mul(mpc, other_t.diagonal(j)).irotate(mpc, diagonal_idx - i)
-                    
-                    if diagonal_idx not in new_diags:
-                        new_diags[diagonal_idx] = partial_diag
-                    else:
-                        new_diags[diagonal_idx].iadd(mpc, partial_diag)
-        
+                    terms.append((i, j, diagonal_idx - i, diagonal_idx))
         else:
-            debug_counter = 0
+            # Block b of A's diagonals rotated left by b * min(self.shape), diagonal (i - j + b * min(self.shape)) %
+            # diag_count taking block b's diagonal i times B^T's diagonal j rotated by -j
             for block_idx in range(diag_count // min(self.shape)):
+                block_offset = block_idx * min(self.shape)
                 for i in range(min(self.shape)):
-                    if debug:
-                        debug_counter += 1
-                        print(f"CP{mpc.pid}:\tCiphertensor M3 matmul v11 (tall): Computing diagonal {debug_counter}/{diag_count} ...")
-                    
-                    block_offset = block_idx * min(self.shape)
-                    diag = replicate_self.diagonal(i).rotate(mpc, block_offset)
-                    for j in range(min(other_t.shape)):
-                        diagonal_idx = (i - j + block_offset) % diag_count
-                        partial_diag = diag.mul(mpc, other_t.diagonal(j)).irotate(mpc, -j)
-                        
-                        if diagonal_idx not in new_diags:
-                            new_diags[diagonal_idx] = partial_diag
-                        else:
-                            new_diags[diagonal_idx].iadd(mpc, partial_diag)
+                    x_pieces.append((i, block_offset))
+                    for j in range(n_factors):
+                        terms.append((block_offset + i, j, -j, (i - j + block_offset) % diag_count))
+        if debug:
+            print(f"CP{mpc.pid}:\tCiphertensor M3 matmul v11 (tall): {len(terms)} products ...")
+        # The rotated pieces' levels and scales predicted from their sources' (a rotation within a diagonal is a masked
+        # move): the plan needs no piece made before its products
+        width = replicate_self.shape[-1]
+        x_states = [Ciphertensor._plan_rotated(mpc, Ciphertensor._plan_state(xs[piece[0]]), width, piece[1]) for piece in x_pieces]
+        plan = Ciphertensor._plan_products(mpc, x_states, isinstance(ctype, Ciphertext), [Ciphertensor._plan_state(y) for y in ys], isinstance(other_t, Ciphertensor[Ciphertext]), width, terms)
+        new_diags = Ciphertensor._run_products(mpc, xs, x_pieces, ys, terms, plan, diag_count)
         
         new_data = []
         for i in range(diag_count):
@@ -3460,9 +3906,10 @@ class Ciphertensor[ctype]:
         return best
 
     @staticmethod
-    def _move_run(mpc, row_sources: List[List[Ciphertext]], n_src: int, by_t: List[List[Tuple[int, List[Tuple[int, int, int, int]]]]], masked: List[bool], masks: Dict[Tuple[int, int, bool, float, int], Plaintext], r_pre: int) -> List[Ciphertext]:
+    def _move_run(mpc, row_sources: List[List[Ciphertext]], n_src: int, by_t: List[List[Tuple[int, List[Tuple[int, int, int, int]]]]], masked: List[bool], masks: Dict[Tuple[int, int, bool, float, int], Plaintext], r_pre: int, out_scale: float = 0.0) -> List[Ciphertext]:
         # One destination row (the masked sources refreshed already). With r_pre, every source ciphertext used is first
-        # rotated left by r_pre (once), the masks follow it, and each group rotates by what is left of its step.
+        # rotated left by r_pre (once), the masks follow it, and each group rotates by what is left of its step. With
+        # out_scale, every destination is masked and ends at it (Ciphertensor._irotate_onto).
         slots = mpc.mhe.crypto_params.params.slots()
         evaluator = mpc.mhe.crypto_params.evaluator
         default_scale = mpc.mhe.crypto_params.params.default_scale
@@ -3484,6 +3931,7 @@ class Ciphertensor[ctype]:
         for t in range(len(by_t)):
             groups = by_t[t]
             if not masked[t]:
+                assert out_scale == 0.0, "Ciphertensor: a move onto a scale masks every destination"
                 rot, pieces = groups[0]
                 c = row_sources[pieces[0][0]][pieces[0][1]]
                 if c._nil_ideal:
@@ -3496,8 +3944,8 @@ class Ciphertensor[ctype]:
                 dst.append(copied)
                 continue
 
-            # One scale for every addend: the largest source scale times the default one, each mask at that over its
-            # source's scale
+            # One scale for every addend: the largest source scale times the default one (or out_scale), each mask at
+            # that over its source's scale
             common = 0.0
             placeholder = Ciphertext.nil_ideal()
             for g in groups:
@@ -3510,7 +3958,7 @@ class Ciphertensor[ctype]:
             if common == 0.0:
                 dst.append(placeholder.copy())
                 continue
-            common *= default_scale
+            common = out_scale if out_scale > 0.0 else common * default_scale
 
             sums = List[Ciphertext](len(groups))
             for g in groups:
@@ -3546,10 +3994,10 @@ class Ciphertensor[ctype]:
         return Ciphertensor._masked_sources(sources, by_t, masked)
 
     @staticmethod
-    def _move_rows(mpc, sources: List[List[List[Ciphertext]]], n_src: int, moves: List[Tuple[int, int, int, int]], dst_len: int, is_broadcast: bool, refresh: bool = True) -> List[List[Ciphertext]]:
+    def _move_rows(mpc, sources: List[List[List[Ciphertext]]], n_src: int, moves: List[Tuple[int, int, int, int]], dst_len: int, is_broadcast: bool, refresh: bool = True, out_scale: float = 0.0) -> List[List[Ciphertext]]:
         # The same moves for every destination row (sources[r]: its source rows of n_src values each), one refresh
         # council for all of them when anything is masked; none with refresh off (the caller refreshed what
-        # _move_masked lists, in a council of its own)
+        # _move_masked lists, in a council of its own). out_scale: as _move_run
         slots = mpc.mhe.crypto_params.params.slots()
         by_t = Ciphertensor._move_groups(slots, n_src, moves, dst_len)
         if mpc.pid == 0:
@@ -3561,7 +4009,7 @@ class Ciphertensor[ctype]:
 
         r_pre = Ciphertensor._pre_rotation(slots, sources[0], by_t) if len(moves) > 1 and sources else 0
         masks = Dict[Tuple[int, int, bool, float, int], Plaintext]()
-        return [Ciphertensor._move_run(mpc, row_sources, n_src, by_t, masked, masks, r_pre) for row_sources in sources]
+        return [Ciphertensor._move_run(mpc, row_sources, n_src, by_t, masked, masks, r_pre, out_scale) for row_sources in sources]
 
     def _add_rows_jobs(self, start: int, value: Ciphertensor[ctype]) -> Tuple[bool, List[Tuple[int, List[List[Ciphertext]], int, List[Tuple[int, int, int, int]]]]]:
         # How _add_rows adds value (logical r x n) into logical rows [start, start + r) of self (logical m x n), either

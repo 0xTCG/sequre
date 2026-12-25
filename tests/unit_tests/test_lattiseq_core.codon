@@ -1,0 +1,521 @@
+# Lattiseq's core: the samplers, the automorphisms outside the NTT domain, the bit-decomposed gadget, decoding, and the
+# direct calls whose values or refusals were wrong (cluster 37). One process; called from test_he.
+import math, prg
+
+import sequre.lattiseq.ckks as ckks
+import sequre.lattiseq.rlwe as rlwe
+import sequre.lattiseq.ring as ring
+import sequre.lattiseq.ringqp as ringqp
+import sequre.lattiseq.keyswitch as keyswitch
+import sequre.lattiseq.linear_transform as lattiseq_lt
+import sequre.lattiseq.params as ckks_params
+import sequre.lattiseq.utils as lattiseq_utils
+import sequre.lattiseq.evaluator as lattiseq_evaluator
+
+from sequre.lattiseq.params import CKKSParametersLiteral
+from sequre.lattiseq.stats import plot_precision_stats
+from sequre.utils.testing import assert_eq
+from sequre.constants import SIMD_LANE_SIZE, LATTISEQ_STANDARD_RING_ENUM
+from sequre.types.builtin import u64xN
+
+
+class CoreContext:
+    params: ckks.Parameters
+    encoder: ckks.EncoderComplex128
+    kgen: ckks.KeyGenerator
+    sk: rlwe.SecretKey
+    encryptor: ckks.SkEncryptor
+    decryptor: ckks.Decryptor
+
+
+def new_core_context(literal) -> CoreContext:
+    params = ckks.new_parameters_from_literal(literal)
+    kgen = ckks.new_key_generator(params)
+    sk = kgen.gen_secret_key()
+    return CoreContext(params=params, encoder=ckks.new_encoder_complex(params), kgen=kgen, sk=sk,
+                       encryptor=ckks.new_encryptor(params, sk), decryptor=ckks.new_decryptor(params, sk))
+
+
+def core_values(n: int, bound: float) -> list[complex]:
+    return [complex(bound * (2.0 * prg.random() - 1.0), bound * (2.0 * prg.random() - 1.0)) for _ in range(n)]
+
+
+def core_encrypt(c: CoreContext, values: list[complex], level: int, scale: float) -> ckks.Ciphertext:
+    pt = ckks.new_plaintext(c.params, level, scale)
+    c.encoder.encode(values, pt, c.params.log_slots)
+    return c.encryptor.encrypt_new(pt)
+
+
+def core_decrypt(c: CoreContext, ct: ckks.Ciphertext) -> list[complex]:
+    return c.encoder.decode(c.decryptor.decrypt_new(ct), c.params.log_slots)
+
+
+def core_max_error(have: list[complex], want: list[complex]) -> float:
+    e = 0.0
+    for i in range(len(want)):
+        d = abs(have[i] - want[i])
+        e = max(e, d) if d == d else 1e300
+    return e
+
+
+def rotated(values: list[complex], k: int) -> list[complex]:
+    out = values[k:]
+    out.extend(values[:k])
+    return out
+
+
+def no_keys() -> rlwe.EvaluationKey:
+    return rlwe.EvaluationKey(rlk=rlwe.RelinearizationKey(list[rlwe.SwitchingKey]()), rtks=rlwe.RotationKeySet(dict[u64, rlwe.SwitchingKey]()))
+
+
+# logN 12, eight Q moduli and two P moduli: small and fast, with a P basis of two primes
+def core_literal_two_p() -> CKKSParametersLiteral:
+    return CKKSParametersLiteral(logn=12, logq=[55, 45, 45, 45, 45, 45, 45, 45], logp=[55, 55], log_slots=11, default_scale=float(1 << 45))
+
+
+def core_raises(fn) -> Tuple[bool, str]:
+    try:
+        fn()
+    except ValueError as e:
+        return True, e.message
+    return False, ""
+
+
+# ---------------------------------------------------------------------------------------------
+# The uniform sampler (M-LAT-04)
+# ---------------------------------------------------------------------------------------------
+
+def toy_ring(q: u64) -> ring.Ring:
+    rg = ring.Ring()
+    rg.set_parameters(1 << 14, [q])
+    return rg
+
+
+def test_uniform_sampler_distribution():
+    # q about 2/3 * 2^40: the residues below 2^40 - q are half of them. Reducing random 40-bit words modulo q gave
+    # them two thirds of the draws; uniform draws give them half, within 5 standard deviations over 2^20 draws.
+    q = (u64(1) << u64(41)) // u64(3)
+    if q % u64(2) == u64(0): q += u64(1)
+    while not lattiseq_utils.is_prime(q): q += u64(2)
+    r = (u64(1) << u64(q.bitlen())) - q
+    rg = toy_ring(q)
+    sampler = ring.new_uniform_sampler(lattiseq_utils.new_prng(prg.seed_t(7)), rg)
+    pol = rg.new_poly()
+    below, above_q, total = 0, 0, 0
+    for _ in range(64):
+        sampler._mm_read_lvl(0, pol)
+        for x in pol._buf_coeffs[0]:
+            if x < r: below += 1
+            if x >= q: above_q += 1
+            total += 1
+    want = float(r) / float(q)
+    sd = math.sqrt(want * (1.0 - want) / float(total))
+    share = float(below) / float(total)
+    assert_eq(f"Lattiseq uniform sampler: P[x < 2^40 - q] = {share:.4f} over {total} draws (uniform {want:.4f} +- {5.0 * sd:.4f}; the reduction gave {2.0 * float(r) / float(q + r):.4f}), {above_q} values >= q", abs(share - want) < 5.0 * sd and above_q == 0, True)
+
+    # A 61-bit modulus just above 2^60: 2^64 mod q is about 2^60, so about one draw in 16 is rejected and drawn again
+    q = u64(0x10000000006e0001)
+    rg = toy_ring(q)
+    sampler = ring.new_uniform_sampler(lattiseq_utils.new_prng(prg.seed_t(5)), rg)
+    pol = rg.new_poly()
+    half, above_q, total = 0, 0, 0
+    for _ in range(64):
+        sampler._mm_read_lvl(0, pol)
+        for x in pol._buf_coeffs[0]:
+            if x < (q >> u64(1)): half += 1
+            if x >= q: above_q += 1
+            total += 1
+    share = float(half) / float(total)
+    sd = math.sqrt(0.25 / float(total))
+    assert_eq(f"Lattiseq uniform sampler, rejection path (q = 2^60 + ...): P[x < q/2] = {share:.4f} over {total} draws (uniform 0.5 +- {5.0 * sd:.4f}), {above_q} values >= q", abs(share - 0.5) < 5.0 * sd and above_q == 0, True)
+
+    # Two samplers seeded alike (the parties' common reference) draw the same polynomials and leave their streams at
+    # the same word, rejections included
+    a = ring.new_uniform_sampler(lattiseq_utils.new_prng(prg.seed_t(1234)), rg)
+    b = ring.new_uniform_sampler(lattiseq_utils.new_prng(prg.seed_t(1234)), rg)
+    pa, pb = rg.new_poly(), rg.new_poly()
+    same = True
+    for _ in range(5):
+        a._mm_read_lvl(0, pa)
+        b._mm_read_lvl(0, pb)
+        same = same and pa._buf_coeffs == pb._buf_coeffs
+    next_a, next_b = a.prng.getrandbits_64(64), b.prng.getrandbits_64(64)
+    assert_eq(f"Lattiseq uniform sampler: samplers seeded alike draw the same polynomials ({same}) and leave their streams at the same word ({next_a == next_b})", same and next_a == next_b, True)
+
+    # The QP sampler of a parameter set: every coefficient below its modulus
+    params = ckks.new_parameters_from_literal(ckks_params.PN12QP109)
+    ring_qp = params.ring_qp()
+    qp_sampler = ringqp.new_uniform_sampler(lattiseq_utils.new_prng(prg.seed_t(11)), ring_qp)
+    p = ring_qp.new_poly()
+    qp_sampler._mm_read(p)
+    moduli = ring_qp.ring_q.modulus + ring_qp.ring_p.modulus
+    rows = p.q._buf_coeffs + p.p._buf_coeffs
+    above = 0
+    for k in range(len(moduli)):
+        for x in rows[k]:
+            if x >= moduli[k]: above += 1
+    assert_eq(f"Lattiseq uniform QP sampler (PN12QP109): {above} coefficients at or above their modulus", above, 0)
+
+
+# ---------------------------------------------------------------------------------------------
+# The Gaussian sampler (L-109) and the parameters' refusals (L-109, L-114, L-115)
+# ---------------------------------------------------------------------------------------------
+
+def centered_abs(c: u64, q: u64) -> int:
+    return int(c) if c < (q >> u64(1)) else int(q - c)
+
+
+def test_gaussian_sampler_truncation():
+    # sigma 3.2 with the bound 4: a Gaussian truncated to [-4, 4] puts 0.136 of its mass on |x| = 4 and 0.148 on 0.
+    # Reducing |round(r)| modulo the bound never gave 4 and folded the tail onto 0 (0.25).
+    params = ckks.new_parameters_from_literal(ckks_params.PN12QP109)
+    ring_q = params.ring_q
+    q0 = ring_q.modulus[0]
+    bound = 4
+    sampler = ring.new_gaussian_sampler(lattiseq_utils.new_prng(prg.seed_t(3)), ring_q, 3.2, bound)
+    pol = ring_q.new_poly()
+    hist = [0 for _ in range(bound + 2)]
+    total = 0
+    for _ in range(20):
+        sampler._mm_read_lvl(0, pol)
+        for c in pol._buf_coeffs[0]:
+            hist[min(centered_abs(c, q0), bound + 1)] += 1
+            total += 1
+    at_bound = float(hist[bound]) / float(total)
+    at_zero = float(hist[0]) / float(total)
+    assert_eq(f"Lattiseq Gaussian sampler, sigma 3.2 truncated at 4: {hist[bound + 1]} above the bound, P[|x| = 4] = {at_bound:.4f} (0.136), P[x = 0] = {at_zero:.4f} (0.148; the reduction gave 0.25)", hist[bound + 1] == 0 and abs(at_bound - 0.1356) < 0.01 and abs(at_zero - 0.1478) < 0.01, True)
+    assert_eq(f"Lattiseq Gaussian sampler: repr names sigma and the bound", "Sigma: 3.2" in str(sampler) and "Bound: 4" in str(sampler), True)
+
+    raised, message = core_raises(lambda: ring.new_gaussian_sampler(lattiseq_utils.new_prng(), ring_q, 0.1, 0))
+    assert_eq(f"Lattiseq Gaussian sampler with the bound 0 refused ({message})", raised, True)
+
+
+def test_parameters_refusals():
+    lit = ckks_params.PN12QP109
+    raised, message = core_raises(lambda: rlwe.new_parameters(lit.logn, lit.q, lit.p, 0, 1 << (lit.logn - 1), 0.1, LATTISEQ_STANDARD_RING_ENUM))
+    assert_eq(f"Lattiseq parameters with sigma 0.1 (noise bound 0) refused ({message})", raised, True)
+    raised, message = core_raises(lambda: rlwe.new_parameters(lit.logn, lit.q, list[u64](), 0, 1 << (lit.logn - 1), 3.2, LATTISEQ_STANDARD_RING_ENUM))
+    assert_eq(f"Lattiseq parameters without a special prime refused ({message})", raised, True)
+    raised, message = core_raises(lambda: ckks.new_parameters_from_literal(CKKSParametersLiteral(logn=12, logq=[55, 45], logp=list[int](), log_slots=11, default_scale=float(1 << 45))))
+    assert_eq(f"Lattiseq literal without a special prime (logp empty) refused ({message})", raised, True)
+    raised, message = core_raises(lambda: ckks.new_parameters_from_literal(ckks_params.PN12QP109CI))
+    assert_eq(f"Lattiseq conjugate-invariant parameters refused ({message})", raised, True)
+
+
+# ---------------------------------------------------------------------------------------------
+# Automorphisms outside the NTT domain (M-LAT-01)
+# ---------------------------------------------------------------------------------------------
+
+def fill_poly(pol: ring.Poly, moduli: list[u64], level: int, salt: int):
+    for j in range(level + 1):
+        for i in range(len(pol._buf_coeffs[j])):
+            pol._buf_coeffs[j][i] = u64((i * 7919 + j * 104729 + salt) % 1000003 + 1) % moduli[j]
+
+
+# X^i -> X^(i * gen) in Z[X]/(X^n + 1): coefficient i lands at (i * gen) mod n, negated when (i * gen) mod 2n >= n
+def automorphism_reference(pin: ring.Poly, moduli: list[u64], level: int, gen: u64, n: int) -> list[list[u64]]:
+    out = [[u64(0) for _ in range(n)] for _ in range(level + 1)]
+    for j in range(level + 1):
+        q = moduli[j]
+        for i in range(n):
+            e = (i * int(gen)) % (2 * n)
+            x = pin._buf_coeffs[j][i]
+            out[j][e % n] = x if e < n else (q - x) % q
+    return out
+
+
+def wrong_coefficients(pol: ring.Poly, want: list[list[u64]], level: int, moduli: list[u64]) -> int:
+    # Read through _mm_coeffs, what the vectorized operations read, and through a copy (the buffer pickling reads)
+    copied = pol.copy()
+    bad = 0
+    for j in range(level + 1):
+        for i in range(len(want[j])):
+            v = pol._mm_coeffs[j][i // SIMD_LANE_SIZE][i % SIMD_LANE_SIZE]
+            if v != want[j][i] or copied._buf_coeffs[j][i] != want[j][i]: bad += 1
+    return bad
+
+
+def test_permute_lvl():
+    params = ckks.new_parameters_from_literal(core_literal_two_p())
+    n = params.n()
+    gen = params.galois_element_for_column_rotation_by(1)
+    for rg, level, name in [(params.ring_q, params.max_level(), "Q"), (params.ring_p, params.p_count() - 1, "P")]:
+        pin = rg.new_poly()
+        fill_poly(pin, rg.modulus, level, 17)
+        pout = rg.new_poly()
+        rg.permute_lvl(level, pin, gen, pout)
+        bad = wrong_coefficients(pout, automorphism_reference(pin, rg.modulus, level, gen, n), level, rg.modulus)
+        assert_eq(f"Lattiseq permute_lvl on the {name} basis (levels 0..{level}): {bad} coefficients wrong", bad, 0)
+
+
+def to_coefficients(ct: ckks.Ciphertext, ring_q: ring.Ring):
+    for poly in ct.value:
+        ring_q._mm_inv_ntt_lvl(ct.level(), poly, poly)
+        poly.is_ntt = False
+
+
+def to_ntt(ct: ckks.Ciphertext, ring_q: ring.Ring):
+    for poly in ct.value:
+        ring_q._mm_ntt_lvl(ct.level(), poly, poly)
+        poly.is_ntt = True
+
+
+def test_rotations_outside_ntt():
+    c = new_core_context(core_literal_two_p())
+    params = c.params
+    ring_q = params.ring_q
+    rtks = c.kgen.gen_rotation_keys_for_rotations([1, 3], False, c.sk)
+    evaluator = ckks.new_evaluator(params, rlwe.EvaluationKey(rlk=c.kgen.gen_relinearization_key(c.sk, 1), rtks=rtks))
+    level, level_p = params.max_level(), params.p_count() - 1
+    values = core_values(params.slots(), 1.0)
+    for k in (1, 3):
+        want = rotated(values, k)
+
+        ct = core_encrypt(c, values, level, params.default_scale)
+        to_coefficients(ct, ring_q)
+        out = evaluator.rotate_new(ct, k)
+        flags = [poly.is_ntt for poly in out.value]
+        to_ntt(out, ring_q)
+        e_rotate = core_max_error(core_decrypt(c, out), want)
+
+        ct = core_encrypt(c, values, level, params.default_scale)
+        to_coefficients(ct, ring_q)
+        out = evaluator.rotate_hoisted_new(ct, [k])[k]
+        flags_hoisted = [poly.is_ntt for poly in out.value]
+        to_ntt(out, ring_q)
+        e_hoisted = core_max_error(core_decrypt(c, out), want)
+
+        # Without the division by P: divided here, outside the NTT domain
+        ct = core_encrypt(c, values, level, params.default_scale)
+        to_coefficients(ct, ring_q)
+        evaluator._mm_decompose_ntt(level, level_p, params.p_count(), ct.value[1], evaluator.buff_decomp_qp)
+        pair = evaluator.rotate_hoisted_no_mod_down_new(level, [k], ct.value[0], evaluator.buff_decomp_qp)[k]
+        flags_no_mod_down = [pair[0].q.is_ntt, pair[0].p.is_ntt, pair[1].q.is_ntt, pair[1].p.is_ntt]
+        out = ckks.new_ciphertext(params, 1, level, ct.scale)
+        evaluator.basis_extender._mm_mod_down_qp_to_q(level, level_p, pair[0].q, pair[0].p, out.value[0])
+        evaluator.basis_extender._mm_mod_down_qp_to_q(level, level_p, pair[1].q, pair[1].p, out.value[1])
+        to_ntt(out, ring_q)
+        e_no_mod_down = core_max_error(core_decrypt(c, out), want)
+
+        assert_eq(f"Lattiseq rotations by {k} outside the NTT domain: rotate_new {e_rotate:.1e}, rotate_hoisted_new {e_hoisted:.1e}, rotate_hoisted_no_mod_down_new {e_no_mod_down:.1e}; outputs flagged outside it ({flags}, {flags_hoisted}, {flags_no_mod_down})",
+                  max(e_rotate, max(e_hoisted, e_no_mod_down)) < 1e-6 and not any(flags) and not any(flags_hoisted) and not any(flags_no_mod_down), True)
+
+    # An output given again for a rotation in the NTT domain is flagged in it again (it kept False and decrypted to
+    # garbage, review c37-r1-5)
+    k = 1
+    want = rotated(values, k)
+    out = ckks.new_ciphertext(params, 1, level, params.default_scale)
+    outs = {k: ckks.new_ciphertext(params, 1, level, params.default_scale)}
+    ct = core_encrypt(c, values, level, params.default_scale)
+    to_coefficients(ct, ring_q)
+    evaluator.rotate(ct, k, out)
+    evaluator.rotate_hoisted(ct, [k], outs)
+    ct = core_encrypt(c, values, level, params.default_scale)
+    evaluator.rotate(ct, k, out)
+    evaluator.rotate_hoisted(ct, [k], outs)
+    e_reused = max(core_max_error(core_decrypt(c, out), want), core_max_error(core_decrypt(c, outs[k]), want))
+    flags_reused = [poly.is_ntt for poly in out.value] + [poly.is_ntt for poly in outs[k].value]
+    assert_eq(f"Lattiseq rotation outputs reused from outside the NTT domain into it: {e_reused:.1e}, flagged {flags_reused}",
+              e_reused < 1e-6 and all(flags_reused), True)
+
+
+# ---------------------------------------------------------------------------------------------
+# The bit-decomposed gadget (M-LAT-02)
+# ---------------------------------------------------------------------------------------------
+
+def test_pow2_base():
+    # PN13QP218 (one special prime) with pow2_base 16 and 30: every digit of a key encrypts its power of 2^w. Rotations
+    # of this set carry about 2e-4 with pow2_base 0 already; without the 2^w steps the errors were 1e38 to 1e48.
+    base = ckks_params.PN13QP218
+    for w in (16, 30):
+        lit = CKKSParametersLiteral(logn=base.logn, q=[e for e in base.q], p=[e for e in base.p], log_slots=base.log_slots, default_scale=base.default_scale)
+        lit.pow2_base = w
+        c = new_core_context(lit)
+        params = c.params
+        lq, lp = params.q_count() - 1, params.p_count() - 1
+        rtks = c.kgen.gen_rotation_keys_for_rotations([1, 5], False, c.sk)
+        evaluator = ckks.new_evaluator(params, rlwe.EvaluationKey(rlk=c.kgen.gen_relinearization_key(c.sk, 1), rtks=rtks))
+        values = [complex(float(i % 11) * 0.25 - 1.0, float(i % 3) * 0.5) for i in range(params.slots())]
+        ct = core_encrypt(c, values, params.max_level(), params.default_scale)
+        e_mul = core_max_error(core_decrypt(c, evaluator.mul_relin_new(ct, ct)), [v * v for v in values])
+        e_rot = 0.0
+        for k in (1, 5):
+            e_rot = max(e_rot, core_max_error(core_decrypt(c, evaluator.rotate_new(ct, k)), rotated(values, k)))
+        e_hoisted = core_max_error(core_decrypt(c, evaluator.rotate_hoisted_new(ct, [1])[1]), rotated(values, 1))
+        assert_eq(f"Lattiseq pow2_base {w} ({params.decomp_rns(lq, lp)} x {params.decomp_pw2(lq, lp)} digits per key): mul+relin {e_mul:.1e}, rotations {e_rot:.1e}, hoisted rotation {e_hoisted:.1e}",
+                  params.decomp_pw2(lq, lp) > 1 and e_mul < 1e-4 and e_rot < 1e-3 and e_hoisted < 1e-3, True)
+
+
+# ---------------------------------------------------------------------------------------------
+# Decoding (M-LAT-05, L-122)
+# ---------------------------------------------------------------------------------------------
+
+def test_decode_slots():
+    # 2^9 slots in a ring of degree 2^12: decode returns 2^9 values, also after the encoder held a full packing
+    lit = CKKSParametersLiteral(logn=12, logq=[55, 45, 45, 45], logp=[55], log_slots=9, default_scale=float(1 << 45))
+    c = new_core_context(lit)
+    params = c.params
+    slots = params.slots()
+    values = core_values(slots, 1.0)
+    pt = ckks.new_plaintext(params, params.max_level(), params.default_scale)
+    c.encoder.encode(values, pt, params.log_slots)
+    full = ckks.new_plaintext(params, params.max_level(), params.default_scale)
+    c.encoder.encode([complex(100.0 + float(i), -50.0) for i in range(params.n() // 2)], full, params.max_log_slots())
+    got = c.encoder.decode(pt, params.log_slots)
+    got_full = c.encoder.decode(full, params.max_log_slots())
+    assert_eq(f"Lattiseq decode of 2^{params.log_slots} slots after a full packing: {len(got)} values, error {core_max_error(got, values):.1e}; the full packing decodes {len(got_full)} values",
+              len(got) == slots and core_max_error(got, values) < 1e-6 and len(got_full) == params.n() // 2, True)
+
+    stats = plot_precision_stats(params, c.encryptor.encrypt_new(pt), values, c.decryptor, c.encoder)
+    assert_eq(f"Lattiseq precision statistics of a ciphertext of 2^{params.log_slots} slots: {stats.min_precision.l2:.1f} bits at least", stats.min_precision.l2 > 15, True)
+
+    # logN 4, the smallest ring: 8 slots (the unrolled FFT read past them)
+    lit = CKKSParametersLiteral(logn=4, logq=[40, 30], logp=[41], log_slots=3, default_scale=float(1 << 30))
+    c = new_core_context(lit)
+    values = core_values(8, 1.0)
+    got = core_decrypt(c, core_encrypt(c, values, c.params.max_level(), c.params.default_scale))
+    assert_eq(f"Lattiseq logN 4: 8 slots encrypted and decoded, {len(got)} values, error {core_max_error(got, values):.1e}", len(got) == 8 and core_max_error(got, values) < 1e-6, True)
+
+
+# ---------------------------------------------------------------------------------------------
+# Direct calls (L-111, L-116, L-120, L-123, L-129, L-130, L-131)
+# ---------------------------------------------------------------------------------------------
+
+def test_mulhi():
+    prng = lattiseq_utils.new_prng(prg.seed_t(21))
+    same = True
+    for _ in range(64):
+        a = prng._mm_getrandbits(64, T=u64xN)
+        b = prng._mm_getrandbits(64, T=u64xN)
+        hi = u64xN(u64(0))
+        a.mulx(b, __ptr__(hi))
+        same = same and not (a.mulhi(b) != hi).any()
+    assert_eq("Lattiseq mulhi: the high words of mulx", same, True)
+
+
+def test_rescale_stops_at_level_0():
+    c = new_core_context(core_literal_two_p())
+    params = c.params
+    q = params.ring_q.modulus
+    evaluator = ckks.new_evaluator(params, no_keys())
+    ct = core_encrypt(c, [complex(1e-6, 0) for _ in range(params.slots())], 1, params.default_scale)
+    ct.scale = params.default_scale * float(q[1]) * float(q[0]) * 4.0
+    out = ckks.new_ciphertext(params, 1, 1, ct.scale)
+    evaluator.rescale(ct, params.default_scale, out)
+    assert_eq(f"Lattiseq rescale of a level-1 ciphertext with room for two divisions stops at level 0 (level {out.level()}, {len(out.value[0]._buf_coeffs)} limbs)", out.level() == 0 and len(out.value[0]._buf_coeffs) == 1, True)
+
+
+def test_copy_values_levels():
+    params = ckks.new_parameters_from_literal(ckks_params.PN12QP109)
+    ring_q = params.ring_q
+    high = ring_q.new_poly_lvl(1)
+    high._buf_coeffs[0][3], high._buf_coeffs[1][3] = u64(5), u64(7)
+    low = ring_q.new_poly_lvl(0)
+    low._buf_coeffs[0][3] = u64(9)
+    low.copy_values(high)
+    copied_down = low._buf_coeffs[0][3] == u64(5)
+    low._buf_coeffs[0][3] = u64(9)
+    high.copy_values(low)
+    assert_eq("Lattiseq copy_values between levels: the levels both have, the rest kept", copied_down and high._buf_coeffs[0][3] == u64(9) and high._buf_coeffs[1][3] == u64(7), True)
+
+
+def test_mul_relin_without_key():
+    c = new_core_context(ckks_params.PN12QP109)
+    evaluator = ckks.new_evaluator(c.params, no_keys())
+    ct = core_encrypt(c, core_values(c.params.slots(), 1.0), 1, c.params.default_scale)
+    raised, message = core_raises(lambda: evaluator.mul_relin_new(ct, ct))
+    assert_eq(f"Lattiseq mul_relin without a relinearization key refused ({message})", raised and "relinearization key" in message, True)
+
+
+def test_switch_keys_and_relinearize():
+    c = new_core_context(core_literal_two_p())
+    params = c.params
+    ring_q = params.ring_q
+    slots = params.slots()
+
+    # A level-2 ciphertext switched into a top-level output: the output is at level 2
+    evaluator = ckks.new_evaluator(params, no_keys())
+    sk_other = c.kgen.gen_secret_key()
+    swk = keyswitch.gen_switching_key(c.kgen, c.sk, sk_other)
+    values = core_values(slots, 1.0)
+    out = ckks.new_ciphertext(params, 1, params.max_level(), params.default_scale)
+    evaluator.switch_keys(core_encrypt(c, values, 2, params.default_scale), swk, out)
+    got = c.encoder.decode(ckks.new_decryptor(params, sk_other).decrypt_new(out), params.log_slots)
+    e_switch = core_max_error(got, values)
+    assert_eq(f"Lattiseq switch_keys of a level-2 ciphertext into a top-level output: level {out.level()}, error {e_switch:.1e}", out.level() == 2 and e_switch < 1e-6, True)
+
+    # A degree-3 ciphertext of a * b * c, relinearized with the keys of s^2 and s^3
+    rlk = c.kgen.gen_relinearization_key(c.sk, 2)
+    evaluator = ckks.new_evaluator(params, rlwe.EvaluationKey(rlk=rlk, rtks=rlwe.RotationKeySet(dict[u64, rlwe.SwitchingKey]())))
+    level = params.max_level()
+    a, b, d = core_values(slots, 1.0), core_values(slots, 1.0), core_values(slots, 1.0)
+    ab = ckks.new_ciphertext(params, 2, level, 0.0)
+    evaluator.mul_relin(core_encrypt(c, a, level, params.default_scale), core_encrypt(c, b, level, params.default_scale), False, ab)
+    cd = core_encrypt(c, d, level, params.default_scale)
+    ct3 = ckks.new_ciphertext(params, 3, level, ab.scale * cd.scale)
+    d0, d1 = ring_q.new_poly_lvl(level), ring_q.new_poly_lvl(level)
+    ring_q._mm_mform_lvl(level, cd.value[0], d0)
+    ring_q._mm_mform_lvl(level, cd.value[1], d1)
+    ring_q._mm_mul_coeffs_montgomery_lvl(level, ab.value[0], d0, ct3.value[0])
+    ring_q._mm_mul_coeffs_montgomery_lvl(level, ab.value[0], d1, ct3.value[1])
+    ring_q._mm_mul_coeffs_montgomery_and_add_lvl(level, ab.value[1], d0, ct3.value[1])
+    ring_q._mm_mul_coeffs_montgomery_lvl(level, ab.value[1], d1, ct3.value[2])
+    ring_q._mm_mul_coeffs_montgomery_and_add_lvl(level, ab.value[2], d0, ct3.value[2])
+    ring_q._mm_mul_coeffs_montgomery_lvl(level, ab.value[2], d1, ct3.value[3])
+    want = [a[i] * b[i] * d[i] for i in range(slots)]
+    out = ckks.new_ciphertext(params, 3, level, ct3.scale)
+    evaluator.relinearize(ct3, out)
+    e_relin = core_max_error(core_decrypt(c, out), want)
+    assert_eq(f"Lattiseq relinearize of a degree-3 ciphertext: degree {out.degree()}, error {e_relin:.1e}", out.degree() == 1 and e_relin < 1e-5, True)
+
+
+def test_bsgs_short_diagonal():
+    # A diagonal covering half the slots: zeros past it, in the BSGS encoding as in the naive one
+    c = new_core_context(core_literal_two_p())
+    params = c.params
+    slots = params.slots()
+    diagonals = dict[int, list[complex]]()
+    for k in range(8):
+        diagonals[k] = [complex(float(k + 1), 0) for _ in range(slots)]
+    diagonals[5] = [complex(0.5, 0) for _ in range(slots // 2)]
+    level = params.max_level()
+    lt_bsgs = lattiseq_lt.gen_linear_transform_bsgs(c.encoder, diagonals, level, params.default_scale, 2.0, params.log_slots)
+    lt_naive = lattiseq_lt.gen_linear_transform(c.encoder, diagonals, level, params.default_scale, params.log_slots)
+    # The same BSGS transform allocated first and then encoded (LinearTransform.encode zeros its buffer too)
+    lt_encoded = lattiseq_lt.new_linear_transform(params, [k for k in diagonals.keys()], level, params.log_slots, 2.0)
+    lt_encoded.encode(c.encoder, diagonals, params.default_scale)
+    rotations = lt_bsgs.rotations()
+    for r in lt_naive.rotations():
+        if r not in rotations: rotations.append(r)
+    evaluator = ckks.new_evaluator(params, rlwe.EvaluationKey(rlk=c.kgen.gen_relinearization_key(c.sk, 1), rtks=c.kgen.gen_rotation_keys_for_rotations(rotations, False, c.sk)))
+    values = core_values(slots, 1.0)
+    want = [complex(0, 0) for _ in range(slots)]
+    for k, d in diagonals.items():
+        for i in range(slots):
+            if i < len(d): want[i] += d[i] * values[(i + k) % slots]
+    ct = core_encrypt(c, values, level, params.default_scale)
+    errors = list[float]()
+    for lt in (lt_naive, lt_bsgs, lt_encoded):
+        res = evaluator.linear_transform_new(ct, lt)[0]
+        evaluator.rescale(res, params.default_scale, res)
+        errors.append(core_max_error(core_decrypt(c, res), want))
+    assert_eq(f"Lattiseq linear transform with a diagonal of half the slots: naive {errors[0]:.1e}, BSGS (n1 = {lt_bsgs.n1}) {errors[1]:.1e}, BSGS allocated and encoded (n1 = {lt_encoded.n1}) {errors[2]:.1e}",
+              lt_bsgs.n1 > 0 and lt_encoded.n1 > 0 and errors[0] < 1e-6 and errors[1] < 1e-6 and errors[2] < 1e-6, True)
+
+
+def test_lattiseq_core():
+    print('Testing the Lattiseq core ... \n')
+    test_uniform_sampler_distribution()
+    test_gaussian_sampler_truncation()
+    test_parameters_refusals()
+    test_permute_lvl()
+    test_rotations_outside_ntt()
+    test_pow2_base()
+    test_decode_slots()
+    test_mulhi()
+    test_rescale_stops_at_level_0()
+    test_copy_values_levels()
+    test_mul_relin_without_key()
+    test_switch_keys_and_relinearize()
+    test_bsgs_short_diagonal()
+    print('Lattiseq core tests passed.\n')

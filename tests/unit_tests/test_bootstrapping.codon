@@ -436,17 +436,22 @@ def test_rotate_hoisted(tc: TestContext, tag: str):
 
 
 def test_trace(tc: TestContext, tag: str):
+    test_trace_to(tc, tag, 7)
+    test_trace_to(tc, tag, 0)
+
+
+def test_trace_to(tc: TestContext, tag: str, log_slots: int):
     # A full-degree plaintext m(X): the trace towards n slots keeps the coefficients of X^(i*N/(2n)) and
-    # cancels all the others, which is what the bootstrapping needs before CoeffsToSlots.
+    # cancels all the others, which is what the bootstrapping needs before CoeffsToSlots. Towards one slot it is
+    # the trace of the ring, as in Lattigo: X -> X^-1 (the conjugation) as well, which keeps the constant only.
     params = tc.params
     log_n = params.logn
-    log_slots = 7
     rotations = [1 << i for i in range(log_slots, log_n - 1)]
-    evaluator = new_test_evaluator(tc, rotations, False)
+    evaluator = new_test_evaluator(tc, rotations, log_slots == 0)
 
     level = params.max_level()
     n = params.n()
-    gap = n // (2 << log_slots)
+    gap = n // (2 << log_slots) if log_slots > 0 else n
 
     # Integer coefficients of about 40 bits, written in the coefficient domain
     plaintext = ckks.new_plaintext(params, level, params.default_scale)
@@ -470,14 +475,17 @@ def test_trace(tc: TestContext, tag: str):
         c = decrypted.value._buf_coeffs[0][i]
         have = float(int(c)) if c < (q0 >> u64(1)) else -float(int(q0 - c))
         err = max(err, abs(have - coeffs_want[i]))
-    # What is left is the noise of the log2(N/2n) key switches, on coefficients of 40 bits.
-    tolerance = float(1 << 16)
+    # What is left is the noise of the key switches (one per rotation, and the conjugation towards one slot), each
+    # step doubling what came before: up to about 400 after 4 of them and 8e4 after 12 (logN 12, one slot), far below
+    # 2^(10 + key switches); a coefficient that was not cancelled is off by about 2^40
+    key_switches = len(rotations) + (1 if log_slots == 0 else 0)
+    tolerance = float(1 << (10 + key_switches))
     check_true(
         f"Trace to 2^{log_slots} slots keeps the coefficients of X^(i*{gap}) and cancels the others [{tag}]",
         err < tolerance, f"max coefficient error {err:.1f} < {tolerance:.1f}, on coefficients up to 2^40")
 
-    # A ciphertext that is already sparse is unchanged
-    sparse_values = random_values(1 << log_slots, 1.0)
+    # A ciphertext that is already sparse is unchanged (with one slot, a real value: the constant coefficient)
+    sparse_values = random_values(1 << log_slots, 1.0) if log_slots > 0 else random_real_values(1, 1.0)
     sparse_plaintext = ckks.new_plaintext(params, level, params.default_scale)
     tc.encoder.encode(sparse_values, sparse_plaintext, log_slots)
     sparse_ciphertext = tc.encryptor.encrypt_new(sparse_plaintext)
@@ -485,18 +493,6 @@ def test_trace(tc: TestContext, tag: str):
     check_values(
         f"Trace leaves a ciphertext of 2^{log_slots} slots unchanged [{tag}]",
         tc.encoder.decode(tc.decryptor.decrypt_new(sparse_ciphertext), log_slots), sparse_values, 1e-6)
-
-
-# With a single special prime only the hoisted operations are tested: they are new code. The non-hoisted
-# gadget product of rlwe.codon that SwitchKeys, Relinearize, Conjugate and Rotate go through is wrong
-# above level 0 for such parameters (PN12QP109 and PN13QP218 included), with or without this port.
-def test_evaluator_additions_single_special_prime(literal: CKKSParametersLiteral, tag: str):
-    print(f"\nEvaluator additions [{tag}]")
-    tc = new_test_context(literal)
-    test_div_by_i(tc, tag)
-    test_scale_up_and_set_scale(tc, tag)
-    test_mul_by_gaussian_integer_and_add(tc, tag)
-    test_rotate_hoisted(tc, tag)
 
 
 def test_evaluator_additions(literal: CKKSParametersLiteral, tag: str):
@@ -995,6 +991,106 @@ def test_homomorphic_encoding(log_slots: int, tag: str):
     test_slots_to_coeffs(tc, tag, 3)
     test_coeffs_to_slots(tc, tag + ", 2 matrices", 2)
     test_slots_to_coeffs(tc, tag + ", 2 matrices", 2)
+    test_coeffs_to_slots_unpacked(tc, tag + ", repack_imag_2_real off", 3)
+    test_slots_to_coeffs_unpacked(tc, tag + ", repack_imag_2_real off", 3)
+    for repack in (True, False):
+        test_dft_bit_reversed(tc, f"{tag}, CoeffsToSlots, repack_imag_2_real {repack}", 3, advanced.COEFFS_TO_SLOTS, repack)
+        test_dft_bit_reversed(tc, f"{tag}, SlotsToCoeffs, repack_imag_2_real {repack}", 3, advanced.SLOTS_TO_COEFFS, repack)
+
+
+# Without repack_imag_2_real, CoeffsToSlots returns the complex values in the slots of one ciphertext (no split into
+# real and imaginary parts), and SlotsToCoeffs takes them so
+def test_coeffs_to_slots_unpacked(tc: TestContext, tag: str, depth: int):
+    params = tc.params
+    slots = params.slots()
+    n = params.n()
+    literal = encoding_matrix_literal(params, advanced.COEFFS_TO_SLOTS, 1.0 / float(slots), depth)
+    literal.repack_imag_2_real = False
+    matrices = advanced.new_homomorphic_encoding_matrix_from_literal(literal, tc.encoder)
+    evaluator = new_test_evaluator(tc, literal.rotations(), True)
+
+    values = random_values(slots, 1.0)
+    reversed_values = bit_reverse(values)
+    values_float = [0.0 for _ in range(n)]
+    gap = n // (2 * slots)
+    for i in range(slots):
+        values_float[i * gap] = reversed_values[i].real
+        values_float[(n >> 1) + i * gap] = reversed_values[i].imag
+    ciphertext = tc.encryptor.encrypt_new(encode_coeffs(tc, values_float, params.max_level(), params.default_scale))
+    ct_0, _ = evaluator.coeffs_to_slots_new(ciphertext, matrices)
+    check_values(f"CoeffsToSlots [{tag}]", decrypt_values(tc, ct_0), values, 1e-7)
+
+
+def test_slots_to_coeffs_unpacked(tc: TestContext, tag: str, depth: int):
+    params = tc.params
+    slots = params.slots()
+    n = params.n()
+    literal = encoding_matrix_literal(params, advanced.SLOTS_TO_COEFFS, 1.0, depth)
+    literal.repack_imag_2_real = False
+    matrices = advanced.new_homomorphic_encoding_matrix_from_literal(literal, tc.encoder)
+    evaluator = new_test_evaluator(tc, literal.rotations(), True)
+
+    values = random_values(slots, 1.0)
+    ct_1 = ckks.Ciphertext()
+    if params.log_slots < params.logn - 1:
+        ct_0 = encrypt_values(tc, values, params.max_level(), params.default_scale)
+    else:
+        ct_0 = encrypt_values(tc, [complex(v.real, 0) for v in values], params.max_level(), params.default_scale)
+        ct_1 = encrypt_values(tc, [complex(v.imag, 0) for v in values], params.max_level(), params.default_scale)
+    result = evaluator.slots_to_coeffs_new(ct_0, ct_1, matrices)
+
+    coeffs_float = decode_coeffs(tc, tc.decryptor.decrypt_new(result))
+    gap = n // (2 * slots)
+    values_test = [complex(coeffs_float[i * gap], coeffs_float[i * gap + (n >> 1)]) for i in range(slots)]
+    check_values(f"SlotsToCoeffs [{tag}]", values_test, bit_reverse(values), 1e-7)
+
+
+# Bit-reverses each block of the given length
+def bit_reverse_blocks(values: list[complex], block: int) -> list[complex]:
+    out = list[complex](len(values))
+    for start in range(0, len(values), block):
+        out.extend(bit_reverse(values[start:start + block]))
+    return out
+
+
+# bit_reversed: the DFT without its bit-reversal permutation. The matrices then compute P F P, for F the matrices without
+# it and P the bit-reversal of each 2^log_slots slots they work on: the input taken bit-reversed, the output given so.
+# With sparse packing, CoeffsToSlots works on replicated slots (each value twice), as the bootstrapping gives it: its
+# merged matrices are built modulo 2^log_slots, as in Lattigo, and agree with P F P on such inputs only.
+def test_dft_bit_reversed(tc: TestContext, tag: str, depth: int, lt_type: int, repack: bool):
+    params = tc.params
+    slots = params.slots()
+    log_dslots = params.log_slots + 1 if params.log_slots < params.logn - 1 and repack else params.log_slots
+    scaling = 0.5 / float(slots) if lt_type == advanced.COEFFS_TO_SLOTS else 1.0
+
+    literal = encoding_matrix_literal(params, lt_type, scaling, depth)
+    literal.repack_imag_2_real = repack
+    literal_reversed = encoding_matrix_literal(params, lt_type, scaling, depth)
+    literal_reversed.repack_imag_2_real = repack
+    literal_reversed.bit_reversed = True
+    matrices = advanced.new_homomorphic_encoding_matrix_from_literal(literal, tc.encoder)
+    matrices_reversed = advanced.new_homomorphic_encoding_matrix_from_literal(literal_reversed, tc.encoder)
+    rotations = literal.rotations()
+    for k in literal_reversed.rotations():
+        if k not in rotations: rotations.append(k)
+    evaluator = new_test_evaluator(tc, rotations, False)
+
+    values = random_values(1 << log_dslots, 1.0)
+    if lt_type == advanced.COEFFS_TO_SLOTS:
+        for i in range(slots, len(values)): values[i] = values[i - slots]
+    plaintext = ckks.new_plaintext(params, params.max_level(), params.default_scale)
+    tc.encoder.encode(bit_reverse_blocks(values, slots), plaintext, log_dslots)
+    ct_plain = tc.encryptor.encrypt_new(plaintext)
+    tc.encoder.encode(values, plaintext, log_dslots)
+    ct_reversed = tc.encryptor.encrypt_new(plaintext)
+
+    out_plain, out_reversed = ct_plain.copy(), ct_reversed.copy()
+    evaluator.dft(ct_plain, matrices.matrices, out_plain)
+    evaluator.dft(ct_reversed, matrices_reversed.matrices, out_reversed)
+    want = bit_reverse_blocks(tc.encoder.decode(tc.decryptor.decrypt_new(out_plain), log_dslots), slots)
+    largest = 0.0
+    for v in want: largest = max(largest, abs(v))
+    check_values(f"DFT with bit_reversed: P F P [{tag}]", tc.encoder.decode(tc.decryptor.decrypt_new(out_reversed), log_dslots), want, 1e-7 * (largest + 1.0))
 
 
 # The moduli of Lattigo's homomorphic modular reduction test, in a smaller ring:
@@ -1545,10 +1641,93 @@ def test_bootstrap_value_range(bc: BootstrapContext, tag: str):
     bootstrapped = bc.btp.bootstrap_with_range(encrypt_values(bc.tc, large, 3, params.default_scale), log_range)
     check_values(f"bootstrap_with_range(11) from level 3 [{tag}]", decrypt_values(bc.tc, bootstrapped), large, 1e-6 * range_factor)
 
+    # From level 3 one level matches the scale: a product by the integer round(x), x = (Q0 / message ratio) * Q1 /
+    # (scale * 2^log_range), and a division by Q1, off by |round(x) - x| / x. The range reaches the largest log_range
+    # with that at most 2^-10; above it refused (off by up to 25%, a factor of up to 2, then zero), and above 62 at every
+    # level. The limit counted here on x itself, at the default scale, at a scale a rescale leaves 5e-5 above it (where
+    # floor(log2 Q1) and the level-0 limit, added, came out one lower) and at 1.5 times it (round(x) a third away near
+    # x = 4/3: the limit about 10 lower)
+    q1 = float(params.ring_q.modulus[1])
+    for scale in (params.default_scale, params.default_scale * 1.00005, params.default_scale * 1.5):
+        limit, off = -1, 0.0
+        while limit < 62:
+            x = bc.btp.q0_over_message_ratio * q1 / (scale * math.pow(2.0, float(limit + 1)))
+            if abs(math.floor(x + 0.5) - x) > x / 1024.0:
+                break
+            limit += 1
+            off = abs(math.floor(x + 0.5) - x) / x
+        check_true(
+            f"max_log_range_above_level_0 at the scale 2^{math.log2(scale):.5f} [{tag}]",
+            bc.btp.max_log_range_above_level_0(scale) == limit,
+            f"{bc.btp.max_log_range_above_level_0(scale)}, the constant's limit {limit}")
+        top = random_values(slots, float(1 << (limit - 13)))
+        bootstrapped = bc.btp.bootstrap_with_range(encrypt_values(bc.tc, top, 3, scale), limit)
+        check_values(f"bootstrap_with_range({limit}) from level 3 at the scale 2^{math.log2(scale):.5f}, the largest range there [{tag}]", decrypt_values(bc.tc, bootstrapped), top, 1e-6 * float(1 << limit) + 1.5 * off * float(1 << (limit - 13)))
+        def above_limit_from_level_3():
+            bc.btp.bootstrap_with_range(encrypt_values(bc.tc, ones, 3, scale), limit + 1)
+        check_raises(f"bootstrap_with_range({limit + 1}) from level 3 at the scale 2^{math.log2(scale):.5f} [{tag}]", above_limit_from_level_3)
+    def above_62():
+        bc.btp.bootstrap_with_range(encrypt_values(bc.tc, ones, 3, params.default_scale), 63)
+    check_raises(f"bootstrap_with_range(63) [{tag}]", above_62)
+
     # A range the scale leaves no room for at level 0
     def range_too_large():
         bc.btp.bootstrap_with_range(encrypt_values(bc.tc, ones, 0, params.default_scale), bc.btp.max_log_range(params.default_scale) + 1)
     check_raises(f"bootstrap_with_range above max_log_range at level 0 [{tag}]", range_too_large)
+
+
+def test_mod_up_from_q0_input(bc: BootstrapContext, tag: str):
+    # The mod-up works on a copy: its input is left as it was
+    params = bc.tc.params
+    values = random_values(params.slots(), 1.0)
+    ciphertext = encrypt_values(bc.tc, values, 0, params.default_scale)
+    raised = bc.btp.mod_up_from_q0(ciphertext)
+    check_true(
+        f"mod_up_from_q0: the output at the top level, the input at level 0 in the NTT domain [{tag}]",
+        raised.level() == params.max_level() and ciphertext.level() == 0 and ciphertext.value[0].is_ntt and ciphertext.value[1].is_ntt,
+        f"output level {raised.level()}, input level {ciphertext.level()}")
+    check_values(f"mod_up_from_q0: the input decrypts as before [{tag}]", decrypt_values(bc.tc, ciphertext), values, 1e-6)
+
+
+# The bytes of a switching key's coefficients
+def switching_key_bytes(swk: rlwe.SwitchingKey) -> int:
+    total = 0
+    for row in swk.value:
+        for element in row:
+            for poly in element.value:
+                for r in poly.q._buf_coeffs: total += 8 * len(r)
+                for r in poly.p._buf_coeffs: total += 8 * len(r)
+    return total
+
+
+def test_evaluation_keys_size(bc: BootstrapContext, tag: str):
+    params = bc.tc.params
+    evk = bc.evk
+    generated = 0
+    for key in evk.rlk.keys: generated += switching_key_bytes(key)
+    for key in evk.rtks.keys.values(): generated += switching_key_bytes(key)
+    generated += switching_key_bytes(evk.swk_dts) + switching_key_bytes(evk.swk_std)
+    computed = bootstrapping.evaluation_keys_size(bc.btp_params, params)
+    check_true(f"evaluation_keys_size: the bytes of the keys gen_evaluation_keys generates [{tag}]", computed == generated, f"{computed} computed, {generated} generated")
+
+    # An extra rotation that is one of the bootstrapping's modulo N/2 needs no key of its own
+    rotation = bc.btp_params.rotations_for_bootstrapping(params)[0]
+    aliased = bootstrapping.evaluation_keys_size(bc.btp_params, params, [rotation + params.n() // 2])
+    check_true(f"evaluation_keys_size with an extra rotation {rotation} + N/2 [{tag}]", aliased == computed, f"{aliased} with it, {computed} without")
+
+    # One special prime with pow2_base 16: each key holds decomp_rns x decomp_pw2 elements
+    literal = test_literal_one_p()
+    literal.pow2_base = 16
+    params_w = ckks.new_parameters_from_literal(literal)
+    kgen = ckks.new_key_generator(params_w)
+    rlk = kgen.gen_relinearization_key(kgen.gen_secret_key(), 1)
+    btp_params = btp_default.N16QP1546H192H32.insecure_copy(13, 12).bootstrapping_params
+    btp_params.ephemeral_secret_weight = 0
+    keys = len(btp_params.rotations_for_bootstrapping(params_w)) + 2
+    size = bootstrapping.evaluation_keys_size(btp_params, params_w)
+    check_true(
+        f"evaluation_keys_size with pow2_base 16 [{tag}]", size == keys * switching_key_bytes(rlk.keys[0]),
+        f"{size} computed, {keys} keys of {switching_key_bytes(rlk.keys[0])} bytes")
 
 
 def test_bootstrap_errors(bc: BootstrapContext, literal: btp_default.DefaultParametersLiteral, tag: str):
@@ -1696,6 +1875,8 @@ def test_bootstrap_lattigo_combinations():
             test_multiplication_after_bootstrap(bc, tag)
             test_bootstrap_value_range(bc, tag)
             test_bootstrap_errors(bc, btp_default.N16QP1546H192H32.insecure_copy(13, log_slots), tag)
+            test_mod_up_from_q0_input(bc, tag)
+            test_evaluation_keys_size(bc, tag)
 
         if not original and log_slots == 11:
             test_bootstrap_input_levels_and_scales(bc, tag)
@@ -1881,14 +2062,18 @@ def test_pickling():
 # ---------------------------------------------------------------------------------------------
 
 def test_concurrent_bootstraps():
-    tag = "N16QP1546H192H32 moduli, logN=13, logSlots=12"
-    literal = btp_default.N16QP1546H192H32.insecure_copy(13, 12)
+    test_concurrent_bootstraps_of(btp_default.N16QP1546H192H32.insecure_copy(13, 12), "N16QP1546H192H32 moduli, logN=13, logSlots=12", [(4, 1), (4, 2), (2, 4)])
+    # An arcsine set: the shallow copies share its EvalMod polynomials, the arcsine's included
+    test_concurrent_bootstraps_of(btp_default.N16QP1547H192H32.insecure_copy(13, 12), "N16QP1547H192H32 moduli (arcsine), logN=13, logSlots=12", [(2, 2)])
+
+
+def test_concurrent_bootstraps_of(literal: btp_default.DefaultParametersLiteral, tag: str, layouts: list[Tuple[int, int]]):
     bc = new_bootstrap_context(literal, False)
     params = bc.tc.params
     slots = params.slots()
     default_threads = lattiseq_threads()
 
-    for workers, threads in [(4, 1), (4, 2), (2, 4)]:
+    for workers, threads in layouts:
         set_lattiseq_threads(threads)
         openmp.set_max_active_levels(2)
         copies = [bc.btp.shallow_copy() for _ in range(workers)]
@@ -1915,6 +2100,20 @@ def test_concurrent_bootstraps():
             worst_precision >= BOOTSTRAP_MIN_PRECISION and all_at_level(outs, bc.btp.output_level()),
             f"lowest mean precision {worst_precision:.2f} bits")
 
+        # bootstrap_with_range on the same copies, from level 0 and from level 3
+        log_range = 8
+        large = [random_values(slots, float(1 << log_range)) for _ in range(n)]
+        cts = [encrypt_values(bc.tc, large[i], 0 if i % 2 == 0 else 3, params.default_scale) for i in range(n)]
+
+        @par(num_threads=workers)
+        for w in range(workers):
+            btp = copies[w]
+            for j in range(per_worker):
+                outs[w * per_worker + j] = btp.bootstrap_with_range(cts[w * per_worker + j], log_range)
+
+        for i in range(n):
+            check_values(f"Concurrent bootstrap_with_range({log_range}) {i} of {n} ({workers} workers x {threads} threads) [{tag}]", decrypt_values(bc.tc, outs[i]), large[i], 1e-6 * float(1 << log_range))
+
     set_lattiseq_threads(default_threads)
     openmp.set_max_active_levels(1)
     check_true("Lattiseq thread count restored", lattiseq_threads() == default_threads, f"{lattiseq_threads()} threads")
@@ -1936,7 +2135,7 @@ def test_bootstrapping():
 
     test_evaluator_additions(test_literal_two_p(), "logN=12, 8 Q moduli, 2 P moduli")
     test_evaluator_additions(test_literal_three_p(), "logN=12, 7 Q moduli, 3 P moduli")
-    test_evaluator_additions_single_special_prime(test_literal_one_p(), "logN=12, 5 Q moduli, 1 P modulus")
+    test_evaluator_additions(test_literal_one_p(), "logN=12, 5 Q moduli, 1 P modulus")
 
     test_linear_transforms(test_literal_two_p(), "logN=12, 8 Q moduli, 2 P moduli")
     test_linear_transforms(test_literal_three_p(), "logN=12, 7 Q moduli, 3 P moduli")

@@ -206,9 +206,7 @@ class EvaluationKeys:
 # bootstraps with needs its own rotations in the same key set.
 def gen_evaluation_keys(btp_params: Parameters, ckks_params: ckks.Parameters, sk: rlwe.SecretKey, extra_rotations: list[int] = list[int]()) -> EvaluationKeys:
     kgen = ckks.new_key_generator(ckks_params)
-    rotations = btp_params.rotations_for_bootstrapping(ckks_params)
-    for k in extra_rotations:
-        if k not in rotations: rotations.append(k)
+    rotations = _distinct_rotations(btp_params, ckks_params, extra_rotations)
     rlk = kgen.gen_relinearization_key(sk, 1)
     rotkeys = kgen.gen_rotation_keys_for_rotations(rotations, True, sk)
     swk_dts, swk_std = btp_params.gen_encapsulation_switching_keys(ckks_params, sk)
@@ -216,18 +214,31 @@ def gen_evaluation_keys(btp_params: Parameters, ckks_params: ckks.Parameters, sk
     return EvaluationKeys(rlk=rlk, rtks=rotkeys, swk_dts=swk_dts, swk_std=swk_std)
 
 
+# The bootstrapping's rotations and the extra ones, one per Galois element: rotations k and k + N/2 are the same
+# automorphism, so one key serves both (L-132: an extra rotation aliasing one of the bootstrapping's was counted and
+# generated twice).
+def _distinct_rotations(btp_params: Parameters, ckks_params: ckks.Parameters, extra_rotations: list[int]) -> list[int]:
+    rotations = list[int]()
+    gal_els = set[u64]()
+    for k in btp_params.rotations_for_bootstrapping(ckks_params) + extra_rotations:
+        gal_el = ckks_params.galois_element_for_column_rotation_by(k)
+        if gal_el not in gal_els:
+            gal_els.add(gal_el)
+            rotations.append(k)
+    return rotations
+
+
 # evaluation_keys_size returns the size in bytes of the coefficients of the evaluation keys that
 # gen_evaluation_keys generates for these parameters, without generating them: the relinearization key,
 # one key per rotation, the conjugation key and the two encapsulation keys.
 # (Not in Lattigo. At logN = 16 these keys do not fit a laptop, which is worth knowing beforehand.)
 def evaluation_keys_size(btp_params: Parameters, ckks_params: ckks.Parameters, extra_rotations: list[int] = list[int]()) -> int:
-    rotations = btp_params.rotations_for_bootstrapping(ckks_params)
-    for k in extra_rotations:
-        if k not in rotations: rotations.append(k)
+    rotations = _distinct_rotations(btp_params, ckks_params, extra_rotations)
 
     q_count, p_count = ckks_params.q_count(), ckks_params.p_count()
     poly_qp = (q_count + p_count) * ckks_params.n() * 8
-    switching_key = ckks_params.decomp_rns(q_count - 1, p_count - 1) * 2 * poly_qp
+    # A key holds decomp_rns x decomp_pw2 elements of two polynomials (L-132: decomp_pw2 was left out)
+    switching_key = ckks_params.decomp_rns(q_count - 1, p_count - 1) * ckks_params.decomp_pw2(q_count - 1, p_count - 1) * 2 * poly_qp
 
     size = (len(rotations) + 2) * switching_key
     if btp_params.ephemeral_secret_weight != 0:
@@ -292,9 +303,29 @@ class Bootstrapper:
     # max_log_range returns the largest log_range that bootstrap_with_range accepts for a ciphertext at
     # level 0 with the given scale: log2((Q0 / message ratio) / scale), rounded down. Zero means that
     # only values in [-1, 1] fit; a negative result means that such a ciphertext cannot be bootstrapped.
-    # A ciphertext at level 1 or more has no such limit: one level is used to match its scale.
+    # At level 1 or more see max_log_range_above_level_0.
     def max_log_range(self, scale: float) -> int:
         return int(math.floor(math.log2(self.q0_over_message_ratio / scale) + 1e-9))
+
+    # max_log_range_above_level_0 returns the largest log_range that bootstrap_with_range accepts for a ciphertext at
+    # level 1 or more with the given scale, at most 62 (-1: none). bootstrap matches the scale there with one level: it
+    # multiplies by the integer round(x), x = (Q0 / message ratio) * Q1 / (scale * 2^log_range), and divides by Q1
+    # (Evaluator.set_scale), so the output is off by |round(x) - x| / x (level_1_match_error). A log_range is accepted
+    # while that is at most 2^-10: past it the output was off by up to 25% (x near 4/3), by a factor of up to 2 (x in
+    # [1/2, 1)), then zero (L-125). The error only grows with log_range, so every smaller log_range is accepted too. At
+    # the default sets' default scales an accepted log_range is off by 6.1e-5 at most (N15QP880H16384H32; the others
+    # 1.2e-6 or less); at other scales the limit can be up to 10 lower.
+    def max_log_range_above_level_0(self, scale: float) -> int:
+        limit = -1
+        while limit < 62 and self.level_1_match_error(scale, limit + 1) <= 1.0 / 1024.0:
+            limit += 1
+        return limit
+
+    # level_1_match_error returns |round(x) - x| / x, the relative error of the scale matching of bootstrap_with_range
+    # at level 1 or more (see max_log_range_above_level_0); 1 where round(x) is 0.
+    def level_1_match_error(self, scale: float, log_range: int) -> float:
+        x = self.q0_over_message_ratio * float(self.params.ring_q.modulus[1]) / (scale * math.pow(2.0, float(log_range)))
+        return abs(math.floor(x + 0.5) - x) / x
 
     # check_keys checks if all the necessary keys are present in the instantiated Bootstrapper
     def check_keys(self, btp_keys: EvaluationKeys):
@@ -362,8 +393,8 @@ def new_bootstrapper(params: ckks.Parameters, btp_params: Parameters, btp_keys: 
     if btp_params.eval_mod_parameters.level_start - btp_params.eval_mod_parameters.depth() != btp_params.slots_to_coeffs_parameters.level_start:
         raise ValueError("starting level and depth of SineEvalParameters inconsistent starting level of CoeffsToSlotsParameters")
 
-    # Not checked by Lattigo, which fails later: the circuit starts at the top of the moduli chain and
-    # reduces modulo Q0.
+    # Not checked by Lattigo, where such a set works: this port requires the circuit to start at the top of the
+    # moduli chain (a set with moduli above CoeffsToSlots' level_start bootstraps right past this check).
     if btp_params.coeffs_to_slots_parameters.level_start != params.max_level():
         raise ValueError("starting level of CoeffsToSlotsParameters must be the maximum level of the scheme parameters")
 
@@ -503,7 +534,7 @@ class Bootstrapper:
                 evaluator.drop_level(ct_low, ct_low.level())
         else:
             if self.q0_over_message_ratio < ct_low.scale:
-                raise ValueError("Cannot bootstrap: ciphetext scale > q/||m||)")
+                raise ValueError("Cannot bootstrap: ciphertext scale > q/||m||")
 
             # An integer constant mult by floor((Q0/Delta_m)/ctscale): rounded down, so that the scale stays at or below
             # Q0/MessageRatio (rounded up, it could reach 4/3 of it, outside the range EvalMod is built for)
@@ -560,10 +591,19 @@ class Bootstrapper:
     # 2^log_range. That multiplies the error of the bootstrapping by 2^log_range as well: log_range bits of
     # precision are traded for log_range bits of range.
     #
-    # With an input at level 0, s * 2^log_range must not exceed Q0 / message ratio: see max_log_range.
+    # With an input at level 0, s * 2^log_range must not exceed Q0 / message ratio: see max_log_range. At level 1 or
+    # more, log_range must not exceed max_log_range_above_level_0(s) (L-125: past it the scale matching was off by more
+    # than 2^-10, up to a factor of 2, then zero), and at every level it must not exceed 62 (2^log_range multiplies the
+    # result as a 64-bit integer).
     def bootstrap_with_range(self, ct_in: Ciphertext, log_range: int) -> Ciphertext:
         if log_range < 0:
             raise ValueError("Cannot bootstrap: log_range must not be negative")
+        if log_range > 62:
+            raise ValueError(f"Cannot bootstrap: log_range ({log_range}) must be at most 62")
+        if ct_in.level() >= 1:
+            limit = self.max_log_range_above_level_0(ct_in.scale)
+            if log_range > limit:
+                raise ValueError(f"Cannot bootstrap: log_range ({log_range}) must be at most {limit} at level {ct_in.level()} and the scale 2^{math.log2(ct_in.scale):.5f}: the scale matching would be off by {self.level_1_match_error(ct_in.scale, log_range):.2e}, more than 2^-10 (max_log_range_above_level_0)")
 
         if log_range == 0:
             return self.bootstrap(ct_in)
@@ -582,12 +622,14 @@ class Bootstrapper:
     # becomes a ciphertext modulo Q of m + Q0 * I, for a small integer polynomial I.
     # With an ephemeral secret, the ciphertext is switched to the sparse key first, which keeps I small,
     # and switched back to the dense key once it is extended.
-    # The input is modified (it is switched to the sparse key in place).
-    def mod_up_from_q0(self, ct: Ciphertext) -> Ciphertext:
+    # The input is not modified: the key switch and the inverse NTT work on a copy (they left the input out of the
+    # NTT domain, flagged in it, L-134; bootstrap passes a copy of its own).
+    def mod_up_from_q0(self, ct_in: Ciphertext) -> Ciphertext:
         evaluator = self.evaluator
         params = self.params
         has_swk_dts = len(self.swk_dts.value) != 0
         has_swk_std = len(self.swk_std.value) != 0
+        ct = ct_in.copy()
 
         if has_swk_dts:
             evaluator.switch_keys(ct, self.swk_dts, ct)

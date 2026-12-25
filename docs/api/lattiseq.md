@@ -32,9 +32,6 @@ Lattiseq is a ground-up Codon reimplementation of the Go-based [Lattigo](https:/
 
 `PN14QP438` is the default (`DEFAULT_PARAMS`). A ciphertext's highest level is one less than its number of Q moduli.
 
-`PN12QP109CI`, `PN13QP218CI` and `PN14QP438CI` are conjugate-invariant variants. They hold twice as many slots, for
-computations on real numbers only.
-
 The ring's CRT reconstruction (decoding to big integers, E2S, the refresh protocol) works at every level whose modulus
 fits the 512-bit integer in use: up to level 11 of `PN15QP880` and level 9 of `PN16QP1761` (the default `PN14QP438` fits
 whole). A level above that is refused with a `ValueError`.

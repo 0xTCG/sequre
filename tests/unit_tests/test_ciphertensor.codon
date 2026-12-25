@@ -9,13 +9,13 @@ from sequre.types.ciphertensor import (
     Ciphertensor, MATMUL_VIA_MPC, MATMUL_V1, MATMUL_V2, MATMUL_V3, MATMUL_BSGS, MATMUL_TNT, MATMUL_V2_T, MATMUL_TN,
     MATMUL_V3_11)
 from sequre.utils.stats import precision_stats
-from sequre.utils.testing import assert_eq, assert_neq, assert_eq_approx, same_at_every_party
+from sequre.utils.testing import assert_eq, assert_neq, assert_eq_approx, assert_leq, same_at_every_party
 from sequre.utils.utils import zeros, random_floats
 from sequre.constants import ENC_DIAG, ENC_ROW, ENC_COL, MHE_MPC_SWITCH_COST_ESTIMATE
 
 from sequre.types.sharetensor import Sharetensor
 
-from multiparty_testing import assert_parties_in_step, shared_storage, placeholders_intact, common_ciphertexts
+from multiparty_testing import assert_parties_in_step, shared_storage, placeholders_intact, common_ciphertexts, errors_to_largest
 from sharetensor_contract import check_contract
 
 
@@ -673,21 +673,25 @@ def test_ciphertensor_matrix_multiplication(mpc, rows: int, cols: int, only_gene
                 encrypted_values_1_d_contig = Ciphertensor[ckks.Ciphertext].enc(mpc, values_1, encoding=ENC_DIAG)
                 encrypted_values_2_d_contig = Ciphertensor[ckks.Ciphertext].enc(mpc, values_2.transpose(), encoding=ENC_DIAG)
                 result_v3_11 = encrypted_values_1_d_contig._matmul_v3(mpc, encrypted_values_2_d_contig, debug=True)
+                revealed_v3_11 = result_v3_11.reveal(mpc, T=float)
                 stats = precision_stats(
                     mpc=mpc,
-                    result=result_v3_11.reveal(mpc, T=float).tolist(),
+                    result=revealed_v3_11.tolist(),
                     expected=array(values_1) @ array(values_2).T)
                 assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor _matmul_v3 (diag-wise x diag-wise, A @ B.T) for shape ({rows}, {cols})", stats.min_precision.l2 > 4, True)
+                _check_within_largest(mpc, revealed_v3_11, array(values_1) @ array(values_2).T, 4e-6, f"_matmul_v3 (diag-wise x diag-wise, A @ B.T) for shape ({rows}, {cols})")
 
             if rows_cols_diag and cols_rows_diag and Ciphertensor._v3_11_supported(cols, rows, cols, slots):
                 encrypted_values_1_d_contig = Ciphertensor[ckks.Ciphertext].enc(mpc, values_1.transpose(), encoding=ENC_DIAG)
                 encrypted_values_2_d_contig = Ciphertensor[ckks.Ciphertext].enc(mpc, values_2, encoding=ENC_DIAG)
                 result_v3_11 = encrypted_values_1_d_contig._matmul_v3(mpc, encrypted_values_2_d_contig, debug=True)
+                revealed_v3_11 = result_v3_11.reveal(mpc, T=float)
                 stats = precision_stats(
                     mpc=mpc,
-                    result=result_v3_11.reveal(mpc, T=float).tolist(),
+                    result=revealed_v3_11.tolist(),
                     expected=array(values_1).T @ array(values_2))
                 assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor _matmul_v3 (diag-wise x diag-wise, A.T @ B) for shape ({rows}, {cols})", stats.min_precision.l2 > 4, True)
+                _check_within_largest(mpc, revealed_v3_11, array(values_1).T @ array(values_2), 4e-6, f"_matmul_v3 (diag-wise x diag-wise, A.T @ B) for shape ({rows}, {cols})")
 
             result_t = encrypted_values_1.T @ values_2
 
@@ -776,9 +780,29 @@ def _check_matmul_layout(mpc, result, route: int, first_shape: List[int], other_
     assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor {msg}: layout", _matmul_layout_of(result), expected)
 
 
-def _check_matmul_value(mpc, result, expected, msg: str):
-    stats = precision_stats(mpc=mpc, result=result.reveal(mpc, T=float).tolist(), expected=expected)
+def _check_matmul_value(mpc, result, expected, msg: str, max_rel: float = 0.0):
+    revealed = result.reveal(mpc, T=float)
+    stats = precision_stats(mpc=mpc, result=revealed.tolist(), expected=expected)
     assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor {msg}", stats.min_precision.l2 > 4, True)
+    if max_rel > 0.0:
+        _check_within_largest(mpc, revealed, expected, max_rel, msg)
+
+
+def _check_within_largest(mpc, revealed, expected, max_rel: float, msg: str):
+    # M-LAT-06: a product whose partial products met at one level a rescale's ratio apart (a diagonal moved by masks
+    # and one that was not) kept Lattigo's residual, a bias of 2e-5 to 8e-5 of the values at the parent
+    worst, _ = errors_to_largest(revealed, expected)
+    assert_leq(f"CP{mpc.pid}:\tSequre MHE ciphertensor {msg}: the largest error within {max_rel} of the largest value", worst, max_rel)
+
+
+def _check_result_levels(mpc, result, below_top: List[int], msg: str):
+    # The result's levels, counted down from a fresh encryption's: aligning the scales of the products (M-LAT-06)
+    # moves none of them. Empty: not checked
+    if not below_top:
+        return
+    top = mpc.mhe.crypto_params.params.max_level()
+    levels = sorted(list(set([top - c.level() for c in result._data])))
+    assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor {msg}: result levels {below_top} below the top", levels, below_top)
 
 
 def _check_routed_matmul(mpc, result, expected, msg: str):
@@ -958,45 +982,299 @@ def _tn_case(mpc, n: int, m: int, q: int, label: str):
         _check_matmul_value(mpc, result, array(values_1) @ array(values_2), msg)
 
 
-def _v3_01_case(mpc, p: int, m: int, q: int, plaintext_other: bool, transposed_other: bool, label: str):
-    # _matmul_v3_01 directly: A (p x m) row-wise @ B (m x q) diagonal-encoded (or B^T diagonal-encoded, lazily transposed)
+def _below_top(mpc, encrypted: Ciphertensor[ckks.Ciphertext], below_top: int, alternate: bool = False) -> Ciphertensor[ckks.Ciphertext]:
+    # The operand dropped by below_top levels (0: as encrypted; the bootstrap level is 5 below the top here), and with
+    # alternate its odd stored ciphertexts a level lower again (pieces that came down through different levels)
+    if below_top:
+        encrypted._data = mpc.mhe.drop_level(encrypted._data, mpc.mhe.crypto_params.params.max_level() - below_top)
+    if alternate:
+        for k in range(1, len(encrypted._data), 2):
+            encrypted._data[k] = mpc.mhe.drop_level([encrypted._data[k]], encrypted._data[k].level() - 1)[0]
+    return encrypted
+
+
+def _levels_cycled(mpc, encrypted: Ciphertensor[ckks.Ciphertext], below_top: List[int]) -> Ciphertensor[ckks.Ciphertext]:
+    # Stored ciphertext k dropped to below_top[k % len(below_top)] levels below the top, where it is above that (none
+    # where below_top is empty): pieces that came down through different levels, on both operands
+    top = mpc.mhe.crypto_params.params.max_level()
+    for k in range(len(encrypted._data) if below_top else 0):
+        if top - below_top[k % len(below_top)] < encrypted._data[k].level():
+            encrypted._data[k] = mpc.mhe.drop_level([encrypted._data[k]], top - below_top[k % len(below_top)])[0]
+    return encrypted
+
+
+def _levels_label(levels: Tuple[int, int], alternate: Tuple[bool, bool] = (False, False), cycles: Tuple[List[int], List[int]] = (List[int](), List[int]())) -> str:
+    label = ""
+    if levels[0] != 0 or levels[1] != 0:
+        label += f", operands {levels[0]} and {levels[1]} levels below the top"
+    if alternate[0] or alternate[1]:
+        which = "first" if alternate[0] else "second"
+        label += f", the {which} operand's stored diagonals at two levels"
+    if cycles[0] or cycles[1]:
+        label += f", stored diagonals {cycles[0]} and {cycles[1]} levels below the top, cycled"
+    return label
+
+
+def _check_bootstraps(mpc, before: int, per_party: int, msg: str):
+    # The bootstraps a kernel took on per-party operands (-1: not checked), per_party for each compute party's (every
+    # party counts every compute party's councils): a piece at the bootstrap level that moves is bootstrapped once for
+    # all its moved products (M-LAT-06, the user's "Include it"), where each product bootstrapped its own copy
+    if per_party >= 0:
+        assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor {msg}: {per_party} bootstraps per compute party", mpc.stats.secure_bootstrap_count - before, per_party * (mpc.comms.number_of_parties - 1))
+
+
+def _v3_01_case(mpc, p: int, m: int, q: int, plaintext_other: bool, transposed_other: bool, label: str, below_top: List[int], max_rel: float = 0.0, levels: Tuple[int, int] = (0, 0), alternate: Tuple[bool, bool] = (False, False)):
+    # _matmul_v3_01 directly: A (p x m) row-wise @ B (m x q) diagonal-encoded (or B^T diagonal-encoded, lazily
+    # transposed), the ciphertexts levels[0] and levels[1] below a fresh encryption's
     with mpc.randomness.global_stream():
         values_1 = random_floats((p, m), scale=1)
         values_2 = random_floats((m, q), scale=1)
     if mpc.pid > 0:
         other_label = " plaintext" if plaintext_other else (" lazily transposed" if transposed_other else "")
-        msg = f"_matmul_v3_01 {label} ({p}x{m} @ diagonal {m}x{q}{other_label})"
-        encrypted_1 = Ciphertensor[ckks.Ciphertext].enc(mpc, values_1, encoding=ENC_ROW)
+        msg = f"_matmul_v3_01 {label} ({p}x{m} @ diagonal {m}x{q}{other_label}{_levels_label(levels, alternate)})"
+        encrypted_1 = _below_top(mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, values_1, encoding=ENC_ROW), levels[0], alternate[0])
         if plaintext_other:
             result = encrypted_1._matmul_v3(mpc, Ciphertensor[ckks.Plaintext].enc(mpc, values_2, encoding=ENC_DIAG), debug=False)
         elif transposed_other:
-            result = encrypted_1._matmul_v3(mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, values_2.transpose(), encoding=ENC_DIAG).T, debug=False)
+            result = encrypted_1._matmul_v3(mpc, _below_top(mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, values_2.transpose(), encoding=ENC_DIAG), levels[1], alternate[1]).T, debug=False)
         else:
-            result = encrypted_1._matmul_v3(mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, values_2, encoding=ENC_DIAG), debug=False)
+            result = encrypted_1._matmul_v3(mpc, _below_top(mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, values_2, encoding=ENC_DIAG), levels[1], alternate[1]), debug=False)
         _check_matmul_layout(mpc, result, MATMUL_V3, [p, m], [m, q], msg)
-        _check_matmul_value(mpc, result, array(values_1) @ array(values_2), msg)
+        _check_result_levels(mpc, result, below_top, msg)
+        _check_matmul_value(mpc, result, array(values_1) @ array(values_2), msg, max_rel)
 
 
-def _v3_11_case(mpc, p: int, m: int, q: int, transposed_1: bool, transposed_2: bool, label: str):
-    # _matmul_v3_11 directly: A (p x m) @ B (m x q), both diagonal-encoded (or their transposes, lazily transposed)
+def _v3_11_case(mpc, p: int, m: int, q: int, transposed_1: bool, transposed_2: bool, label: str, below_top: List[int], max_rel: float = 0.0, levels: Tuple[int, int] = (0, 0), alternate: Tuple[bool, bool] = (False, False), bootstraps: int = -1, cycles: Tuple[List[int], List[int]] = (List[int](), List[int]()), value_scale: float = 1.0):
+    # _matmul_v3_11 directly: A (p x m) @ B (m x q), both diagonal-encoded (or their transposes, lazily transposed),
+    # the ciphertexts levels[0] and levels[1] below a fresh encryption's (alternate: the odd ones a level lower again;
+    # cycles: each stored ciphertext at its own level, _levels_cycled), bootstraps per compute party, values below
+    # value_scale
     with mpc.randomness.global_stream():
-        values_1 = random_floats((p, m), scale=1)
-        values_2 = random_floats((m, q), scale=1)
+        values_1 = random_floats((p, m), scale=value_scale)
+        values_2 = random_floats((m, q), scale=value_scale)
     if mpc.pid > 0:
         first_label = " (T)" if transposed_1 else ""
         second_label = " (T)" if transposed_2 else ""
-        msg = f"_matmul_v3_11 {label} (diagonal {p}x{m}{first_label} @ diagonal {m}x{q}{second_label})"
+        msg = f"_matmul_v3_11 {label} (diagonal {p}x{m}{first_label} @ diagonal {m}x{q}{second_label}{_levels_label(levels, alternate, cycles)})"
+        encrypted_1 = Ciphertensor[ckks.Ciphertext].enc(mpc, values_1.transpose() if transposed_1 else values_1, encoding=ENC_DIAG)
+        encrypted_1 = _levels_cycled(mpc, _below_top(mpc, encrypted_1, levels[0], alternate[0]), cycles[0])
         if transposed_1:
-            encrypted_1 = Ciphertensor[ckks.Ciphertext].enc(mpc, values_1.transpose(), encoding=ENC_DIAG).T
-        else:
-            encrypted_1 = Ciphertensor[ckks.Ciphertext].enc(mpc, values_1, encoding=ENC_DIAG)
+            encrypted_1 = encrypted_1.T
+        encrypted_2 = Ciphertensor[ckks.Ciphertext].enc(mpc, values_2.transpose() if transposed_2 else values_2, encoding=ENC_DIAG)
+        encrypted_2 = _levels_cycled(mpc, _below_top(mpc, encrypted_2, levels[1], alternate[1]), cycles[1])
         if transposed_2:
-            encrypted_2 = Ciphertensor[ckks.Ciphertext].enc(mpc, values_2.transpose(), encoding=ENC_DIAG).T
-        else:
-            encrypted_2 = Ciphertensor[ckks.Ciphertext].enc(mpc, values_2, encoding=ENC_DIAG)
+            encrypted_2 = encrypted_2.T
+        before = mpc.stats.secure_bootstrap_count
         result = encrypted_1._matmul_v3(mpc, encrypted_2, debug=False)
+        _check_bootstraps(mpc, before, bootstraps, msg)
         _check_matmul_layout(mpc, result, MATMUL_V3_11, [p, m], [m, q], msg)
-        _check_matmul_value(mpc, result, array(values_1) @ array(values_2), msg)
+        _check_result_levels(mpc, result, below_top, msg)
+        _check_matmul_value(mpc, result, array(values_1) @ array(values_2), msg, max_rel)
+
+
+def _chain_case(mpc, p: int, m: int, q: int, r: int, label: str, below_top: List[int], max_rel: float):
+    # (A @ B) @ C through the public matmul at every party, all diagonal-encoded at the top level: the first product's
+    # sums leave at scales a rescale's ratio apart, and the second moves C's diagonals onto the scales their terms need
+    # (M-LAT-06; review c37-r2-2)
+    with mpc.randomness.global_stream():
+        values_1 = random_floats((p, m), scale=1)
+        values_2 = random_floats((m, q), scale=1)
+        values_3 = random_floats((q, r), scale=1)
+    msg = f"(A @ B) @ C, {label} (diagonal {p}x{m} @ diagonal {m}x{q} @ diagonal {q}x{r})"
+    first = Ciphertensor[ckks.Ciphertext].enc(mpc, values_1, encoding=ENC_DIAG).matmul(mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, values_2, encoding=ENC_DIAG))
+    result = first.matmul(mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, values_3, encoding=ENC_DIAG))
+    if mpc.pid > 0:
+        _check_result_levels(mpc, result, below_top, msg)
+        _check_matmul_value(mpc, result, (array(values_1) @ array(values_2)) @ array(values_3), msg, max_rel)
+
+
+def _results_case(mpc, kind: str, p: int, m: int, q: int, label: str, below_top: List[int], max_rel: float):
+    # A product's result in a next product through the public matmul at every party, all diagonal-encoded: X = A (p x
+    # m) @ B (m x q) at the top level, then X @ X.T ("gram"), X @ C with C (q x q) an ndarray ("plain"), or E (q x q) @
+    # F (q x q) times Y.T, Y = A (lazily transposed, at the top level) @ B (lazily transposed, a level below) ("apart").
+    # The first product's diagonals that end at one level leave at one scale (M-LAT-06; review c37-r3-2: two scales a
+    # rescale's ratio apart, so the next product kept the residual: with these cases run alone 4.5e-5, 3.6e-5 and
+    # 5.9e-5 of the largest value, 7.9e-5, 6.1e-5 and 3.0e-5 at the parent; review c37-r4-4)
+    with mpc.randomness.global_stream():
+        values_1 = random_floats((p, m), scale=1)
+        values_2 = random_floats((m, q), scale=1)
+        values_3 = random_floats((q, q), scale=1)
+        values_4 = random_floats((q, q), scale=1)
+    first_value = array(values_1) @ array(values_2)
+    if kind == "apart":
+        encrypted_1 = Ciphertensor[ckks.Ciphertext].enc(mpc, values_1.transpose(), encoding=ENC_DIAG)
+        encrypted_2 = Ciphertensor[ckks.Ciphertext].enc(mpc, values_2.transpose(), encoding=ENC_DIAG)
+        if mpc.pid > 0:
+            encrypted_2 = _below_top(mpc, encrypted_2, 1)
+        first = encrypted_1.T.matmul(mpc, encrypted_2.T)
+        other = Ciphertensor[ckks.Ciphertext].enc(mpc, values_3, encoding=ENC_DIAG).matmul(mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, values_4, encoding=ENC_DIAG))
+        result = other.matmul(mpc, first.T)
+        expected = (array(values_3) @ array(values_4)) @ first_value.T
+        msg = f"E @ F @ (A @ B).T, A and B lazily transposed, B a level below (diagonal {q}x{q} @ diagonal {q}x{q} @ ({p}x{m} @ {m}x{q}).T)"
+    else:
+        first = Ciphertensor[ckks.Ciphertext].enc(mpc, values_1, encoding=ENC_DIAG).matmul(mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, values_2, encoding=ENC_DIAG))
+        if kind == "gram":
+            result = first.matmul(mpc, first.T)
+            expected = first_value @ first_value.T
+            msg = f"X @ X.T, X = A @ B (diagonal {p}x{m} @ diagonal {m}x{q})"
+        else:
+            result = first.matmul(mpc, array(values_3))
+            expected = first_value @ array(values_3)
+            msg = f"X @ ndarray, X = A @ B (diagonal {p}x{m} @ diagonal {m}x{q}, then plaintext {q}x{q})"
+    if mpc.pid > 0:
+        _check_result_levels(mpc, result, below_top, f"{label}: {msg}")
+        _check_matmul_value(mpc, result, expected, f"{label}: {msg}", max_rel)
+
+
+def _plain_second_case(mpc, p: int, m: int, q: int, cycle: List[int], label: str, below_top: List[int], max_rel: float):
+    # A (p x m) diagonal-encoded, its stored diagonals cycle levels below the top, .matmul(mpc, B) with B (m x q) an
+    # ndarray at every party: a plaintext piece is encoded again at the scale its term needs (M-LAT-06; review
+    # c37-r3-3: the parent's residual, with these cases run alone 5.1e-5 and 2.2e-5 of the largest value; review
+    # c37-r4-4)
+    with mpc.randomness.global_stream():
+        values_1 = random_floats((p, m), scale=1)
+        values_2 = random_floats((m, q), scale=1)
+    encrypted = Ciphertensor[ckks.Ciphertext].enc(mpc, values_1, encoding=ENC_DIAG)
+    if mpc.pid > 0:
+        encrypted = _levels_cycled(mpc, encrypted, cycle)
+    result = encrypted.matmul(mpc, array(values_2))
+    msg = f"{label} (diagonal {p}x{m}, stored diagonals {cycle} levels below the top, cycled, @ plaintext {m}x{q})"
+    if mpc.pid > 0:
+        _check_result_levels(mpc, result, below_top, msg)
+        _check_matmul_value(mpc, result, array(values_1) @ array(values_2), msg, max_rel)
+
+
+def _declared_scale_case(mpc):
+    # _matmul_v3_11 on A (3 x 3, lazily transposed, its stored diagonals 1 and 0 levels below the top, cycled) and B (3
+    # x 6, a level below), known values: two terms of one sum whose operands both set their level stand at two scales;
+    # the plan's target is the scale the sum declares, the larger one (review c37-r3-1: the earlier rule took the
+    # smaller one, 6.4e-5 of the largest value), and the masks of their rotation take it (review c37-r4-5: 1.9e-5
+    # before, 2.3e-5 at the parent; c37-r4-2)
+    values_1 = array([[float((i * 7 + j * 5 + 3) % 11) * 0.5 + 0.25 for j in range(3)] for i in range(3)])
+    values_2 = array([[float((i * 7 + j * 5 + 6) % 11) * 0.5 + 0.25 for j in range(6)] for i in range(3)])
+    msg = "_matmul_v3_11 first lazily transposed (diagonal 3x3 (T), stored diagonals 1 and 0 levels below the top, cycled, @ diagonal 3x6 a level below)"
+    if mpc.pid > 0:
+        encrypted_1 = _levels_cycled(mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, values_1.transpose(), encoding=ENC_DIAG), [1, 0]).T
+        encrypted_2 = _below_top(mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, values_2, encoding=ENC_DIAG), 1)
+        result = encrypted_1._matmul_v3(mpc, encrypted_2, debug=False)
+        _check_result_levels(mpc, result, [3, 4], msg)
+        _check_matmul_value(mpc, result, values_1 @ values_2, msg, 4e-6)
+
+
+def _natural_levels(mpc, encrypted: Ciphertensor[ckks.Ciphertext], k: int, odd: bool) -> Ciphertensor[ckks.Ciphertext]:
+    # The odd (or even) stored ciphertexts brought down k levels as a program does, by products with ones at the
+    # default scale S and rescales (each one's scale S * S / q), not dropped
+    params = mpc.mhe.crypto_params.params
+    evaluator = mpc.mhe.crypto_params.evaluator
+    for i in range(1 if odd else 0, len(encrypted._data), 2):
+        c = encrypted._data[i]
+        for _ in range(k):
+            ones = mpc.mhe.enc_vector([1.0 for _ in range(params.slots())], T=ckks.Plaintext, level=c.level(), scale=params.default_scale)[0]
+            evaluator.mul_relin(c, ones, False, c)
+            mpc.mhe.rescale([c], params.default_scale)
+    return encrypted
+
+
+def _natural_case(mpc):
+    # _matmul_v3_11 on A (4 x 2) and B (2 x 4), both lazily transposed, A's odd stored diagonals 3 levels down and B's
+    # even ones 1 by products and rescales: terms whose operands both set their level stand at two scales, and the
+    # masks of their rotation take the target (review c37-r4-5, in a run of it alone: 1.1e-5 of the largest value
+    # before, 3.6e-5 at the parent). Inputs below 4, as _rows_summed_case's (review c37-r5-2).
+    with mpc.randomness.global_stream():
+        values_1 = random_floats((4, 2), scale=4)
+        values_2 = random_floats((2, 4), scale=4)
+    if mpc.pid > 0:
+        msg = "_matmul_v3_11 both lazily transposed (diagonal 4x2 (T) @ diagonal 2x4 (T), the first's odd stored diagonals 3 levels down and the second's even ones 1 by products and rescales)"
+        encrypted_1 = _natural_levels(mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, values_1.transpose(), encoding=ENC_DIAG), 3, True).T
+        encrypted_2 = _natural_levels(mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, values_2.transpose(), encoding=ENC_DIAG), 1, False).T
+        before = mpc.stats.secure_bootstrap_count
+        result = encrypted_1._matmul_v3(mpc, encrypted_2, debug=False)
+        _check_bootstraps(mpc, before, 3, msg)
+        _check_result_levels(mpc, result, [1, 4], msg)
+        _check_matmul_value(mpc, result, array(values_1) @ array(values_2), msg, 4e-6)
+
+
+def _rows_summed_case(mpc, p: int, m: int, q: int, transposed_1: bool, transposed_2: bool, cycles: Tuple[List[int], List[int]], below_top: List[int]):
+    # _matmul_v3_11 (a wide or square result), then the result's stored diagonals added to each other, as a fold or a
+    # next operation adds them: the sums that end at one level leave at one scale, so that add is exact (reviews
+    # c37-r4-1 and -5: before the masks took a scale neither operand can, a sum stayed at its own). Inputs below 4:
+    # below 1, an inner size of 2 gave a largest value under 1, and the noise of a refresh and a decryption (about
+    # 2^-18) came within the bound.
+    with mpc.randomness.global_stream():
+        values_1 = random_floats((p, m), scale=4)
+        values_2 = random_floats((m, q), scale=4)
+    if mpc.pid > 0:
+        first_label = " (T)" if transposed_1 else ""
+        second_label = " (T)" if transposed_2 else ""
+        msg = f"_matmul_v3_11 result's stored diagonals summed (diagonal {p}x{m}{first_label} @ diagonal {m}x{q}{second_label}{_levels_label((0, 0), (False, False), cycles)})"
+        encrypted_1 = _levels_cycled(mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, values_1.transpose() if transposed_1 else values_1, encoding=ENC_DIAG), cycles[0])
+        if transposed_1:
+            encrypted_1 = encrypted_1.T
+        encrypted_2 = _levels_cycled(mpc, Ciphertensor[ckks.Ciphertext].enc(mpc, values_2.transpose() if transposed_2 else values_2, encoding=ENC_DIAG), cycles[1])
+        if transposed_2:
+            encrypted_2 = encrypted_2.T
+        result = encrypted_1._matmul_v3(mpc, encrypted_2, debug=False)
+        _check_result_levels(mpc, result, below_top, msg)
+        _check_matmul_value(mpc, result, array(values_1) @ array(values_2), msg, 4e-6)
+        # a stored row reveals as a 1 x q matrix
+        summed = result._get_rows_raw(0).copy()
+        expected = summed.reveal(mpc, T=float)
+        for i in range(1, min(p, q)):
+            row = result._get_rows_raw(i)
+            expected = expected + row.reveal(mpc, T=float)
+            summed.iadd(mpc, row)
+        worst, _ = errors_to_largest(summed.reveal(mpc, T=float), expected)
+        assert_leq(f"CP{mpc.pid}:\tSequre MHE ciphertensor {msg}: the sum's largest error within 4e-06 of its largest value", worst, 4e-6)
+
+
+def _v3_11_parties_apart_case(mpc):
+    # _matmul_v3_11 on a broadcast first operand (a public encryption, lazily transposed) at the bootstrap level and a
+    # second operand at other levels at the parties (CP2's a level above the bootstrap level): the parties plan the
+    # moves apart, and the first operand's refreshes stay in step (review c37-r2-1: the refreshed copy reused for its
+    # moved products bootstrapped it fewer times at one party; a ValueError in debug builds, a crash in release builds)
+    with mpc.randomness.global_stream():
+        values_1 = random_floats((3, 6), scale=1)
+        values_2 = random_floats((6, 3), scale=1)
+    msg = "_matmul_v3_11 first lazily transposed, broadcast, at the bootstrap level (diagonal 3x6 (T) @ diagonal 6x3, CP2's a level above the bootstrap level)"
+    if mpc.pid > 0:
+        bootstrap_level = mpc.mhe.bootstrap_min_level
+        encrypted_1 = Ciphertensor[ckks.Ciphertext].enc_public(mpc, values_1.transpose(), encoding=ENC_DIAG)
+        encrypted_1._data = mpc.mhe.drop_level(encrypted_1._data, bootstrap_level)
+        encrypted_2 = Ciphertensor[ckks.Ciphertext].enc(mpc, values_2, encoding=ENC_DIAG)
+        if mpc.pid == 2:
+            encrypted_2._data = mpc.mhe.drop_level(encrypted_2._data, bootstrap_level + 1)
+        result = encrypted_1.T._matmul_v3(mpc, encrypted_2, debug=False)
+        _check_matmul_value(mpc, result, array(values_1) @ array(values_2), msg, 4e-6)
+    assert_parties_in_step(mpc, msg)
+
+
+def _plan_one_scale_case(mpc):
+    # The scale plan itself (Ciphertensor._plan_products) on the row-wise kernel's terms, x piece i times y piece d,
+    # unrotated, into sum i, the pieces' levels and scales given by hand: both sums end at the level below the top, the
+    # first can follow a target and the second already leaves at it, so both leave at one scale (review c37-r4-1, -r5-5:
+    # without counting the second for its own scale, the first stayed at another; no input of the kernels reaches this
+    # once the masks take the rotated terms)
+    if mpc.pid == 0:
+        return
+    params = mpc.mhe.crypto_params.params
+    S = params.default_scale
+    top = params.max_level()
+    r = S / float(params.ring_q.modulus[top])
+    terms = [(i, d, 0, i) for i in range(2) for d in range(2)]
+    ys = [(top - 1, S), (top - 1, S * r)]
+    for k, xs in enumerate([[(top, S), (top - 1, S)], [(top, S), (top - 1, S * r)]]):
+        plan = Ciphertensor[ckks.Ciphertext]._plan_products(mpc, xs, True, ys, True, 8, terms)
+        # each sum's lowest level and the scale it leaves there (an add keeps the larger)
+        lowest = [top + 1, top + 1]
+        leaving = [0.0, 0.0]
+        for t in range(len(terms)):
+            i = terms[t][3]
+            if plan[t][2] < lowest[i]:
+                lowest[i], leaving[i] = plan[t][2], plan[t][3]
+            elif plan[t][2] == lowest[i]:
+                leaving[i] = max(leaving[i], plan[t][3])
+        one_scale = lowest[0] == lowest[1] and abs(leaving[0] / leaving[1] - 1.0) <= 1e-9
+        assert_eq(f"CP{mpc.pid}:\tSequre MHE ciphertensor scale plan, unrotated terms (x state {k}): the sums leave level {lowest[0]} at one scale", one_scale, True)
 
 
 def test_ciphertensor_matmul_kernels(mpc):
@@ -1011,20 +1289,83 @@ def test_ciphertensor_matmul_kernels(mpc):
     _tnt_case(mpc, slots // 2 + 4, 2, 4, True, "rows wider than half the slots")
     _tn_case(mpc, 6, 2, 4, "result columns not dividing rows")
     _tn_case(mpc, 2, 3, 5, "wide result")
-    _v3_01_case(mpc, 2, 2, 3, False, False, "wide, inner size not dividing columns")
-    _v3_01_case(mpc, 3, 6, 2, True, False, "tall, 3 tiles")
-    _v3_01_case(mpc, 2, slots, 4, True, False, "inner size equal to the slots")
-    _v3_01_case(mpc, 2, 3, 6, False, True, "wide")
-    _v3_11_case(mpc, 3, 6, 12, False, False, "wide x wide")
-    _v3_11_case(mpc, 3, 6, 3, False, False, "wide x tall, square result")
-    _v3_11_case(mpc, 6, 6, 2, False, False, "wide x tall, tall result (fold of 3)")
-    _v3_11_case(mpc, 6, 3, 1, False, False, "tall x tall")
-    _v3_11_case(mpc, 6, 3, 6, False, False, "tall x wide, square result")
-    _v3_11_case(mpc, 3, 6, 3, True, False, "first lazily transposed")
-    _v3_11_case(mpc, 3, 6, 3, False, True, "second lazily transposed")
-    # _matmul_v3_11_tall with a lazily transposed second operand, which it reads through a view (M-MHE-17)
-    _v3_11_case(mpc, 6, 3, 1, False, True, "tall x tall, second lazily transposed")
-    _v3_11_case(mpc, 6, 3, 6, False, True, "tall x wide, second lazily transposed")
+    # The result's levels below a fresh encryption's (the ciphertext cases; the plaintext ones are not checked), and,
+    # where a diagonal moved by masks met one that was not (M-LAT-06), the largest error within 4e-6 of the largest
+    # value (Lattigo's residual made it 5e-5 to 7e-5 at the parent)
+    _v3_01_case(mpc, 2, 2, 3, False, False, "wide, inner size not dividing columns", [2])
+    _v3_01_case(mpc, 3, 6, 2, True, False, "tall, 3 tiles", List[int]())
+    _v3_01_case(mpc, 2, slots, 4, True, False, "inner size equal to the slots", List[int]())
+    _v3_01_case(mpc, 2, 3, 6, False, True, "wide", [1])
+    _v3_11_case(mpc, 3, 6, 12, False, False, "wide x wide", [3])
+    _v3_11_case(mpc, 3, 6, 3, False, False, "wide x tall, square result", [3])
+    _v3_11_case(mpc, 6, 6, 2, False, False, "wide x tall, tall result (fold of 3)", [1])
+    _v3_11_case(mpc, 6, 3, 1, False, False, "tall x tall", [2])
+    _v3_11_case(mpc, 6, 3, 6, False, False, "tall x wide, square result", [2], 4e-6)
+    _v3_11_case(mpc, 3, 6, 3, True, False, "first lazily transposed", [3], 4e-6)
+    _v3_11_case(mpc, 3, 6, 3, False, True, "second lazily transposed", [2])
+    # _matmul_v3_11_tall with a lazily transposed second operand, which it reads through a view (M-MHE-17): its block 0
+    # products are a level above block 1's, so they keep their levels (two: 1 and 2 below the top)
+    _v3_11_case(mpc, 6, 3, 1, False, True, "tall x tall, second lazily transposed", [2])
+    _v3_11_case(mpc, 6, 3, 6, False, True, "tall x wide, second lazily transposed", [1, 2])
+    # Shapes and levels where the moved and unmoved pieces meet otherwise (the parent's residual: 2e-5 to 7.6e-5 of the
+    # largest value): a replicated first operand, a lazily transposed tall first operand (two kinds of moves), the
+    # first operand below the second, both at the bootstrap level (5 below the top here), B^T's unmoved diagonal
+    _v3_11_case(mpc, 6, 3, 12, False, False, "tall x wide, replicated first operand", [3, 4], 4e-6)
+    _v3_11_case(mpc, 3, 6, 12, True, False, "first lazily transposed, replicated", [4], 4e-6)
+    _v3_11_case(mpc, 2, 4, 8, True, False, "first lazily transposed, replicated, two diagonals", [4], 4e-6)
+    _v3_11_case(mpc, 6, 3, 12, True, False, "tall first lazily transposed, wide result", [3, 4], 4e-6)
+    _v3_11_case(mpc, 6, 3, 6, True, False, "tall first lazily transposed, square result", [2, 3], 4e-6)
+    _v3_11_case(mpc, 8, 4, 8, True, False, "tall first lazily transposed, two blocks", [2, 3], 4e-6)
+    _v3_11_case(mpc, 6, 6, 6, True, False, "square, first lazily transposed", [2], 4e-6)
+    _v3_11_case(mpc, 6, 3, 6, False, False, "tall x wide", [3, 4], 4e-6, (3, 2))
+    _v3_11_case(mpc, 6, 3, 6, False, False, "tall x wide", [4], 4e-6, (3, 4))
+    _v3_11_case(mpc, 3, 6, 3, True, False, "first lazily transposed", [4], 4e-6, (1, 0))
+    # both at the bootstrap level: a target that needs fewer masks moves an operand, whose refreshed copy serves its
+    # moved terms (12 bootstraps per compute party, 15 with the masks counted as moves; review c37-r5-6)
+    _v3_11_case(mpc, 6, 3, 6, False, False, "tall x wide", [2], 4e-6, (5, 5), (False, False), 12)
+    _v3_11_case(mpc, 3, 6, 3, True, False, "first lazily transposed", [3], 4e-6, (5, 5))
+    _v3_01_case(mpc, 3, 8, 8, False, True, "square", [2], 4e-6, (0, 1))
+    _v3_01_case(mpc, 3, 8, 8, False, True, "square", [2], 4e-6, (5, 5))
+    # Mismatches the moves' factor alone (a ratio of S / q) could not reach (review c37-r2-2: 1e-5 to 1.2e-4 of the
+    # largest value, never worse than at the parent): operands a level apart and both lowered on replicated shapes,
+    # stored diagonals at two levels, chained products; an operand with a level to spare moves exactly onto its term's
+    # scale. The first operand's unmoved diagonal 0 at the bootstrap level is bootstrapped once for its moved products
+    # (13 bootstraps per compute party; 17 at the parent, a copy per product; review c37-r3-4). Per-party levels with a
+    # broadcast first operand (c37-r2-1)
+    _v3_11_case(mpc, 6, 3, 12, True, False, "tall first lazily transposed, wide result", [3, 4], 4e-6, (1, 2))
+    _v3_11_case(mpc, 8, 4, 16, True, False, "tall first lazily transposed, wide result", [4], 4e-6, (3, 4))
+    _v3_11_case(mpc, 6, 3, 12, True, True, "both lazily transposed, wide result", [4], 4e-6, (3, 3))
+    _v3_11_case(mpc, 6, 3, 6, False, False, "tall x wide", [2, 3], 4e-6, (0, 0), (True, False))
+    _v3_11_case(mpc, 3, 6, 3, True, False, "first lazily transposed", [3, 4], 4e-6, (0, 0), (True, False))
+    _v3_11_case(mpc, 6, 6, 6, True, False, "square, first lazily transposed", [3], 4e-6, (0, 0), (True, False))
+    _v3_01_case(mpc, 3, 8, 8, False, True, "square", [2], 4e-6, (0, 0), (False, True))
+    _v3_11_case(mpc, 6, 6, 6, True, False, "square, first lazily transposed", [2], 4e-6, (5, 5), (False, False), 13)
+    _chain_case(mpc, 6, 3, 6, 6, "tall x wide, then square", [4], 4e-6)
+    _chain_case(mpc, 8, 4, 8, 8, "tall x wide, then square", [4], 4e-6)
+    _v3_11_parties_apart_case(mpc)
+    # Review c37-r3-1..3: the target a sum declares (_declared_scale_case); the sums that end at one level leave at
+    # one scale, so a result's diagonals meet at one scale where they are added to each other (the fold of a one-column
+    # result) or meet a next product (X @ X.T, X @ ndarray, X @ Y.T with Y from operands a level apart: _results_case);
+    # a plaintext second operand encoded again at the scale its term needs (_plain_second_case)
+    _declared_scale_case(mpc)
+    _v3_11_case(mpc, 3, 6, 1, True, False, "first lazily transposed, one-column result (fold)", [4], 4e-6, (0, 1))
+    _results_case(mpc, "gram", 6, 3, 6, "a product's result", [4], 4e-6)
+    _results_case(mpc, "plain", 6, 3, 6, "a product's result", [4], 4e-6)
+    _results_case(mpc, "apart", 4, 2, 4, "a product's result", [4], 4e-6)
+    _plain_second_case(mpc, 6, 3, 6, [0, 1], "plaintext second operand", [2, 3], 4e-6)
+    _plain_second_case(mpc, 6, 6, 6, [0, 1, 2], "plaintext second operand", [3], 4e-6)
+    # Review c37-r4-5: terms whose operands both set their level, at two scales, which the masks of their rotation
+    # take (_declared_scale_case, _natural_case and these three, in a run of them alone: 1.1e-5 to 7.5e-5 of the
+    # largest value before, 2.2e-5 to 6.4e-5 at the parent); a result's stored diagonals added to each other (reviews
+    # c37-r4-1 and -5; in the same run, the first's product 5.9e-5 and the second's sum 1.9e-5 before, 4.7e-5 and
+    # 2.5e-5 at the parent); the plan itself where a sum already leaves at the target (c37-r4-1, -r5-5)
+    _v3_11_case(mpc, 4, 8, 8, True, True, "both lazily transposed", [2], 4e-6, (0, 0), (False, False), 0, ([1, 0, 0, 0], [1, 0]))
+    _v3_11_case(mpc, 12, 6, 12, False, True, "second lazily transposed", [4], 4e-6, (0, 0), (False, False), 15, ([2, 3], [3]), 4.0)
+    _v3_11_case(mpc, 3, 6, 12, True, True, "both lazily transposed, wide result", [4], 4e-6, (0, 0), (False, False), 5, ([1, 0], [3]), 4.0)
+    _natural_case(mpc)
+    _rows_summed_case(mpc, 2, 2, 4, False, True, ([1, 2], [4, 3]), [4])
+    _rows_summed_case(mpc, 2, 6, 6, True, True, ([3, 2], [3, 4]), [4])
+    _plan_one_scale_case(mpc)
 
     with mpc.randomness.global_stream():
         values = random_floats((6, 4), scale=1)

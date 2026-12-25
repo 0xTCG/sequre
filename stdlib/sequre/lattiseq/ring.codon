@@ -894,9 +894,11 @@ class Poly:
             for j, coeff in enumerate(row):
                 self._buf_coeffs[i][j] = coeff
 
+    # Sets the levels both have (the source's rows past the receiver's were an IndexError, L-120)
     def _mm_set_coeffs(self, _mm_coeffs: list[list[u64xN]]):
         @par(num_threads=lattiseq_threads())
-        for i, row in enumerate(_mm_coeffs):
+        for i in range(min(len(self._mm_coeffs), len(_mm_coeffs))):
+            row = _mm_coeffs[i]
             for j, _mm_coeff in enumerate(row):
                 self._mm_coeffs[i][j] = _mm_coeff
     
@@ -905,8 +907,10 @@ class Poly:
         self.is_ntt = other.is_ntt
         self.is_mform = other.is_mform
 
+    # copy_values copies the coefficients of the levels both polynomials have (not the flags), in place (L-120: it
+    # deep-copied the source first)
     def copy_values(self, other: Poly):
-        self._mm_set_coeffs(other._mm_coeffs.copy())
+        _mm_copy_values_lvl(min(self.level(), other.level()), other, self)
     
     def copy(self) -> Poly:
         _ndarray = self._ndarray.copy()
@@ -1023,10 +1027,9 @@ class Ring:
     _mm_n: int
     # moduli
     modulus: list[u64]
+    # 2^64 mod Qi (Qi odd): the aided reduction's constant and the uniform sampler's rejection threshold
     aided_mod_const: list[u64]
     _mm_modulus: list[u64xN]
-    # 2^bit_length(Qi) - 1
-    mask: list[u64]
     # Indicates whether NTT can self used with the current ring.
     allows_ntt: bool
     # Product of the moduli for each level
@@ -1058,7 +1061,6 @@ class Ring:
         self.modulus = list[u64](capacity=0)
         self.aided_mod_const = list[u64](capacity=0)
         self._mm_modulus = list[u64xN](capacity=0)
-        self.mask = list[u64](capacity=0)
         self.allows_ntt = False
         self.modulus_at_level = list[lattiseq_uint](capacity=0)
         self.bred_params = list[list[u64]](capacity=0)
@@ -1128,7 +1130,6 @@ class Ring:
         self.modulus = list[u64](len(modulus))
         self.aided_mod_const = list[u64](len(modulus))
         self._mm_modulus = list[u64xN](len(modulus))
-        self.mask = list[u64](len(modulus))
         self._mm_bred_params = list[Tuple[u64xN, u64xN]](len(modulus))
         self._mm_mred_params = list[u64xN](len(modulus))
 
@@ -1136,7 +1137,6 @@ class Ring:
             self.modulus.append(qi)
             self.aided_mod_const.append(u64(-1).__naive_mod(qi) + 1)
             self._mm_modulus.append(u64xN(qi))
-            self.mask.append((u64(1) << qi.bitlen()) - u64(1))
 
         # Computes bigQ for all levels whose product of moduli fits the bigint in use.
         # A chain that does not fit as a whole (any bootstrappable chain) used to be rejected here by
@@ -1198,7 +1198,7 @@ class Ring:
 
             if qi & (nth_root - u64(1)) != u64(1):
                 self.allows_ntt = False
-                raise ValueError("invalid modulus (modulus[{i}] != 1 mod nth_root)")
+                raise ValueError(f"invalid modulus (modulus[{i}] != 1 mod nth_root)")
 
         self.nth_root = nth_root
         self.rescale_params = [[] for _ in range(len(self.modulus) - 1)]
@@ -1318,21 +1318,18 @@ class Ring:
         mask = u64(self.n - 1)
         log_n = mask.bitlen()
 
-        in_buf_coeffs_t = pol_in._buf_coeffs.transpose()
-        out_buf_coeffs_t = pol_out._buf_coeffs.transpose()
-
+        # Writes into pol_out's own rows: _buf_coeffs, _mm_coeffs and _ndarray are views of one buffer (new row lists
+        # reached _buf_coeffs only, M-LAT-01)
         @par(num_threads=lattiseq_threads())
-        for i in range(self.n):
-            index_raw = u64(i) * gen
-            index = int(index_raw & mask)
-            tmp = (index_raw >> log_n) & u64(1)
-
-            for j, qi in enumerate(self.modulus.slice_reference(0, level + 1)):
-                out_buf_coeffs_t[index][j] = in_buf_coeffs_t[i][j] * (tmp ^ u64(1)) | (qi - in_buf_coeffs_t[i][j]) * tmp
-        
-        out_buf_coeffs = out_buf_coeffs_t.transpose()
-        for i in range(level + 1):
-            pol_out._buf_coeffs[i] = out_buf_coeffs[i]
+        for j in range(level + 1):
+            qi = self.modulus[j]
+            row_in = pol_in._buf_coeffs[j]
+            row_out = pol_out._buf_coeffs[j]
+            for i in range(self.n):
+                index_raw = u64(i) * gen
+                index = int(index_raw & mask)
+                tmp = (index_raw >> log_n) & u64(1)
+                row_out[index] = row_in[i] * (tmp ^ u64(1)) | (qi - row_in[i]) * tmp
     
     def min_level_binary(self, p1, p2):
         return min(min(len(self.modulus) - 1, p1.level()), p2.level())
@@ -1407,8 +1404,8 @@ class Ring:
             
             start = i * row_size
             end = start + self._mm_n
-            for i in range(start, end):
-                b[i] = _mm_mform(a[i], qi, bparams)
+            for k in range(start, end):
+                b[k] = _mm_mform(a[k], qi, bparams)
 
     # InvMForm switches back p1 from the Montgomery domain to the conventional domain and writes the result on p2.
     def _mm_inv_mform(self, p1: Poly, p2: Poly):
@@ -1581,7 +1578,7 @@ class Ring:
     def _mm_div_round_by_last_modulus_many_ntt_lvl(self, level: int, nb_rescales: int, p0: Poly, buff: Poly, p1: Poly):
         if nb_rescales == 0:
             if p0 is not p1:
-                p1._mm_set_coeffs(p0._mm_coeffs.copy())
+                p1.copy_values(p0)
         else:
             if nb_rescales > 1:
                 self._mm_inv_ntt_lvl(level, p0, buff)
@@ -1606,14 +1603,14 @@ class Ring:
         modulus_bigint = self._modulus_bigint_at(level)
         crt_reconstruction = self._crt_reconstruction(level, modulus_bigint)
 
+        # The residues are read in place, row k for modulus k (a transposed copy of the whole buffer took a third to
+        # half of a decode, L-121)
         i, j = 0, 0
-
-        coeffs_t = coeffs.transpose()
         if self._crt_sum_fits(level):
             while j < self.n:
                 coeffs_bigint[i] = lattiseq_uint(0)
                 for k in range(level + 1):
-                    coeffs_bigint[i] += coeffs_t[j][k].ext_to_lattiseq_uint() * crt_reconstruction[k]
+                    coeffs_bigint[i] += coeffs[k][j].ext_to_lattiseq_uint() * crt_reconstruction[k]
                 coeffs_bigint[i] = coeffs_bigint[i] % modulus_bigint
                 i, j = i + 1, j + gap
         else:
@@ -1622,7 +1619,7 @@ class Ring:
             while j < self.n:
                 acc = lattiseq_crt_uint(0)
                 for k in range(level + 1):
-                    acc += lattiseq_crt_uint(coeffs_t[j][k]) * crt_wide[k]
+                    acc += lattiseq_crt_uint(coeffs[k][j]) * crt_wide[k]
                 coeffs_bigint[i] = lattiseq_uint(acc % modulus_wide)
                 i, j = i + 1, j + gap
 
@@ -1672,12 +1669,12 @@ class Ring:
         modulus_bigint_half = modulus_bigsint.half()
 
         i, j = 0, 0
-        p1_buf_coeffs_t = p1._buf_coeffs.transpose()
+        coeffs = p1._buf_coeffs  # read in place (L-121)
         if self._crt_sum_fits(level):
             while j < self.n:
                 coeffs_bigint[i] = lattiseq_int(0)
                 for k in range(level + 1):
-                    coeffs_bigint[i] += lattiseq_int(p1_buf_coeffs_t[j][k].ext_to_lattiseq_uint() * crt_reconstruction[k])
+                    coeffs_bigint[i] += lattiseq_int(coeffs[k][j].ext_to_lattiseq_uint() * crt_reconstruction[k])
                 coeffs_bigint[i] = coeffs_bigint[i].mod_nonneg(modulus_bigsint)
 
                 # Centers the coefficients
@@ -1691,7 +1688,7 @@ class Ring:
             while j < self.n:
                 acc = lattiseq_crt_uint(0)
                 for k in range(level + 1):
-                    acc += lattiseq_crt_uint(p1_buf_coeffs_t[j][k]) * crt_wide[k]
+                    acc += lattiseq_crt_uint(coeffs[k][j]) * crt_wide[k]
                 coeffs_bigint[i] = lattiseq_int(lattiseq_uint(acc % modulus_wide))
 
                 # Centers the coefficients
@@ -1746,16 +1743,35 @@ class UniformSampler(BaseSampler):
     def _mm_read(self, pol: Poly):
         self._mm_read_lvl(len(pol._mm_coeffs) - 1, pol)
 
+    # Each coefficient is uniform on [0, Qi-1] by Lemire's multiply-and-reject: 64 random bits x, x * Qi = hi * 2^64 + lo,
+    # and hi is kept unless lo < 2^64 mod Qi, where that coefficient alone is drawn again (in lane order). Exactly
+    # uniform, one random word per coefficient plus one per rejection (probability (2^64 mod Qi) / 2^64 < Qi / 2^64).
+    # Reducing random bits mod Qi instead gave the residues below 2^bitlen(Qi) - Qi twice the probability of the others
+    # (M-LAT-04). A rejection depends on the drawn word alone, so samplers seeded alike (the parties' common reference)
+    # draw the same polynomials and leave their streams at the same word.
     def _mm_read_lvl(self, level, pol):
         for j in range(level + 1):
-            bitlen = int(self.base_ring.modulus[j].bitlen())
+            qi = self.base_ring.modulus[j]
+            threshold = self.base_ring.aided_mod_const[j]  # 2^64 mod Qi
             _mm_qi = self.base_ring._mm_modulus[j]
+            _mm_threshold = u64xN(threshold)
             _mm_ptmp = pol._mm_coeffs[j]
 
-            # Iterates for each modulus over each coefficient
             for i in range(self.base_ring._mm_n):
-                # Samples an integer between [0, qi-1]
-                _mm_ptmp[i] = self.prng._mm_getrandbits(bitlen, T=u64xN).__mod__(_mm_qi)
+                _mm_hi = u64xN(u64(0))
+                _mm_lo = self.prng._mm_getrandbits(64, T=u64xN).mulx(_mm_qi, __ptr__(_mm_hi))
+                _mm_ptmp[i] = _mm_hi
+                if (_mm_lo < _mm_threshold).any():
+                    self._redraw_rejected(pol._buf_coeffs[j], i * SIMD_LANE_SIZE, _mm_lo, qi, threshold)
+
+    # The coefficients at offset + k whose low word lo_k fell below the threshold, each drawn again until accepted
+    def _redraw_rejected(self, row: list[u64], offset: int, _mm_lo: u64xN, qi: u64, threshold: u64):
+        for k in range(SIMD_LANE_SIZE):
+            lo = _mm_lo[k]
+            while lo < threshold:
+                product = UInt[128](self.prng.getrandbits_64(64)) * UInt[128](qi)
+                lo = u64(product & UInt[128](0xFFFFFFFFFFFFFFFF))
+                row[offset + k] = u64(product >> UInt[128](64))
 
 
 # ModupParams stores the necessary parameters for RNS basis extension.
@@ -1784,38 +1800,11 @@ def _mm_mul_sum(
     return r.shift_trunc_half() - q_inv_const + pj_const + vtimesqmodp.shuffle(v)
 
 
-def _mm_reconstruct_rns(
-        p_row: list[u64xN], q: list[u64xN],
-        q_inv: list[u64xN], qb_mont: list[u64xN]) -> tuple[u64xN, list[u64xN]]:
-    v = f64xN(0.0)
-    y = list[u64xN](len(p_row))
-
-    for i in range(len(p_row)):
-        y.append(_mm_mred(p_row[i], qb_mont[i], q[i], q_inv[i]))
-        v = v + y[i].fdiv(q[i])
-    
-    return v.to_u64(), y
-
-
-# ModUpExact takes p1 mod q and switches its basis to P, returning the result on p2.
-# Caution, returns the values in [0, 2q-1]
-def _mm_mod_up_exact(p1: list[list[u64xN]], p2: list[list[u64xN]], ring_q: Ring, ring_p: Ring, params: ModupParams):
-    # We loop over each coefficient and apply the basis extension
-    for i in range(len(p1)):
-        v, y = _mm_reconstruct_rns(
-            p1[i], ring_q._mm_modulus, ring_q._mm_mred_params, params._mm_qoverqiinvqi)
-        for j in range(len(p2[0])):
-            p2[i][j] = _mm_mul_sum(
-                v, y, ring_p._mm_modulus[j], ring_p._mm_mred_params[j], params.vtimesqmodp[j], params._mm_qoverqimodp[j])
-
-
 class BasisExtender:
     ring_q: Ring
     ring_p: Ring
-    params_q_to_p: list[ModupParams]
     params_p_to_q: list[ModupParams]
     _mm_mod_down_params_p_to_q: list[list[u64xN]]
-    mod_down_params_q_to_p: list[list[u64]]
     # (P - 1) / 2 modulo each prime of P and of Q, for P the product of the first level_p + 1 primes of P: the shift
     # that makes the mod-down's division by P a rounding (see _mm_mod_down_qp_to_q)
     _mm_half_p_mod_p: list[list[u64xN]]
@@ -1827,10 +1816,8 @@ class BasisExtender:
     def __init__(self):
         self.ring_q = Ring()
         self.ring_p = Ring()
-        self.params_q_to_p = []
         self.params_p_to_q = []
         self._mm_mod_down_params_p_to_q = []
-        self.mod_down_params_q_to_p = []
         self._mm_half_p_mod_p = []
         self._mm_half_p_mod_q = []
         self.buff_q = Poly()
@@ -1848,10 +1835,9 @@ class BasisExtender:
     # Given a polynomial with coefficients in basis {P0,P1....Plevel},
     # it extends its basis from {P0,P1....Plevel} to {Q0,Q1...Qj}
     def _mm_mod_up_p_to_q(self, level_p: int, level_q: int, pol_p: Poly, pol_q: Poly):
-        # Direct [level][coefficient] indexing version of _mm_mod_up_exact: the
-        # transposed-copy route allocated thousands of small lists per call (plus
-        # a fresh `y` per coefficient in _mm_reconstruct_rns), which dominated
-        # the key-switch mod-down cost.
+        # Direct [level][coefficient] indexing: a transposed-copy route allocated
+        # thousands of small lists per call (plus a fresh `y` per coefficient),
+        # which dominated the key-switch mod-down cost.
         params = self.params_p_to_q[level_p]
         src_mod = self.ring_p._mm_modulus
         src_mred = self.ring_p._mm_mred_params
@@ -1980,15 +1966,24 @@ class GaussianSampler(BaseSampler):
 
     def __repr__(self) -> str:
         return f"""\tGaussianSampler:
-                \tSigma: {self.sigma}
-                \tBound: {self.bound}
+                \tSigma: {self._mm_sigma[0]}
+                \tBound: {self._mm_bound[0]}
         """
     
+    # round(|r|) and the sign of r for r Gaussian, each lane drawn again while round(|r|) is above the bound: the
+    # Gaussian truncated to [-bound, bound] (reducing mod the bound folded the tail onto small values and never gave
+    # the bound itself, L-109)
     def _mm_norm_u64(self, _mm_sigma: f64xN, _mm_bound: u64xN):
         _mm_r = self.prng._mm_gauss(_mm_mu=f64xN(0.0), _mm_sigma=_mm_sigma, T=f64xN)
         _mm_coeff_uint = (_mm_r.fabs() + f64xN(0.5)).to_u64()
+        _mm_above = _mm_coeff_uint > _mm_bound
+        while _mm_above.any():
+            _mm_redrawn = self.prng._mm_gauss(_mm_mu=f64xN(0.0), _mm_sigma=_mm_sigma, T=f64xN)
+            _mm_r = _mm_redrawn.mask_no_trunc(_mm_above, _mm_r)
+            _mm_coeff_uint = (_mm_redrawn.fabs() + f64xN(0.5)).to_u64().mask_no_trunc(_mm_above, _mm_coeff_uint)
+            _mm_above = _mm_coeff_uint > _mm_bound
         _mm_sign = _mm_r.__ge__(f64xN(0.0))
-        return _mm_coeff_uint.__mod__(_mm_bound), _mm_sign
+        return _mm_coeff_uint, _mm_sign
     
     def _mm_generate_noise(self, level: int, _mm_n: int, _mm_sigma: f64xN, _mm_bound: u64xN, _mm_modulus: List[u64xN]):
         for _ in range(_mm_n):        
@@ -2329,17 +2324,12 @@ def new_basis_extender(ring_q, ring_p):
     new_params.ring_q = ring_q
     new_params.ring_p = ring_p
 
-    new_params.params_q_to_p = list[ModupParams](len(ring_q.modulus))
-    for i in range(len(ring_q.modulus)):
-        new_params.params_q_to_p.append(gen_mod_up_params(ring_q.modulus.slice_reference(0, i + 1), ring_p.modulus))
-
     new_params.params_p_to_q = list[ModupParams](len(ring_p.modulus))
     for i in range(len(ring_p.modulus)):
         new_params.params_p_to_q.append(gen_mod_up_params(ring_p.modulus.slice_reference(0, i + 1), ring_q.modulus))
 
     mod_down_params_p_to_q = gen_mod_down_params(ring_q, ring_p)
     new_params._mm_mod_down_params_p_to_q = [[u64xN(e) for e in row] for row in mod_down_params_p_to_q]
-    new_params.mod_down_params_q_to_p = gen_mod_down_params(ring_p, ring_q)
     new_params._mm_half_p_mod_p, new_params._mm_half_p_mod_q = gen_half_p_params(ring_q, ring_p)
 
     new_params.buff_q = ring_q.new_poly()
@@ -2352,6 +2342,8 @@ def new_basis_extender(ring_q, ring_p):
 # Gaussian distribution parameters. Sigma is the desired standard deviation and bound is the maximum coefficient norm in absolute
 # value.
 def new_gaussian_sampler(prng, base_ring, sigma, bound):
+    if bound < 1:
+        raise ValueError(f"GaussianSampler: the bound ({bound}) must be at least 1 (int(6 * sigma) is 0 for sigma below 1/6)")
     return GaussianSampler(
         prng=prng,
         base_ring=base_ring,
